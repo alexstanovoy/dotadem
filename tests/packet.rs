@@ -5,9 +5,9 @@ mod common;
 use std::borrow::Cow;
 
 use common::*;
-use s2dem::bits::BitReader;
-use s2dem::protobuf::{Field, Fields, MAX_GROUP_DEPTH, Value, bytes_field};
-use s2dem::{Error, Limits, NetMessage, PacketMessages, full_packet_messages, packet_messages};
+use dotadem::bits::BitReader;
+use dotadem::protobuf::{Field, Fields, MAX_GROUP_DEPTH, Value, bytes_field};
+use dotadem::{Error, Limits, NetMessage, PacketMessages, full_packet_messages, packet_messages};
 
 fn messages(payload: &[u8]) -> Vec<(u32, Vec<u8>)> {
     packet_messages(payload)

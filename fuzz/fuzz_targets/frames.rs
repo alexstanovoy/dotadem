@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use s2dem::{Demo, FrameKind, full_packet_messages, packet_messages};
+use dotadem::{Demo, FrameKind, full_packet_messages, packet_messages};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(demo) = Demo::parse(data) else {

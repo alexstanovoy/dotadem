@@ -6,7 +6,7 @@ use libfuzzer_sys::fuzz_target;
 const LIMIT: usize = 1 << 22;
 
 fuzz_target!(|data: &[u8]| {
-    if let Ok(output) = s2dem::snappy::decompress(data, LIMIT) {
+    if let Ok(output) = dotadem::snappy::decompress(data, LIMIT) {
         assert!(output.len() <= LIMIT);
     }
 });

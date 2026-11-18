@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use s2dem::{full_packet_messages, packet_messages};
+use dotadem::{full_packet_messages, packet_messages};
 
 fuzz_target!(|data: &[u8]| {
     for message in packet_messages(data).flatten() {

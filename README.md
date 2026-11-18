@@ -1,4 +1,4 @@
-# s2dem
+# dotadem
 
 Reads the container of Source 2 demo (replay) files: the file header, the frames, their
 Snappy-compressed payloads, and the net messages inside packets. Pure Rust, no dependencies
@@ -17,7 +17,7 @@ A frame's payload and a net message's payload are protobuf messages. Decoding th
 message definitions, which this crate deliberately does not bundle: it hands out the bytes.
 
 ```rust,no_run
-use s2dem::{Demo, FrameKind, packet_messages};
+use dotadem::{Demo, FrameKind, packet_messages};
 
 let bytes = std::fs::read("match.dem")?;
 let demo = Demo::parse(&bytes)?;

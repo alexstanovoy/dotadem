@@ -5,9 +5,9 @@ mod common;
 use std::borrow::Cow;
 
 use common::*;
-use s2dem::{Demo, Frame, FrameKind, Limits};
+use dotadem::{Demo, Frame, FrameKind, Limits};
 
-fn frames_of(file: &[u8]) -> Vec<Result<Frame<'_>, s2dem::Error>> {
+fn frames_of(file: &[u8]) -> Vec<Result<Frame<'_>, dotadem::Error>> {
     Demo::parse(file).unwrap().frames().collect()
 }
 

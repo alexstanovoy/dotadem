@@ -3,7 +3,7 @@
 # A workspace of its own: the fuzzer's flags and libFuzzer stay out of the main build.
 # `fuzz.sh` builds and runs them on stable Rust.
 [package]
-name = "s2dem_fuzz"
+name = "dotadem_fuzz"
 version = "0.0.0"
 edition = "2024"
 license = "BSD-3-Clause"
@@ -14,7 +14,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-s2dem = { path = ".." }
+dotadem = { path = ".." }
 
 [workspace]
 members = ["."]

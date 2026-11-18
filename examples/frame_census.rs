@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use s2dem::{Demo, FrameKind, full_packet_messages, packet_messages};
+use dotadem::{Demo, FrameKind, full_packet_messages, packet_messages};
 
 #[derive(Default)]
 struct Tally {

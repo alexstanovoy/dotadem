@@ -11,7 +11,7 @@
 #                                          and memory blowups, all of which land in artifacts/
 #
 # The corpora and findings live outside the repository, in $FUZZ_DATA
-# (default ~/.cache/s2dem-fuzz). Each
+# (default ~/.cache/dotadem-fuzz). Each
 # target keeps its corpus in corpus/<target> there and writes what it finds
 # to artifacts/<target>. An input slower than FUZZ_TIMEOUT seconds (30) is a
 # hang. A process may map 4 GiB at most: without a sanitizer libFuzzer sees
@@ -19,7 +19,7 @@
 # so an oversized allocation fails (and aborts) instead.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-data=${FUZZ_DATA:-${XDG_CACHE_HOME:-$HOME/.cache}/s2dem-fuzz}
+data=${FUZZ_DATA:-${XDG_CACHE_HOME:-$HOME/.cache}/dotadem-fuzz}
 export RUSTFLAGS="-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 \
 -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table \
 -Cllvm-args=-sanitizer-coverage-trace-compares --cfg fuzzing -Cdebug-assertions -Coverflow-checks"

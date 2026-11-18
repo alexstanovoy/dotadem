@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use s2dem::snappy::decompress;
+use dotadem::snappy::decompress;
 
 const LIMIT: usize = 1 << 20;
 

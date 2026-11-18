@@ -15,9 +15,21 @@ pub const MAX_FRAMES: u64 = 1 << 24;
 /// bounds this too; real packets have a few thousand at the most.
 pub const MAX_NET_MESSAGES: usize = 1 << 20;
 
+/// Most string tables alive at once. Real matches have a few dozen.
+pub const MAX_STRING_TABLES: usize = 256;
+/// Most entries one string table holds, and most one message changes. Real tables have up to a
+/// few thousand.
+pub const MAX_STRING_TABLE_ENTRIES: usize = 1 << 17;
+/// Largest value of one string table entry, decompressed. A real one is a few kilobytes.
+pub const MAX_STRING_TABLE_VALUE_BYTES: usize = 1 << 20;
+/// Most bytes all string tables store together (keys, values and a fixed cost per entry).
+pub const MAX_STRING_TABLES_BYTES: usize = 256 << 20;
+
 const _: () = assert!(MAX_PAYLOAD_BYTES <= MAX_FILE_BYTES);
 const _: () = assert!(MAX_DECOMPRESSED_BYTES <= MAX_FILE_BYTES);
 const _: () = assert!(MAX_PAYLOAD_BYTES <= u32::MAX as usize);
+
+const _: () = assert!(MAX_STRING_TABLE_VALUE_BYTES <= MAX_STRING_TABLES_BYTES);
 
 /// The bounds one reading runs under; [`Limits::DEFAULT`] holds the constants of this module.
 /// Lower a field to read untrusted files with less memory, or use small values in a test.
@@ -33,6 +45,14 @@ pub struct Limits {
     pub max_frames: u64,
     /// Most net messages in one packet.
     pub max_net_messages: usize,
+    /// Most string tables alive at once.
+    pub max_string_tables: usize,
+    /// Most entries in one string table, and in one message that changes it.
+    pub max_string_table_entries: usize,
+    /// Largest decompressed value of a string table entry, in bytes.
+    pub max_string_table_value_bytes: usize,
+    /// Most bytes all string tables store together.
+    pub max_string_tables_bytes: usize,
 }
 
 impl Limits {
@@ -43,6 +63,10 @@ impl Limits {
         max_decompressed_bytes: MAX_DECOMPRESSED_BYTES,
         max_frames: MAX_FRAMES,
         max_net_messages: MAX_NET_MESSAGES,
+        max_string_tables: MAX_STRING_TABLES,
+        max_string_table_entries: MAX_STRING_TABLE_ENTRIES,
+        max_string_table_value_bytes: MAX_STRING_TABLE_VALUE_BYTES,
+        max_string_tables_bytes: MAX_STRING_TABLES_BYTES,
     };
 }
 

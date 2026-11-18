@@ -61,6 +61,53 @@ fn zero_bits_read_zero_at_the_end_of_the_data() {
 }
 
 #[test]
+fn a_terminated_string_stops_at_the_zero_and_leaves_the_rest() {
+    let mut writer = BitWriter::default();
+    writer.bits(1, 3).bytes(b"key").bits(0, 8).bytes(b"next");
+    let bytes = writer.finish();
+    let mut reader = BitReader::new(&bytes);
+    reader.read_bits(3).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(reader.read_terminated(&mut out, 10), Ok(true));
+    assert_eq!(out, b"key");
+    assert_eq!(reader.position(), 3 + 4 * 8);
+}
+
+#[test]
+fn a_string_without_a_zero_within_the_limit_is_reported_as_unterminated() {
+    let bytes = [b'a'; 8];
+    let mut out = Vec::new();
+    assert_eq!(
+        BitReader::new(&bytes).read_terminated(&mut out, 4),
+        Ok(false)
+    );
+    assert_eq!(out, b"aaaa");
+    assert_eq!(
+        BitReader::new(&bytes[..2])
+            .read_terminated(&mut Vec::new(), 4)
+            .unwrap_err()
+            .to_string(),
+        "bits needs 8 bits but only 0 are left"
+    );
+}
+
+#[test]
+fn bits_are_read_into_bytes_lowest_first_with_zero_high_bits_in_the_last() {
+    let mut writer = BitWriter::default();
+    writer.bits(1, 1).bits(0xab, 8).bits(0b101, 3);
+    let bytes = writer.finish();
+    let mut reader = BitReader::new(&bytes);
+    reader.read_bits(1).unwrap();
+    let mut out = Vec::new();
+    reader.read_bits_into(11, &mut out).unwrap();
+    assert_eq!(out, [0xab, 0b101]);
+    assert_eq!(
+        reader.read_bits_into(8, &mut out).unwrap_err().to_string(),
+        "bits needs 8 bits but only 4 are left"
+    );
+}
+
+#[test]
 fn reading_more_bits_than_are_left_names_both_counts() {
     let mut reader = BitReader::new(&[0xff]);
     reader.read_bits(1).unwrap();

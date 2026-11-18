@@ -276,7 +276,7 @@ pub enum DemoMessage<'a> {
     /// `DEM_ClassInfo`.
     ClassInfo(demo::ClassInfo<'a>),
     /// `DEM_StringTables`.
-    StringTables(demo::StringTables<'a>),
+    StringTables(demo::StringTablesSnapshot<'a>),
     /// `DEM_Packet` and `DEM_SignonPacket`.
     Packet(demo::Packet<'a>),
     /// `DEM_FullPacket`.
@@ -300,7 +300,9 @@ impl<'a> DemoMessage<'a> {
             FrameKind::SyncTick => Self::SyncTick(demo::SyncTick::decode(payload)?),
             FrameKind::SendTables => Self::SendTables(demo::SendTables::decode(payload)?),
             FrameKind::ClassInfo => Self::ClassInfo(demo::ClassInfo::decode(payload)?),
-            FrameKind::StringTables => Self::StringTables(demo::StringTables::decode(payload)?),
+            FrameKind::StringTables => {
+                Self::StringTables(demo::StringTablesSnapshot::decode(payload)?)
+            }
             FrameKind::Packet | FrameKind::SignonPacket => {
                 Self::Packet(demo::Packet::decode(payload)?)
             }

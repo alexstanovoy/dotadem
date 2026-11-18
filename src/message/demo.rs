@@ -81,7 +81,7 @@ messages! { DEMO in "demo.proto";
     }
 
     /// A row of a string table snapshot.
-    StringTableItem = "CDemoStringTables.items_t" {
+    SnapshotItem = "CDemoStringTables.items_t" {
         optional {
             str: &'a str = 1,
             data: &'a [u8] = 2,
@@ -89,27 +89,27 @@ messages! { DEMO in "demo.proto";
     }
 
     /// A string table of a snapshot.
-    StringTable = "CDemoStringTables.table_t" {
+    SnapshotTable = "CDemoStringTables.table_t" {
         optional {
             table_name: &'a str = 1,
             table_flags: i32 = 4,
         }
         messages {
-            items: StringTableItem = 2,
-            items_clientside: StringTableItem = 3,
+            items: SnapshotItem = 2,
+            items_clientside: SnapshotItem = 3,
         }
     }
 
     /// `DEM_StringTables`: a snapshot of all string tables.
-    StringTables = "CDemoStringTables" {
-        messages { tables: StringTable = 1 }
+    StringTablesSnapshot = "CDemoStringTables" {
+        messages { tables: SnapshotTable = 1 }
     }
 
     /// `DEM_FullPacket`: a snapshot of the string tables and a packet that brings all entities
     /// up to date.
     FullPacket = "CDemoFullPacket" {
         message {
-            string_table: StringTables = 1,
+            string_table: StringTablesSnapshot = 1,
             packet: Packet = 2,
         }
     }

@@ -163,6 +163,92 @@ pub enum Fault {
         /// How many bytes of the string are valid.
         valid_up_to: usize,
     },
+    /// A string table limit is exceeded.
+    #[error("{what} exceed the limit of {limit}")]
+    StringTableLimit {
+        /// What there is too much of.
+        what: &'static str,
+        /// The limit.
+        limit: u64,
+    },
+    /// A count or size of a string table message is negative.
+    #[error("{what} is {value}, a count cannot be negative")]
+    StringTableNegative {
+        /// Which one.
+        what: &'static str,
+        /// Its value.
+        value: i32,
+    },
+    /// A string table is created under the name of one that exists.
+    #[error("a string table named {name:?} exists already")]
+    StringTableDuplicate {
+        /// The name.
+        name: String,
+    },
+    /// An update names a table that does not exist.
+    #[error("there is no string table with id {id}, only {tables} exist")]
+    StringTableUnknown {
+        /// The id in the message.
+        id: i32,
+        /// How many tables exist.
+        tables: usize,
+    },
+    /// An entry's index is past the end of its table.
+    #[error("entry index {index} skips past the {entries} entries of the table")]
+    StringTableIndex {
+        /// The index.
+        index: u64,
+        /// How many entries the table has.
+        entries: usize,
+    },
+    /// An entry reuses a key from the history before that many keys were read.
+    #[error("key history slot {slot} is empty, only {filled} keys were read before it")]
+    StringTableHistory {
+        /// The slot.
+        slot: usize,
+        /// How many keys the message read before this entry.
+        filled: usize,
+    },
+    /// An entry reuses more bytes of a historic key than it has.
+    #[error("key prefix of {len} bytes is longer than the {available} bytes of the key it reuses")]
+    StringTablePrefix {
+        /// The prefix length.
+        len: usize,
+        /// The length of the historic key.
+        available: usize,
+    },
+    /// A new entry carries no key.
+    #[error("the new entry {index} has no key")]
+    StringTableNoKey {
+        /// The index of the entry.
+        index: usize,
+    },
+    /// An entry that exists is sent again under another key.
+    #[error("entry {index} is sent with key {sent:?}, the table has it as {kept:?}")]
+    StringTableKey {
+        /// The index.
+        index: usize,
+        /// The key in the message, lossily as text.
+        sent: String,
+        /// The key in the table, lossily as text.
+        kept: String,
+    },
+    /// A snapshot has fewer entries than its table.
+    #[error("the snapshot has {snapshot} entries, fewer than the {entries} the table has")]
+    StringTableSnapshot {
+        /// The entries in the snapshot.
+        snapshot: usize,
+        /// The entries in the table.
+        entries: usize,
+    },
+    /// A compressed block is not the size the message says.
+    #[error("the string data decompresses to {actual} bytes, the message declares {declared}")]
+    StringTableSize {
+        /// The size in the message.
+        declared: i32,
+        /// The size found.
+        actual: usize,
+    },
     /// Groups nest deeper than the limit.
     #[error("protobuf groups are nested deeper than {limit}")]
     ProtobufGroupDepth {

@@ -110,6 +110,40 @@ impl<'a> BitReader<'a> {
         Ok(Cow::Owned(bytes))
     }
 
+    /// Reads bytes up to a zero byte or until `limit` bytes are read, appending them to `out`
+    /// (the zero is consumed and not stored). Returns whether the zero was found.
+    ///
+    /// # Errors
+    ///
+    /// When the stream ends before the zero byte or the `limit`th byte.
+    pub fn read_terminated(&mut self, out: &mut Vec<u8>, limit: usize) -> Result<bool, Fault> {
+        for _ in 0..limit {
+            match self.read_bits(8)? as u8 {
+                0 => return Ok(true),
+                byte => out.push(byte),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Appends `count` bits to `out` as bytes, lowest bit first; a last partial byte has its
+    /// unused high bits zero.
+    ///
+    /// # Errors
+    ///
+    /// When fewer bits are left.
+    pub fn read_bits_into(&mut self, count: u64, out: &mut Vec<u8>) -> Result<(), Fault> {
+        self.check("bits", count)?;
+        let whole =
+            usize::try_from(count / 8).expect("the bits are in the data, which is in memory");
+        out.extend_from_slice(&self.read_bytes(whole)?);
+        let rest = (count % 8) as u32;
+        if rest > 0 {
+            out.push(self.read_bits(rest)? as u8);
+        }
+        Ok(())
+    }
+
     fn check(&self, what: &'static str, needed: u64) -> Result<(), Fault> {
         let available = self.bits_left();
         if needed > available {

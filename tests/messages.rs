@@ -297,7 +297,7 @@ fn a_string_table_snapshot_exposes_tables_and_items() {
         field_varint(4, 1),
     ]);
     let bytes = field_bytes(1, &table);
-    let snapshot = demo::StringTables::decode(&bytes).unwrap();
+    let snapshot = demo::StringTablesSnapshot::decode(&bytes).unwrap();
     let table = snapshot.tables().next().unwrap().unwrap();
     assert_eq!(
         (table.table_name, table.table_flags),
@@ -524,7 +524,7 @@ fn decoders_know_the_protobuf_name_of_their_message() {
         "CSVCMsg_PacketEntities"
     );
     assert_eq!(
-        <demo::StringTable as Decode>::NAME,
+        <demo::SnapshotTable as Decode>::NAME,
         "CDemoStringTables.table_t"
     );
 }

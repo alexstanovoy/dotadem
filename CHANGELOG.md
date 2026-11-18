@@ -32,8 +32,23 @@ All notable changes to this crate are documented here. The format follows
   and coordinate floats, vectors, normal vectors, angles and pointers.
 - Field paths: the 40 ops, their Huffman code built at compile time, and `read_field_paths`.
 - The `serializers` stage of the `dump` example.
+- `Entities`: the entity tracker. Applies `net_Tick` and `svc_PacketEntities` messages: creates entities
+  from the `instancebaseline` entries of their classes (parsed once, read again when the entry
+  changes), updates them, lets them leave and enter, deletes them, keeps the baselines the server
+  asks for, applies deltas in the order of their ticks, and raises `Created`, `Updated`,
+  `Deleted`, `Entered` and `Left` events with the changed paths. Values are read by path or by
+  dotted name, typed (`Entity::i32`, `f32`, `str`, `vector3`, `handle_at`, ...). `Handle`. A limit
+  on the values all entities hold (`Limits::max_entity_values`) and on waiting deltas.
+- `TickClock`: the numbering of ticks of a sequential reader, and which ticks end before a frame.
+- `BitReader::read_truncated_varint32`, `read_truncated_signed_varint32`, `read_truncated_varint64`.
+- The `entities` and `entityprops` stages of the `dump` example.
 
 ### Changed
+
+- Field values that are varints are read the way the game reads them: at most 5 bytes (10 for
+  64 bits), the last ends the number, and the bits above the width are dropped. Fields of a
+  64-bit alias type this crate does not know (`MatchID_t`) arrive with their high bits dropped
+  instead of failing the whole update.
 
 - The decoders of the string table snapshot are named `StringTablesSnapshot`, `SnapshotTable`
   and `SnapshotItem`.

@@ -41,6 +41,13 @@ pub const MAX_POLYMORPHIC_TYPES: usize = 256;
 /// Most classes a class table holds, and the greatest class id plus one.
 pub const MAX_CLASSES: usize = 1 << 16;
 
+/// Most values all entity states of a match store together: the entities, their baselines and
+/// the parsed class baselines. A value takes some 40 bytes, so the limit is a couple of hundred
+/// megabytes. Real matches store up to a few hundred thousand.
+pub const MAX_ENTITY_VALUES: usize = 1 << 22;
+/// Most packet entities messages held back until the update they are a delta from has been read.
+pub const MAX_DEFERRED_PACKETS: usize = 20;
+
 const _: () = assert!(MAX_PAYLOAD_BYTES <= MAX_FILE_BYTES);
 const _: () = assert!(MAX_DECOMPRESSED_BYTES <= MAX_FILE_BYTES);
 const _: () = assert!(MAX_PAYLOAD_BYTES <= u32::MAX as usize);
@@ -83,6 +90,10 @@ pub struct Limits {
     pub max_polymorphic_types: usize,
     /// Most classes in a class table; class ids are below it.
     pub max_classes: usize,
+    /// Most values all entity states store together.
+    pub max_entity_values: usize,
+    /// Most packet entities messages held back at once.
+    pub max_deferred_packets: usize,
 }
 
 impl Limits {
@@ -104,6 +115,8 @@ impl Limits {
         max_field_listings: MAX_FIELD_LISTINGS,
         max_polymorphic_types: MAX_POLYMORPHIC_TYPES,
         max_classes: MAX_CLASSES,
+        max_entity_values: MAX_ENTITY_VALUES,
+        max_deferred_packets: MAX_DEFERRED_PACKETS,
     };
 }
 

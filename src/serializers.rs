@@ -362,6 +362,12 @@ pub enum PathError {
         /// Its position in the dotted name.
         depth: usize,
     },
+    /// The class does not exist.
+    #[error("there is no class with the id {class_id}")]
+    UnknownClass {
+        /// The id.
+        class_id: u32,
+    },
     /// A segment below an array or vector is not an index.
     #[error("{segment:?} at name segment {depth} is not an element index")]
     BadIndex {

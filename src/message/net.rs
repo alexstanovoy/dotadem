@@ -96,6 +96,7 @@ messages! { NET_MESSAGES in "netmessages.proto";
             last_cmd_number_executed: u32 = 11,
             server_tick: u32 = 12,
             serialized_entities: &'a [u8] = 13,
+            has_pvs_vis_bits_deprecated: u32 = 16,
         }
         messages { alternate_baselines: AlternateBaseline = 15 }
     }

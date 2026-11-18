@@ -137,6 +137,52 @@ impl<'a> BitReader<'a> {
         varint("varint", 64, || self.read_bits(8).map(|byte| byte as u8))
     }
 
+    /// Reads a varint the way the game's own reader does, which entity fields are written for:
+    /// at most 5 bytes, the 5th ends the number whatever its top bit says, and the bits above
+    /// 32 are dropped. A field the game declares as 64 bits wide under a name this crate
+    /// does not know (an alias of `uint64`) is read as a 32-bit one by the readers that follow
+    /// the game, and arrives here with its high bits dropped.
+    ///
+    /// # Errors
+    ///
+    /// When the stream ends inside the number.
+    pub fn read_truncated_varint32(&mut self) -> Result<u32, Fault> {
+        Ok(self.read_truncated_varint(5)? as u32)
+    }
+
+    /// Reads a zigzag varint of 32 bits as [`read_truncated_varint32`](Self::read_truncated_varint32)
+    /// does. The sign is undone on all the 35 bits the 5 bytes hold, and the result then cut to 32,
+    /// as the game's reader does.
+    ///
+    /// # Errors
+    ///
+    /// When the stream ends inside the number.
+    pub fn read_truncated_signed_varint32(&mut self) -> Result<i32, Fault> {
+        let wide = self.read_truncated_varint(5)?;
+        Ok(((wide >> 1) ^ (wide & 1).wrapping_neg()) as i32)
+    }
+
+    /// As [`read_truncated_varint32`](Self::read_truncated_varint32) for 64 bits and 10 bytes.
+    ///
+    /// # Errors
+    ///
+    /// When the stream ends inside the number.
+    pub fn read_truncated_varint64(&mut self) -> Result<u64, Fault> {
+        self.read_truncated_varint(10)
+    }
+
+    fn read_truncated_varint(&mut self, bytes: u32) -> Result<u64, Fault> {
+        let mut value = 0u64;
+        for group in 0..bytes {
+            let byte = self.read_bits(8)?;
+            value |= u64::from(byte & 0x7f) << (7 * group);
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        Ok(value)
+    }
+
     /// Reads `len` bytes starting at the current bit, which need not be on a byte boundary:
     /// the bytes are borrowed when it is and copied when it is not.
     ///

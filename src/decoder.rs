@@ -4,7 +4,8 @@
 //! ([`Encoding`]: bit count, range, flags, encoder name), the way the game picks it; see
 //! [`Decoder::resolve`]. [`Decoder::decode`] then reads one [`Value`]. Every read is
 //! range-checked and every loop is bounded: a string stops after [`MAX_STRING_BYTES`] bytes, a
-//! binary block after [`MAX_BLOB_BYTES`], a varint after the bytes its type has.
+//! binary block after [`MAX_BLOB_BYTES`], a varint after the bytes its type has (the way the
+//! game reads them: see [`BitReader::read_truncated_varint32`]).
 
 use crate::bits::BitReader;
 use crate::error::Fault;
@@ -173,6 +174,97 @@ pub enum Value {
     Blob(Vec<u8>),
     /// The alternative serializer a polymorphic pointer selects, if it is set.
     Pointer(Option<u32>),
+}
+
+impl Value {
+    /// The boolean, if the value is one.
+    #[must_use]
+    pub fn as_bool(&self) -> Option<bool> {
+        match *self {
+            Self::Bool(flag) => Some(flag),
+            _ => None,
+        }
+    }
+
+    /// The value as an `i32`, if it is an integer that fits.
+    #[must_use]
+    pub fn as_i32(&self) -> Option<i32> {
+        match *self {
+            Self::I32(number) => Some(number),
+            Self::U32(number) => i32::try_from(number).ok(),
+            _ => None,
+        }
+    }
+
+    /// The value as a `u32`, if it is an integer that fits.
+    #[must_use]
+    pub fn as_u32(&self) -> Option<u32> {
+        match *self {
+            Self::U32(number) => Some(number),
+            Self::I32(number) => u32::try_from(number).ok(),
+            _ => None,
+        }
+    }
+
+    /// The value as an `i64`, if it is an integer that fits.
+    #[must_use]
+    pub fn as_i64(&self) -> Option<i64> {
+        match *self {
+            Self::I64(number) => Some(number),
+            Self::U64(number) => i64::try_from(number).ok(),
+            Self::I32(number) => Some(number.into()),
+            Self::U32(number) => Some(number.into()),
+            _ => None,
+        }
+    }
+
+    /// The value as a `u64`, if it is an integer that fits.
+    #[must_use]
+    pub fn as_u64(&self) -> Option<u64> {
+        match *self {
+            Self::U64(number) => Some(number),
+            Self::I64(number) => u64::try_from(number).ok(),
+            Self::U32(number) => Some(number.into()),
+            Self::I32(number) => u64::try_from(number).ok(),
+            _ => None,
+        }
+    }
+
+    /// The float, if the value is one.
+    #[must_use]
+    pub fn as_f32(&self) -> Option<f32> {
+        match *self {
+            Self::F32(number) => Some(number),
+            _ => None,
+        }
+    }
+
+    /// The components of a vector or angle triple, if the value is one.
+    #[must_use]
+    pub fn as_vector3(&self) -> Option<[f32; 3]> {
+        match *self {
+            Self::Vector3(components) => Some(components),
+            _ => None,
+        }
+    }
+
+    /// The bytes of a string or binary block.
+    #[must_use]
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::String(bytes) | Self::Blob(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// The text of a string, if the value is one and its bytes are UTF-8.
+    #[must_use]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(bytes) => std::str::from_utf8(bytes).ok(),
+            _ => None,
+        }
+    }
 }
 
 impl FloatDecoder {
@@ -397,23 +489,21 @@ impl Decoder {
     ///
     /// # Errors
     ///
-    /// When the stream ends inside it, or it is malformed: a varint that does not fit its type,
-    /// a binary block above [`MAX_BLOB_BYTES`], a polymorphic pointer selecting a type it
+    /// When the stream ends inside it, or it is malformed: a binary block above [`MAX_BLOB_BYTES`], a polymorphic pointer selecting a type it
     /// does not have.
     pub fn decode(&self, reader: &mut BitReader<'_>) -> Result<Value, Fault> {
         Ok(match *self {
             Self::Bool | Self::Pointer => Value::Bool(reader.read_bit()?),
-            Self::VarUnsigned32 => Value::U32(reader.read_varint32()?),
-            Self::VarSigned32 => {
-                let value = reader.read_varint32()?;
-                Value::I32((value >> 1) as i32 ^ -((value & 1) as i32))
-            }
-            Self::VarUnsigned64 => Value::U64(reader.read_varint64()?),
+            Self::VarUnsigned32 => Value::U32(reader.read_truncated_varint32()?),
+            Self::VarSigned32 => Value::I32(reader.read_truncated_signed_varint32()?),
+            Self::VarUnsigned64 => Value::U64(reader.read_truncated_varint64()?),
             Self::VarSigned64 => {
-                let value = reader.read_varint64()?;
+                let value = reader.read_truncated_varint64()?;
                 Value::I64((value >> 1) as i64 ^ -((value & 1) as i64))
             }
-            Self::MinusOne => Value::I32((reader.read_varint32()? as i32).wrapping_sub(1)),
+            Self::MinusOne => {
+                Value::I32((reader.read_truncated_varint32()? as i32).wrapping_sub(1))
+            }
             Self::Unsigned(bits) => Value::U32(reader.read_bits(u32::from(bits).min(32))?),
             Self::Signed(bits) => {
                 let bits = u32::from(bits).min(32);
@@ -431,7 +521,7 @@ impl Decoder {
                 Value::String(bytes)
             }
             Self::Blob => {
-                let size = reader.read_varint32()?;
+                let size = reader.read_truncated_varint32()?;
                 if size as usize > MAX_BLOB_BYTES {
                     return Err(Fault::BlobTooLarge {
                         size: size.into(),

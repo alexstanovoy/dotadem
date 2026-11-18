@@ -69,25 +69,22 @@ fn an_unsigned_varint_reads_the_largest_32_bit_number() {
 }
 
 #[test]
-fn a_varint_of_33_bits_is_an_error() {
+fn a_varint_of_35_bits_loses_the_bits_above_32_as_the_game_reads_it() {
+    // The 5th byte holds bits 28 to 34; a 64-bit id declared under an alias is written so.
     let writer = bits(&[(0xFF, 8), (0xFF, 8), (0xFF, 8), (0xFF, 8), (0x1F, 8)]);
     assert_eq!(
-        decode(Decoder::VarUnsigned32, &writer)
-            .unwrap_err()
-            .to_string(),
-        "varint varint does not fit in 32 bits"
+        decode(Decoder::VarUnsigned32, &writer),
+        Ok(Value::U32(u32::MAX))
     );
 }
 
 #[test]
-fn a_varint_that_never_ends_is_an_error() {
+fn a_varint_that_never_ends_stops_after_five_bytes() {
     let writer = bits(&[(0xFF, 8); 6]);
-    assert_eq!(
-        decode(Decoder::VarSigned32, &writer)
-            .unwrap_err()
-            .to_string(),
-        "varint varint does not fit in 32 bits"
-    );
+    let (value, rest) = decode_with_rest(Decoder::VarSigned32, &writer);
+    // The sign is undone on the 35 bits the 5 bytes hold, then the result cut to 32.
+    assert_eq!(value, Value::I32(0));
+    assert_eq!(rest, 8);
 }
 
 #[test]
@@ -140,18 +137,24 @@ fn a_signed_64_bit_varint_is_zigzag_encoded() {
 }
 
 #[test]
-fn a_64_bit_varint_of_65_bits_is_an_error() {
+fn a_64_bit_varint_of_65_bits_loses_the_bit_above_64() {
     let mut writer = BitWriter::default();
     for _ in 0..9 {
         writer.bits(0xFF, 8);
     }
     writer.bits(0x03, 8);
     assert_eq!(
-        decode(Decoder::VarUnsigned64, &writer)
-            .unwrap_err()
-            .to_string(),
-        "varint varint does not fit in 64 bits"
+        decode(Decoder::VarUnsigned64, &writer),
+        Ok(Value::U64(u64::MAX))
     );
+}
+
+#[test]
+fn a_64_bit_varint_that_never_ends_stops_after_ten_bytes() {
+    let writer = bits(&[(0x80, 8); 11]);
+    let (value, rest) = decode_with_rest(Decoder::VarUnsigned64, &writer);
+    assert_eq!(value, Value::U64(0));
+    assert_eq!(rest, 8);
 }
 
 #[test]

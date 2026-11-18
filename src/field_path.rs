@@ -223,8 +223,7 @@ fn read_five_bits(reader: &mut BitReader<'_>) -> Result<u32, Fault> {
 }
 
 fn read_signed(reader: &mut BitReader<'_>) -> Result<i64, Fault> {
-    let value = reader.read_varint32()?;
-    Ok(i64::from((value >> 1) as i32 ^ -((value & 1) as i32)))
+    reader.read_truncated_signed_varint32().map(i64::from)
 }
 
 /// Pushes `count` levels, each with an index read by `index`.

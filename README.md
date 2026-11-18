@@ -12,14 +12,16 @@ dependencies besides an error-derive macro, no `unsafe`, fuzzed against hostile 
 | Frames: command, tick, size, payload; Snappy-compressed payloads are decompressed | [`Demo::frames`], [`Frame`], [`FrameKind`] |
 | Net messages in the bit stream of a packet frame: type id and payload | [`packet_messages`], [`full_packet_messages`], [`NetMessage`] |
 | The protobuf message in a frame or a net message | [`Frame::decode`], [`NetMessage::decode`], [`DemoMessage`], [`Message`], the decoders in [`message`] |
+| String tables: creation, updates, clearing and snapshots applied in order, entries by index, key or class id | [`StringTables`], [`string_tables`] |
 | Message kinds (`EDemoCommands`, `NET_Messages`, `SVC_Messages`, the user-message and game-event enumerations) | [`kinds`] |
 | Building blocks | [`snappy::decompress`], [`bits::BitReader`], [`protobuf::Fields`] |
 
 A frame's payload and a net message's payload are protobuf messages. The decoders of
 [`message`] are written by hand, read only the fields a general reader uses (file header and
 info, string table, class and entity packet headers, ...), borrow strings and bytes from the
-input, and skip unknown fields and kinds. What is decoded further (string table contents,
-entity serializers and state, the game's own messages) is left to the layers above them.
+input, and skip unknown fields and kinds. [`StringTables`] is the state machine that applies the
+string table messages and decodes their entries. What is decoded further (entity serializers and
+state, the game's own messages) is left to the layers above.
 
 ```rust,no_run
 use dotadem::{Demo, FrameKind, packet_messages};
@@ -77,7 +79,7 @@ The `dump` example prints one line per message of a file (`cargo run --release -
 
 Every input is treated as hostile: reads are range-checked, every loop and allocation is bounded
 by [`Limits`] (file size, payload size, decompressed size, frames per file, net messages per
-packet), a Snappy block cannot declare more output than its input can encode, and a malformed
+packet, string tables, their entries and the bytes they store), a Snappy block cannot declare more output than its input can encode, and a malformed
 file or message is an [`Error`] or [`MessageError`] that names the frame, byte or bit it was
 found at, never a panic. The code has
 no `unsafe` (`#![forbid(unsafe_code)]`) and its readers are fuzzed (`fuzz/`, libFuzzer on stable

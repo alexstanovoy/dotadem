@@ -18,3 +18,12 @@ All notable changes to this crate are documented here. The format follows
 - The message kinds as constants (`kinds`) and the vendored protocol definitions (`proto/`,
   `definitions`), checked against each other by a test.
 - The `dump` example.
+- `StringTables`: the string table state machine (creation with Snappy-compressed data,
+  incremental updates with key history, fixed and variable size values, per-entry compression,
+  clearing, snapshots), with limits on tables, entries, value sizes and total bytes.
+- The `stringtables` stage of the `dump` example.
+
+### Changed
+
+- The decoders of the string table snapshot are named `StringTablesSnapshot`, `SnapshotTable`
+  and `SnapshotItem`.

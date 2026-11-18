@@ -34,7 +34,7 @@ fn walk<T>(elements: impl Iterator<Item = Result<T, MessageError>>, bound: usize
     yielded
 }
 
-fn walk_snapshot(snapshot: &demo::StringTables<'_>, bound: usize) {
+fn walk_snapshot(snapshot: &demo::StringTablesSnapshot<'_>, bound: usize) {
     for table in snapshot.tables().flatten() {
         walk(table.items(), bound);
         walk(table.items_clientside(), bound);

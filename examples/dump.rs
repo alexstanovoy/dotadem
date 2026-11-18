@@ -4,6 +4,8 @@
 //! cargo run --release --example dump -- messages match.dem
 //! ```
 //!
+//! Two stages: `messages` and `stringtables`.
+//!
 //! `messages` prints one line per message, in file order:
 //!
 //! ```text
@@ -18,6 +20,14 @@
 //! ASCII, `<name>_len` for the length of a bytes field and `<name>=<count>` for a repeated one.
 //! Players' names and ids are never printed.
 //!
+//! `stringtables` prints what the string table messages do, in file order, with the ticks of
+//! `messages`. A table creation: `<tick> create <id> "<name>" fixed=<bool> size=<n> bits=<n>
+//! flags=<n> varint=<bool>`; clearing all tables: `<tick> clear`; every entry stored by a message
+//! (a snapshot stores every entry of the tables it covers): `<tick> entry "<table>" <index>
+//! "<key>" <value>`. A value is `-` when the entry has none, otherwise `<length>:<hash>`, the
+//! FNV-1a 64-bit hash of its bytes in hex. At the end, the tables as they stand: `end table <id>
+//! "<name>" entries=<n>` and `end entry <id> <index> "<key>" <value>`. Keys are quoted like strings.
+//!
 //! Ticks count the way a streaming reader numbers them: the file header is tick -1, the frames up
 //! to and including the sync tick are tick 0, and after it a frame that stores another tick than
 //! the one before starts a new tick: the stored one, or the previous tick plus one when that is
@@ -27,7 +37,8 @@ use std::fmt::{Display, Write as _};
 use std::io::Write as _;
 
 use dotadem::message::net;
-use dotadem::{Demo, DemoMessage, FrameKind, Message, MessageError, packet_messages};
+use dotadem::string_tables::Table;
+use dotadem::{Demo, DemoMessage, FrameKind, Message, MessageError, StringTables, packet_messages};
 
 /// The tick a streaming reader assigns to each frame.
 struct Clock {
@@ -61,6 +72,20 @@ impl Clock {
     }
 }
 
+/// `bytes` in quotes, with `\xNN` for every byte outside printable ASCII and for `"` and `\`.
+fn quote(bytes: &[u8]) -> String {
+    let mut quoted = String::from("\"");
+    for &byte in bytes {
+        match byte {
+            b'"' | b'\\' => write!(quoted, "\\x{byte:02x}").unwrap(),
+            0x20..=0x7e => quoted.push(char::from(byte)),
+            _ => write!(quoted, "\\x{byte:02x}").unwrap(),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 /// One output line under construction.
 struct Line(String);
 
@@ -90,17 +115,9 @@ impl Line {
     }
 
     fn text(&mut self, name: &str, value: Option<&str>) {
-        let Some(value) = value else { return };
-        let mut quoted = String::from("\"");
-        for byte in value.bytes() {
-            match byte {
-                b'"' | b'\\' => write!(quoted, "\\x{byte:02x}").unwrap(),
-                0x20..=0x7e => quoted.push(char::from(byte)),
-                _ => write!(quoted, "\\x{byte:02x}").unwrap(),
-            }
+        if let Some(value) = value {
+            self.field(name, quote(value.as_bytes()));
         }
-        quoted.push('"');
-        self.field(name, quoted);
     }
 
     fn bytes_len(&mut self, name: &str, value: Option<&[u8]>) {
@@ -253,24 +270,14 @@ fn describe_entities(
     Ok(())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
-    let (Some(stage), Some(path), None) = (args.next(), args.next(), args.next()) else {
-        return Err("usage: dump messages <file.dem>".into());
-    };
-    if stage != "messages" {
-        return Err(format!("unknown stage {stage:?}; known: messages").into());
-    }
-    let bytes = std::fs::read(&path)?;
-    let demo = Demo::parse(&bytes)?;
-    let mut out = std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
+fn messages(
+    demo: &Demo<'_>,
+    out: &mut impl std::io::Write,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut clock = Clock::new();
     for frame in demo.frames() {
         let frame = frame?;
-        let tick = clock.tick_of(
-            frame.kind,
-            frame.tick.map_or(-1, |tick| i64::from(tick as i32)),
-        );
+        let tick = clock.tick_of(frame.kind, stored_tick(frame.tick));
         let mut line = Line::new(
             tick,
             &format!("D{}", frame.kind.code()),
@@ -287,6 +294,118 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             describe_net(&mut line, &message.decode()?)?;
             writeln!(out, "{}", line.0)?;
         }
+    }
+    Ok(())
+}
+
+/// The tick as the file stores it, `-1` for none.
+fn stored_tick(tick: Option<u32>) -> i64 {
+    tick.map_or(-1, |tick| i64::from(tick as i32))
+}
+
+/// FNV-1a, 64 bits.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn value_text(value: Option<&[u8]>) -> String {
+    value.map_or_else(
+        || "-".to_owned(),
+        |value| format!("{}:{:016x}", value.len(), fnv1a(value)),
+    )
+}
+
+fn entry_line(tick: &str, table: &Table, index: usize, out: &mut Vec<u8>) {
+    let entry = table.get(index).expect("the entry was stored");
+    writeln!(
+        out,
+        "{tick} entry {} {index} {} {}",
+        quote(table.name().as_bytes()),
+        quote(entry.key),
+        value_text(entry.value)
+    )
+    .unwrap();
+}
+
+fn string_tables(
+    demo: &Demo<'_>,
+    out: &mut impl std::io::Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut clock = Clock::new();
+    let mut tables = StringTables::default();
+    // The lines of one message are written after it is applied: the closure cannot return an error.
+    let mut lines = Vec::new();
+    for frame in demo.frames() {
+        let frame = frame?;
+        let tick = clock
+            .tick_of(frame.kind, stored_tick(frame.tick))
+            .to_string();
+        let frame_message = frame.decode()?;
+        tables.apply_frame(&frame_message, |table, index| {
+            entry_line(&tick, table, index, &mut lines)
+        })?;
+        out.write_all(&std::mem::take(&mut lines))?;
+        let DemoMessage::Packet(packet) = frame_message else {
+            continue;
+        };
+        for message in packet.messages() {
+            let message = message?;
+            let message = message.decode()?;
+            match &message {
+                Message::CreateStringTable(create) => writeln!(
+                    lines,
+                    "{tick} create {} {} fixed={} size={} bits={} flags={} varint={}",
+                    tables.len(),
+                    quote(create.name.unwrap_or_default().as_bytes()),
+                    create.user_data_fixed_size.unwrap_or(false),
+                    create.user_data_size.unwrap_or(0),
+                    create.user_data_size_bits.unwrap_or(0),
+                    create.flags.unwrap_or(0),
+                    create.using_varint_bitcounts.unwrap_or(false)
+                )?,
+                Message::ClearAllStringTables(_) => writeln!(lines, "{tick} clear")?,
+                _ => {}
+            }
+            tables.apply_message(&message, |table, index| {
+                entry_line(&tick, table, index, &mut lines)
+            })?;
+            out.write_all(&std::mem::take(&mut lines))?;
+        }
+    }
+    for (id, table) in tables.iter().enumerate() {
+        writeln!(
+            out,
+            "end table {id} {} entries={}",
+            quote(table.name().as_bytes()),
+            table.len()
+        )?;
+        for entry in table.entries() {
+            writeln!(
+                out,
+                "end entry {id} {} {} {}",
+                entry.index,
+                quote(entry.key),
+                value_text(entry.value)
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let (Some(stage), Some(path), None) = (args.next(), args.next(), args.next()) else {
+        return Err("usage: dump messages|stringtables <file.dem>".into());
+    };
+    let bytes = std::fs::read(&path)?;
+    let demo = Demo::parse(&bytes)?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
+    match stage.as_str() {
+        "messages" => messages(&demo, &mut out)?,
+        "stringtables" => string_tables(&demo, &mut out)?,
+        _ => return Err(format!("unknown stage {stage:?}; known: messages, stringtables").into()),
     }
     out.flush()?;
     Ok(())

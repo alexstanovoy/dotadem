@@ -4,7 +4,7 @@
 //! cargo run --release --example dump -- messages match.dem
 //! ```
 //!
-//! Four stages: `messages`, `stringtables`, `serializers` and `decoders`.
+//! Six stages: `messages`, `stringtables`, `serializers`, `decoders`, `entities` and `entityprops`.
 //!
 //! `messages` prints one line per message, in file order:
 //!
@@ -48,10 +48,23 @@
 //! fails ends the stream there as `<description> <n> error`. Polymorphic pointers and binary
 //! blocks are left out.
 //!
-//! Ticks count the way a streaming reader numbers them: the file header is tick -1, the frames up
-//! to and including the sync tick are tick 0, and after it a frame that stores another tick than
-//! the one before starts a new tick: the stored one, or the previous tick plus one when that is
-//! higher.
+//! `entities` applies the entity packets and prints one line per effect, in the tick of the packet:
+//! `<tick> create|update|delete|enter|leave <index> <serial> <class>`; an update adds the number of
+//! paths it changed and the FNV-1a 64-bit hash (hex) of their lines `<path> <value>\n` in the order
+//! of the update, the values read from the entity after the packet. A value is rendered as in
+//! `decoders`, with `-` for none, `p1` for a pointer that is set, `s` and the quoted text for a
+//! string and `x<length>:<hash>` for a binary block.
+//!
+//! `entityprops` prints, at the end of every 30th tick (synthetic ticks included), the entities
+//! a consumer of the match reads: the game rules, the player resource, the team data of both sides,
+//! every hero, and the items and abilities the heroes refer to: `<tick> entity <index> <serial>
+//! <class> props=<n>`, then `+ <path> <dotted name> <value>` for each value that is new or
+//! different from what was printed of that entity (same index and serial) at the last sample
+//! and `- <path>` for each that is gone. The first sample of an entity is its whole state.
+//!
+//! Ticks count the way a streaming reader numbers them, see [`TickClock`].
+
+mod entities;
 
 use std::collections::BTreeMap;
 use std::fmt::{Display, Write as _};
@@ -62,41 +75,9 @@ use dotadem::message::net;
 use dotadem::serializers::{Field, FieldKind, SerializerId, Serializers};
 use dotadem::string_tables::Table;
 use dotadem::{
-    Classes, Decoder, Demo, DemoMessage, FieldOp, FrameKind, Message, MessageError, StringTables,
+    Classes, Decoder, Demo, DemoMessage, FieldOp, Message, MessageError, StringTables, TickClock,
     Value, packet_messages,
 };
-
-/// The tick a streaming reader assigns to each frame.
-struct Clock {
-    tick: i64,
-    sync_seen: bool,
-    header_done: bool,
-}
-
-impl Clock {
-    fn new() -> Self {
-        Self {
-            tick: -1,
-            sync_seen: false,
-            header_done: false,
-        }
-    }
-
-    /// The tick of a frame of `kind` that the file stores as `stored` (`-1` for no tick).
-    fn tick_of(&mut self, kind: FrameKind, stored: i64) -> i64 {
-        if !self.header_done {
-            self.header_done = true;
-            return -1;
-        }
-        if !self.sync_seen {
-            self.tick = self.tick.max(0);
-            self.sync_seen = kind == FrameKind::SyncTick;
-        } else if stored != self.tick {
-            self.tick = (self.tick + 1).max(stored);
-        }
-        self.tick
-    }
-}
 
 /// `bytes` in quotes, with `\xNN` for every byte outside printable ASCII and for `"` and `\`.
 fn quote(bytes: &[u8]) -> String {
@@ -300,10 +281,10 @@ fn messages(
     demo: &Demo<'_>,
     out: &mut impl std::io::Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut clock = Clock::new();
+    let mut clock = TickClock::new();
     for frame in demo.frames() {
         let frame = frame?;
-        let tick = clock.tick_of(frame.kind, stored_tick(frame.tick));
+        let tick = clock.frame(frame.kind, frame.tick).tick;
         let mut line = Line::new(
             tick,
             &format!("D{}", frame.kind.code()),
@@ -311,7 +292,10 @@ fn messages(
         );
         describe_demo(&mut line, &frame.decode()?)?;
         writeln!(out, "{}", line.0)?;
-        if !matches!(frame.kind, FrameKind::Packet | FrameKind::SignonPacket) {
+        if !matches!(
+            frame.kind,
+            dotadem::FrameKind::Packet | dotadem::FrameKind::SignonPacket
+        ) {
             continue;
         }
         for message in packet_messages(&frame.payload) {
@@ -322,11 +306,6 @@ fn messages(
         }
     }
     Ok(())
-}
-
-/// The tick as the file stores it, `-1` for none.
-fn stored_tick(tick: Option<u32>) -> i64 {
-    tick.map_or(-1, |tick| i64::from(tick as i32))
 }
 
 /// FNV-1a, 64 bits.
@@ -359,15 +338,13 @@ fn string_tables(
     demo: &Demo<'_>,
     out: &mut impl std::io::Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut clock = Clock::new();
+    let mut clock = TickClock::new();
     let mut tables = StringTables::default();
     // The lines of one message are written after it is applied: the closure cannot return an error.
     let mut lines = Vec::new();
     for frame in demo.frames() {
         let frame = frame?;
-        let tick = clock
-            .tick_of(frame.kind, stored_tick(frame.tick))
-            .to_string();
+        let tick = clock.frame(frame.kind, frame.tick).tick.to_string();
         let frame_message = frame.decode()?;
         tables.apply_frame(&frame_message, |table, index| {
             entry_line(&tick, table, index, &mut lines)
@@ -706,7 +683,7 @@ fn decoder_stage(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let (Some(stage), Some(path), None) = (args.next(), args.next(), args.next()) else {
-        return Err("usage: dump messages|stringtables|serializers|decoders <file.dem>".into());
+        return Err("usage: dump messages|stringtables|serializers|decoders|entities|entityprops <file.dem>".into());
     };
     let bytes = std::fs::read(&path)?;
     let demo = Demo::parse(&bytes)?;
@@ -716,9 +693,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "stringtables" => string_tables(&demo, &mut out)?,
         "serializers" => serializer_stage(&demo, &mut out)?,
         "decoders" => decoder_stage(&demo, &mut out)?,
+        "entities" => entities::run(&demo, &mut out, entities::Stage::Events)?,
+        "entityprops" => entities::run(&demo, &mut out, entities::Stage::Properties)?,
         _ => {
             return Err(format!(
-                "unknown stage {stage:?}; known: messages, stringtables, serializers, decoders"
+                "unknown stage {stage:?}; known: messages, stringtables, serializers, decoders, entities, entityprops"
             )
             .into());
         }

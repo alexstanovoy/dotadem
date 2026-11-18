@@ -1,6 +1,7 @@
 # Coverage-guided fuzz targets for every reader of the crate: the frame iterator (with the
-# packets of the frames it yields), the Snappy decompressor, the net messages of a packet and the
-# decoders of the messages in frames and packets.
+# packets of the frames it yields), the Snappy decompressor, the net messages of a packet, the
+# decoders of the messages in frames and packets, the string tables, the flattened serializers,
+# the field path ops and the field decoders.
 # A workspace of its own: the fuzzer's flags and libFuzzer stay out of the main build.
 # `fuzz.sh` builds and runs them on stable Rust.
 [package]
@@ -63,6 +64,27 @@ bench = false
 [[bin]]
 name = "string_tables"
 path = "fuzz_targets/string_tables.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "serializers"
+path = "fuzz_targets/serializers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "field_paths"
+path = "fuzz_targets/field_paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "field_decoders"
+path = "fuzz_targets/field_decoders.rs"
 test = false
 doc = false
 bench = false

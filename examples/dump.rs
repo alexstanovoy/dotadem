@@ -4,7 +4,7 @@
 //! cargo run --release --example dump -- messages match.dem
 //! ```
 //!
-//! Two stages: `messages` and `stringtables`.
+//! Four stages: `messages`, `stringtables`, `serializers` and `decoders`.
 //!
 //! `messages` prints one line per message, in file order:
 //!
@@ -28,17 +28,43 @@
 //! FNV-1a 64-bit hash of its bytes in hex. At the end, the tables as they stand: `end table <id>
 //! "<name>" entries=<n>` and `end entry <id> <index> "<key>" <value>`. Keys are quoted like strings.
 //!
+//! `serializers` prints the layout of the entities once the send tables and the class info are read:
+//! `fieldop <index> <name> <weight> <code>` per field path op (the code's bits in reading order),
+//! `class_bits <n>`, then per class by id `class <id> "<network name>" <serializer>/<version>`
+//! followed by one line per node of its field tree that stores something, depth first in field
+//! order: `<path> "<dotted name>" "<type>" <decoder>`. A path is the field indices joined by `/`.
+//! The elements of an array are listed one by one (the name segment is the index in four digits),
+//! the element of a vector once, as `*`; the alternatives of a polymorphic pointer follow it, with
+//! `@<alternative>` added to the pointer's component. Arrays and nested serializers store nothing
+//! and have no line of their own. The decoder is [`Decoder`](dotadem::Decoder)'s `Display`, with
+//! the alternatives (`name/version,...`) after a polymorphic pointer.
+//!
+//! `decoders` runs every distinct decoder of the entity layout (by its description, in order) on a
+//! pseudo-random bit stream: 4096 bytes of xorshift64 output (`x ^= x << 13; x ^= x >> 7; x ^= x
+//! << 17`, byte = bits 40 to 47 of `x`) seeded with the FNV-1a hash of the description, decoded up
+//! to 200 times while fewer than 27000 bits are consumed. A line per value: `<description> <n>
+//! <value> <bit position after>`, a value being `b0`/`b1`, `i`, `l` or `f` and the hex of the
+//! bits, `v` and the hex of each component joined by commas, or `s` for a string; a read that
+//! fails ends the stream there as `<description> <n> error`. Polymorphic pointers and binary
+//! blocks are left out.
+//!
 //! Ticks count the way a streaming reader numbers them: the file header is tick -1, the frames up
 //! to and including the sync tick are tick 0, and after it a frame that stores another tick than
 //! the one before starts a new tick: the stored one, or the previous tick plus one when that is
 //! higher.
 
+use std::collections::BTreeMap;
 use std::fmt::{Display, Write as _};
 use std::io::Write as _;
 
+use dotadem::bits::BitReader;
 use dotadem::message::net;
+use dotadem::serializers::{Field, FieldKind, SerializerId, Serializers};
 use dotadem::string_tables::Table;
-use dotadem::{Demo, DemoMessage, FrameKind, Message, MessageError, StringTables, packet_messages};
+use dotadem::{
+    Classes, Decoder, Demo, DemoMessage, FieldOp, FrameKind, Message, MessageError, StringTables,
+    Value, packet_messages,
+};
 
 /// The tick a streaming reader assigns to each frame.
 struct Clock {
@@ -394,10 +420,293 @@ fn string_tables(
     Ok(())
 }
 
+/// Deepest nesting of serializers the dump follows.
+const MAX_DUMP_DEPTH: usize = 64;
+
+struct SerializerDump<'a> {
+    serializers: &'a Serializers,
+    out: &'a mut Vec<u8>,
+}
+
+impl SerializerDump<'_> {
+    fn children(
+        &mut self,
+        id: SerializerId,
+        path: &str,
+        name: &str,
+        depth: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let serializers = self.serializers;
+        for (index, field) in serializers.fields(id).enumerate() {
+            let path = if path.is_empty() {
+                index.to_string()
+            } else {
+                format!("{path}/{index}")
+            };
+            let name = if name.is_empty() {
+                field.name().to_owned()
+            } else {
+                format!("{name}.{}", field.name())
+            };
+            self.field(field, &path, &name, depth)?;
+        }
+        Ok(())
+    }
+
+    fn field(
+        &mut self,
+        field: &Field,
+        path: &str,
+        name: &str,
+        depth: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if depth > MAX_DUMP_DEPTH {
+            return Err(format!("serializers nest deeper than {MAX_DUMP_DEPTH} levels").into());
+        }
+        if let Some(decoder) = field.decoder() {
+            write!(
+                self.out,
+                "{path} {} {} {decoder}",
+                quote(name.as_bytes()),
+                quote(field.field_type().to_string().as_bytes())
+            )?;
+            if let FieldKind::PolymorphicPointer(types) = field.kind() {
+                for (index, &id) in types.iter().enumerate() {
+                    let serializer = self.serializers.serializer(id);
+                    let separator = if index == 0 { ':' } else { ',' };
+                    write!(
+                        self.out,
+                        "{separator}{}/{}",
+                        serializer.name(),
+                        serializer.version()
+                    )?;
+                }
+            }
+            writeln!(self.out)?;
+        }
+        match field.kind() {
+            FieldKind::Value(_) => {}
+            FieldKind::Struct(id) | FieldKind::Pointer(id) => {
+                self.children(*id, path, name, depth + 1)?;
+            }
+            FieldKind::PolymorphicPointer(types) => {
+                for (alternative, &id) in types.iter().enumerate() {
+                    self.children(id, &format!("{path}@{alternative}"), name, depth + 1)?;
+                }
+            }
+            FieldKind::Array { length, element } => {
+                for index in 0..*length {
+                    self.field(
+                        element,
+                        &format!("{path}/{index}"),
+                        &format!("{name}.{index:04}"),
+                        depth + 1,
+                    )?;
+                }
+            }
+            FieldKind::Vector { element } => {
+                self.field(
+                    element,
+                    &format!("{path}/*"),
+                    &format!("{name}.*"),
+                    depth + 1,
+                )?;
+            }
+            _ => return Err("a kind of field this dump does not know".into()),
+        }
+        Ok(())
+    }
+}
+
+fn dump_classes(
+    serializers: &Serializers,
+    classes: &Classes,
+    out: &mut impl std::io::Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for op in FieldOp::ALL {
+        let (code, length) = op.code();
+        let bits: String = (0..length)
+            .map(|bit| if code >> bit & 1 == 1 { '1' } else { '0' })
+            .collect();
+        writeln!(
+            out,
+            "fieldop {} {} {} {bits}",
+            op as u8,
+            op.name(),
+            op.weight()
+        )?;
+    }
+    writeln!(out, "class_bits {}", classes.id_bits())?;
+    let mut lines = Vec::new();
+    for class in classes.iter() {
+        let serializer = serializers.serializer(class.serializer());
+        writeln!(
+            out,
+            "class {} {} {}/{}",
+            class.id(),
+            quote(class.name().as_bytes()),
+            serializer.name(),
+            serializer.version()
+        )?;
+        SerializerDump {
+            serializers,
+            out: &mut lines,
+        }
+        .children(class.serializer(), "", "", 0)?;
+        out.write_all(&std::mem::take(&mut lines))?;
+    }
+    Ok(())
+}
+
+/// The serializers and classes once the send tables and the class info are read.
+fn layout(demo: &Demo<'_>) -> Result<(Serializers, Classes), Box<dyn std::error::Error>> {
+    let mut max_classes = None;
+    let mut serializers = None;
+    for frame in demo.frames() {
+        let frame = frame?;
+        match frame.decode()? {
+            DemoMessage::SendTables(tables) => {
+                serializers = Some(Serializers::from_bytes(tables.serializer()?)?);
+            }
+            DemoMessage::ClassInfo(info) => {
+                let serializers =
+                    serializers.ok_or("the class info comes before the send tables")?;
+                let max_classes =
+                    max_classes.ok_or("the class info comes before the server info")?;
+                let classes = Classes::new(&serializers, &info, max_classes)?;
+                return Ok((serializers, classes));
+            }
+            DemoMessage::Packet(packet) => {
+                for message in packet.messages() {
+                    if let Message::ServerInfo(info) = message?.decode()? {
+                        max_classes = info.max_classes;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("the file has no class info".into())
+}
+
+fn serializer_stage(
+    demo: &Demo<'_>,
+    out: &mut impl std::io::Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (serializers, classes) = layout(demo)?;
+    dump_classes(&serializers, &classes, out)
+}
+
+/// Every decoder below a field, by description.
+fn collect_decoders(
+    serializers: &Serializers,
+    field: &Field,
+    found: &mut BTreeMap<String, Decoder>,
+    depth: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if depth > MAX_DUMP_DEPTH {
+        return Err(format!("serializers nest deeper than {MAX_DUMP_DEPTH} levels").into());
+    }
+    if let Some(decoder) = field.decoder() {
+        found.insert(decoder.to_string(), decoder);
+    }
+    let serializer_ids: &[SerializerId] = match field.kind() {
+        FieldKind::Value(_) => &[],
+        FieldKind::Struct(id) | FieldKind::Pointer(id) => std::slice::from_ref(id),
+        FieldKind::PolymorphicPointer(ids) => ids,
+        FieldKind::Array { element, .. } | FieldKind::Vector { element } => {
+            return collect_decoders(serializers, element, found, depth + 1);
+        }
+        _ => return Err("a kind of field this dump does not know".into()),
+    };
+    for &id in serializer_ids {
+        for child in serializers.fields(id) {
+            collect_decoders(serializers, child, found, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn hex_bits(value: f32) -> String {
+    format!("{:08x}", value.to_bits())
+}
+
+fn canonical(value: &Value) -> String {
+    let components = |values: &[f32]| {
+        let hex: Vec<String> = values.iter().map(|&value| hex_bits(value)).collect();
+        format!("v{}", hex.join(","))
+    };
+    match value {
+        Value::Bool(flag) => format!("b{}", u8::from(*flag)),
+        Value::U32(number) => format!("i{number:08x}"),
+        Value::I32(number) => format!("i{:08x}", *number as u32),
+        Value::U64(number) => format!("l{number:016x}"),
+        Value::I64(number) => format!("l{:016x}", *number as u64),
+        Value::F32(number) => format!("f{}", hex_bits(*number)),
+        Value::Vector2(values) => components(values),
+        Value::Vector3(values) => components(values),
+        Value::Vector4(values) => components(values),
+        Value::String(_) => "s".to_owned(),
+        _ => "-".to_owned(),
+    }
+}
+
+const STREAM_BYTES: usize = 4096;
+const MAX_VALUES: usize = 200;
+const STOP_BITS: u64 = 27000;
+
+fn decoder_stage(
+    demo: &Demo<'_>,
+    out: &mut impl std::io::Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (serializers, classes) = layout(demo)?;
+    let mut found = BTreeMap::new();
+    for class in classes.iter() {
+        for field in serializers.fields(class.serializer()) {
+            collect_decoders(&serializers, field, &mut found, 0)?;
+        }
+    }
+    for (description, decoder) in &found {
+        if matches!(decoder, Decoder::PolymorphicPointer { .. } | Decoder::Blob) {
+            continue;
+        }
+        let mut state = fnv1a(description.as_bytes());
+        let data: Vec<u8> = (0..STREAM_BYTES)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 40) as u8
+            })
+            .collect();
+        let mut reader = BitReader::new(&data);
+        for n in 0..MAX_VALUES {
+            if reader.position() >= STOP_BITS {
+                break;
+            }
+            match decoder.decode(&mut reader) {
+                Ok(value) => {
+                    writeln!(
+                        out,
+                        "{description} {n} {} {}",
+                        canonical(&value),
+                        reader.position()
+                    )?;
+                }
+                Err(_) => {
+                    writeln!(out, "{description} {n} error")?;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let (Some(stage), Some(path), None) = (args.next(), args.next(), args.next()) else {
-        return Err("usage: dump messages|stringtables <file.dem>".into());
+        return Err("usage: dump messages|stringtables|serializers|decoders <file.dem>".into());
     };
     let bytes = std::fs::read(&path)?;
     let demo = Demo::parse(&bytes)?;
@@ -405,7 +714,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match stage.as_str() {
         "messages" => messages(&demo, &mut out)?,
         "stringtables" => string_tables(&demo, &mut out)?,
-        _ => return Err(format!("unknown stage {stage:?}; known: messages, stringtables").into()),
+        "serializers" => serializer_stage(&demo, &mut out)?,
+        "decoders" => decoder_stage(&demo, &mut out)?,
+        _ => {
+            return Err(format!(
+                "unknown stage {stage:?}; known: messages, stringtables, serializers, decoders"
+            )
+            .into());
+        }
     }
     out.flush()?;
     Ok(())

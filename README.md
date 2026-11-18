@@ -1,8 +1,8 @@
 # dotadem
 
-Reads the container of Source 2 demo (replay) files: the file header, the frames, their
-Snappy-compressed payloads, and the net messages inside packets. Pure Rust, no dependencies
-besides an error-derive macro, no `unsafe`, fuzzed against hostile input.
+Reads Source 2 demo (replay) files: the file header, the frames, their Snappy-compressed
+payloads, the net messages inside packets, and the protobuf messages of both. Pure Rust, no
+dependencies besides an error-derive macro, no `unsafe`, fuzzed against hostile input.
 
 ## What it reads
 
@@ -11,10 +11,15 @@ besides an error-derive macro, no `unsafe`, fuzzed against hostile input.
 | File header: the `PBDEMS2\0` magic and two offsets | [`Demo::parse`], [`Header`] |
 | Frames: command, tick, size, payload; Snappy-compressed payloads are decompressed | [`Demo::frames`], [`Frame`], [`FrameKind`] |
 | Net messages in the bit stream of a packet frame: type id and payload | [`packet_messages`], [`full_packet_messages`], [`NetMessage`] |
+| The protobuf message in a frame or a net message | [`Frame::decode`], [`NetMessage::decode`], [`DemoMessage`], [`Message`], the decoders in [`message`] |
+| Message kinds (`EDemoCommands`, `NET_Messages`, `SVC_Messages`, the user-message and game-event enumerations) | [`kinds`] |
 | Building blocks | [`snappy::decompress`], [`bits::BitReader`], [`protobuf::Fields`] |
 
-A frame's payload and a net message's payload are protobuf messages. Decoding them needs
-message definitions, which this crate deliberately does not bundle: it hands out the bytes.
+A frame's payload and a net message's payload are protobuf messages. The decoders of
+[`message`] are written by hand, read only the fields a general reader uses (file header and
+info, string table, class and entity packet headers, ...), borrow strings and bytes from the
+input, and skip unknown fields and kinds. What is decoded further (string table contents,
+entity serializers and state, the game's own messages) is left to the layers above them.
 
 ```rust,no_run
 use dotadem::{Demo, FrameKind, packet_messages};
@@ -33,17 +38,48 @@ for frame in demo.frames() {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+```rust,no_run
+use dotadem::{Demo, DemoMessage, Message};
+
+let bytes = std::fs::read("match.dem")?;
+let demo = Demo::parse(&bytes)?;
+for frame in demo.frames() {
+    let frame = frame?;
+    if let DemoMessage::Packet(packet) = frame.decode()? {
+        for message in packet.messages() {
+            if let Message::Tick(tick) = message?.decode()? {
+                println!("server tick {:?}", tick.tick);
+            }
+        }
+    }
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 The caller reads the file (and decompresses it, when it was stored compressed): the crate works
 on byte slices and does no I/O. Payloads of uncompressed frames are borrowed from the slice,
 decompressed ones are owned. A net message is borrowed when it starts on a byte boundary and
 copied otherwise, as the bit stream does not align messages.
+
+## Protocol definitions
+
+The message definitions come from Valve's protobuf files as collected by the community
+repository [SteamTracking/Protobufs](https://github.com/SteamTracking/Protobufs) (Unlicense). The
+files the crate reads from are copied unchanged into `proto/`; `proto/SOURCE.md` pins the commit
+and lists them. The crate does not compile them: a test parses their text and checks every
+field number, field type and enumeration value the decoders use, so a definition that changes
+upstream fails by name when the files are updated.
+
+The `dump` example prints one line per message of a file (`cargo run --release --example dump
+-- messages match.dem`); its output format is described in the example.
 
 ## Untrusted input
 
 Every input is treated as hostile: reads are range-checked, every loop and allocation is bounded
 by [`Limits`] (file size, payload size, decompressed size, frames per file, net messages per
 packet), a Snappy block cannot declare more output than its input can encode, and a malformed
-file is an [`Error`] that names the frame, byte or bit it was found at, never a panic. The code has
+file or message is an [`Error`] or [`MessageError`] that names the frame, byte or bit it was
+found at, never a panic. The code has
 no `unsafe` (`#![forbid(unsafe_code)]`) and its readers are fuzzed (`fuzz/`, libFuzzer on stable
 Rust).
 

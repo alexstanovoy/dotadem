@@ -13,7 +13,8 @@
 # The corpora and findings live outside the repository, in $FUZZ_DATA
 # (default ~/.cache/dotadem-fuzz). Each
 # target keeps its corpus in corpus/<target> there and writes what it finds
-# to artifacts/<target>. An input slower than FUZZ_TIMEOUT seconds (30) is a
+# to artifacts/<target>. The hand-built seeds in fuzz/corpus/<target> are read as well, never
+# written. An input slower than FUZZ_TIMEOUT seconds (30) is a
 # hang. A process may map 4 GiB at most: without a sanitizer libFuzzer sees
 # no single allocation, and its RSS limit misses zeroed pages never touched,
 # so an oversized allocation fails (and aborts) instead.
@@ -29,6 +30,11 @@ limits=(-timeout="${FUZZ_TIMEOUT:-30}" -rss_limit_mb=2048)
 
 build() {
     cargo build --manifest-path "$here/Cargo.toml" --release --bins --target "$triple"
+}
+
+# The seed directories of a target that has some, as extra corpus arguments.
+seeds() {
+    if [[ -d "$here/corpus/$1" ]]; then echo "$here/corpus/$1"; fi
 }
 
 # The longest input worth mutating.
@@ -65,7 +71,7 @@ run)
     mkdir -p "$data/corpus/$target" "$data/artifacts/$target"
     ulimit -v $((4 << 20))
     exec "$here/target/$triple/release/$target" -artifact_prefix="$data/artifacts/$target/" \
-        "${limits[@]}" -max_len="$(max_len "$target")" "$data/corpus/$target" "$@"
+        "${limits[@]}" -max_len="$(max_len "$target")" "$data/corpus/$target" $(seeds "$target") "$@"
     ;;
 campaign)
     seconds=${2:?how long}
@@ -80,7 +86,7 @@ campaign)
         "$here/target/$triple/release/$target" -artifact_prefix="$data/artifacts/$target/" \
             -fork="$jobs" -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
             -max_total_time="$seconds" "${limits[@]}" -max_len="$(max_len "$target")" \
-            "$data/corpus/$target" >"$log" 2>&1 &
+            "$data/corpus/$target" $(seeds "$target") >"$log" 2>&1 &
         logs[$!]=$log
     done
     watchdog &
@@ -93,7 +99,7 @@ campaign)
     find "$data/artifacts" -mindepth 2 -type f | sort
     ;;
 *)
-    sed -n '2,19p' "$0"
+    sed -n "2,20p" "$0"
     exit 2
     ;;
 esac

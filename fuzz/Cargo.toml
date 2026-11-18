@@ -1,5 +1,6 @@
 # Coverage-guided fuzz targets for every reader of the crate: the frame iterator (with the
-# packets of the frames it yields), the Snappy decompressor and the net messages of a packet.
+# packets of the frames it yields), the Snappy decompressor, the net messages of a packet and the
+# decoders of the messages in frames and packets.
 # A workspace of its own: the fuzzer's flags and libFuzzer stay out of the main build.
 # `fuzz.sh` builds and runs them on stable Rust.
 [package]
@@ -41,6 +42,20 @@ bench = false
 [[bin]]
 name = "packet"
 path = "fuzz_targets/packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demo_messages"
+path = "fuzz_targets/demo_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_messages"
+path = "fuzz_targets/net_messages.rs"
 test = false
 doc = false
 bench = false

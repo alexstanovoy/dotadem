@@ -1,0 +1,124 @@
+//! A bounded little-endian bit reader: the bit order of Source 2's net message streams, where
+//! the first bit read is the lowest bit of the first byte.
+
+use std::borrow::Cow;
+
+use crate::bytes::varint;
+use crate::error::Fault;
+
+/// Reads bits, ubitvars, varints and byte runs from a slice, every read range-checked.
+#[derive(Clone, Debug)]
+pub struct BitReader<'a> {
+    data: &'a [u8],
+    /// The bit the next read starts at; at most `data.len() * 8`.
+    position: u64,
+}
+
+impl<'a> BitReader<'a> {
+    /// A reader at the first bit of `data`.
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, position: 0 }
+    }
+
+    /// The bit the next read starts at.
+    #[must_use]
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// How many bits are left to read.
+    #[must_use]
+    pub fn bits_left(&self) -> u64 {
+        self.data.len() as u64 * 8 - self.position
+    }
+
+    /// Reads `count` bits (0 to 32) as a little-endian number.
+    ///
+    /// # Errors
+    ///
+    /// When fewer bits are left.
+    ///
+    /// # Panics
+    ///
+    /// When `count` is above 32: a caller's mistake, not an input's.
+    pub fn read_bits(&mut self, count: u32) -> Result<u32, Fault> {
+        assert!(
+            count <= 32,
+            "read_bits reads at most 32 bits, asked for {count}"
+        );
+        self.check("bits", u64::from(count))?;
+        // `position < data.len() * 8`, or `count == 0` and the loop below may find no byte.
+        let byte = (self.position / 8) as usize;
+        let shift = self.position % 8;
+        let mut word = 0u64;
+        for (index, &next) in self.data.iter().skip(byte).take(5).enumerate() {
+            word |= u64::from(next) << (8 * index);
+        }
+        // 32 bits starting up to 7 bits into a byte span 5 bytes.
+        let value = (word >> shift) & ((1u64 << count) - 1);
+        self.position += u64::from(count);
+        Ok(value as u32)
+    }
+
+    /// Reads a Source 2 "ubitvar": 6 bits whose bits 4 and 5 select 0, 4, 8 or 28 more bits;
+    /// the low 4 bits of the first group are the number's low bits and the extra bits sit above
+    /// them. Matches `ReadUBitVar` of the open-source Source 2 demo parsers (Manta, Clarity).
+    ///
+    /// # Errors
+    ///
+    /// When the stream ends inside the number.
+    pub fn read_ubitvar(&mut self) -> Result<u32, Fault> {
+        let first = self.read_bits(6)?;
+        let extra_bits = match first & 0x30 {
+            0x00 => return Ok(first),
+            0x10 => 4,
+            0x20 => 8,
+            _ => 28,
+        };
+        Ok((first & 0xf) | (self.read_bits(extra_bits)? << 4))
+    }
+
+    /// Reads a protobuf varint of at most 32 bits, a byte at a time.
+    ///
+    /// # Errors
+    ///
+    /// When the stream ends inside the number or it is longer than 5 bytes or above `u32::MAX`.
+    pub fn read_varint32(&mut self) -> Result<u32, Fault> {
+        varint("varint", 32, || self.read_bits(8).map(|byte| byte as u8)).map(|value| value as u32)
+    }
+
+    /// Reads `len` bytes starting at the current bit, which need not be on a byte boundary:
+    /// the bytes are borrowed when it is and copied when it is not.
+    ///
+    /// # Errors
+    ///
+    /// When fewer bytes are left.
+    pub fn read_bytes(&mut self, len: usize) -> Result<Cow<'a, [u8]>, Fault> {
+        self.check("bytes", len as u64 * 8)?;
+        let start = (self.position / 8) as usize;
+        let shift = (self.position % 8) as u32;
+        self.position += len as u64 * 8;
+        if shift == 0 {
+            return Ok(Cow::Borrowed(&self.data[start..start + len]));
+        }
+        // The bytes need `len * 8` bits from `shift` bits into `start`: they end inside
+        // byte `start + len`, which exists.
+        let bytes = self.data[start..=start + len]
+            .windows(2)
+            .map(|pair| (pair[0] >> shift) | (pair[1] << (8 - shift)))
+            .collect();
+        Ok(Cow::Owned(bytes))
+    }
+
+    fn check(&self, what: &'static str, needed: u64) -> Result<(), Fault> {
+        let available = self.bits_left();
+        if needed > available {
+            return Err(Fault::TruncatedBits {
+                what,
+                needed,
+                available,
+            });
+        }
+        Ok(())
+    }
+}

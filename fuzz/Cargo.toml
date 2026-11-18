@@ -1,0 +1,46 @@
+# Coverage-guided fuzz targets for every reader of the crate: the frame iterator (with the
+# packets of the frames it yields), the Snappy decompressor and the net messages of a packet.
+# A workspace of its own: the fuzzer's flags and libFuzzer stay out of the main build.
+# `fuzz.sh` builds and runs them on stable Rust.
+[package]
+name = "s2dem_fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "BSD-3-Clause"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+s2dem = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snappy"
+path = "fuzz_targets/snappy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "packet"
+path = "fuzz_targets/packet.rs"
+test = false
+doc = false
+bench = false

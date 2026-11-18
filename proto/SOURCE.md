@@ -13,7 +13,7 @@ Files (only the ones the crate reads field numbers and enum values from):
 | File | What the crate reads from it |
 |---|---|
 | `demo.proto` | `EDemoCommands` and the messages of the demo frames |
-| `netmessages.proto` | `SVC_Messages` and the `CSVCMsg_*` messages |
+| `netmessages.proto` | `SVC_Messages`, the `CSVCMsg_*` messages and the flattened serializer messages (`ProtoFlattenedSerializer_t`, `ProtoFlattenedSerializerField_t`) |
 | `networkbasetypes.proto` | `NET_Messages` and `CNETMsg_Tick` |
 | `gameevents.proto` | `EBaseGameEvents` and the game-event messages |
 | `usermessages.proto` | `EBaseUserMessages`, `EBaseEntityMessages` |

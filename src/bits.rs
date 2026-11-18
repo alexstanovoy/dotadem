@@ -60,6 +60,47 @@ impl<'a> BitReader<'a> {
         Ok(value as u32)
     }
 
+    /// Reads one bit.
+    ///
+    /// # Errors
+    ///
+    /// When the stream has ended.
+    pub fn read_bit(&mut self) -> Result<bool, Fault> {
+        Ok(self.read_bits(1)? != 0)
+    }
+
+    /// The next `count` bits (0 to 32) without reading them; bits past the end of the stream
+    /// are zero.
+    ///
+    /// # Panics
+    ///
+    /// When `count` is above 32: a caller's mistake, not an input's.
+    #[must_use]
+    pub fn peek_bits(&self, count: u32) -> u32 {
+        assert!(
+            count <= 32,
+            "peek_bits reads at most 32 bits, asked for {count}"
+        );
+        let byte = (self.position / 8) as usize;
+        let shift = self.position % 8;
+        let mut word = 0u64;
+        for (index, &next) in self.data.iter().skip(byte).take(5).enumerate() {
+            word |= u64::from(next) << (8 * index);
+        }
+        ((word >> shift) & ((1u64 << count) - 1)) as u32
+    }
+
+    /// Skips `count` bits.
+    ///
+    /// # Errors
+    ///
+    /// When fewer bits are left.
+    pub fn skip_bits(&mut self, what: &'static str, count: u64) -> Result<(), Fault> {
+        self.check(what, count)?;
+        self.position += count;
+        Ok(())
+    }
+
     /// Reads a Source 2 "ubitvar": 6 bits whose bits 4 and 5 select 0, 4, 8 or 28 more bits;
     /// the low 4 bits of the first group are the number's low bits and the extra bits sit above
     /// them. Matches `ReadUBitVar` of the open-source Source 2 demo parsers (Manta, Clarity).
@@ -85,6 +126,15 @@ impl<'a> BitReader<'a> {
     /// When the stream ends inside the number or it is longer than 5 bytes or above `u32::MAX`.
     pub fn read_varint32(&mut self) -> Result<u32, Fault> {
         varint("varint", 32, || self.read_bits(8).map(|byte| byte as u8)).map(|value| value as u32)
+    }
+
+    /// Reads a protobuf varint of at most 64 bits, a byte at a time.
+    ///
+    /// # Errors
+    ///
+    /// When the stream ends inside the number or it is longer than 10 bytes or above `u64::MAX`.
+    pub fn read_varint64(&mut self) -> Result<u64, Fault> {
+        varint("varint", 64, || self.read_bits(8).map(|byte| byte as u8))
     }
 
     /// Reads `len` bytes starting at the current bit, which need not be on a byte boundary:

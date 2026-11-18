@@ -25,6 +25,22 @@ pub const MAX_STRING_TABLE_VALUE_BYTES: usize = 1 << 20;
 /// Most bytes all string tables store together (keys, values and a fixed cost per entry).
 pub const MAX_STRING_TABLES_BYTES: usize = 256 << 20;
 
+/// Most symbols a flattened serializer message holds. Real ones have a few thousand.
+pub const MAX_SYMBOLS: usize = 1 << 16;
+/// Longest symbol (a name or a type), in bytes. Real ones have under a hundred.
+pub const MAX_SYMBOL_BYTES: usize = 256;
+/// Most serializers a flattened serializer message holds. Real ones have a few thousand.
+pub const MAX_SERIALIZERS: usize = 1 << 14;
+/// Most fields a flattened serializer message holds. Real ones have some ten thousand.
+pub const MAX_SERIALIZER_FIELDS: usize = 1 << 17;
+/// Most fields all serializers of a message list together (a field is listed by every serializer
+/// that has it). Real ones have some hundred thousand.
+pub const MAX_FIELD_LISTINGS: usize = 1 << 22;
+/// Most alternative serializers one polymorphic pointer has.
+pub const MAX_POLYMORPHIC_TYPES: usize = 256;
+/// Most classes a class table holds, and the greatest class id plus one.
+pub const MAX_CLASSES: usize = 1 << 16;
+
 const _: () = assert!(MAX_PAYLOAD_BYTES <= MAX_FILE_BYTES);
 const _: () = assert!(MAX_DECOMPRESSED_BYTES <= MAX_FILE_BYTES);
 const _: () = assert!(MAX_PAYLOAD_BYTES <= u32::MAX as usize);
@@ -53,6 +69,20 @@ pub struct Limits {
     pub max_string_table_value_bytes: usize,
     /// Most bytes all string tables store together.
     pub max_string_tables_bytes: usize,
+    /// Most symbols in a flattened serializer message.
+    pub max_symbols: usize,
+    /// Longest symbol in a flattened serializer message, in bytes.
+    pub max_symbol_bytes: usize,
+    /// Most serializers in a flattened serializer message.
+    pub max_serializers: usize,
+    /// Most fields in a flattened serializer message.
+    pub max_serializer_fields: usize,
+    /// Most fields the serializers of a flattened serializer message list together.
+    pub max_field_listings: usize,
+    /// Most alternative serializers of one polymorphic pointer.
+    pub max_polymorphic_types: usize,
+    /// Most classes in a class table; class ids are below it.
+    pub max_classes: usize,
 }
 
 impl Limits {
@@ -67,6 +97,13 @@ impl Limits {
         max_string_table_entries: MAX_STRING_TABLE_ENTRIES,
         max_string_table_value_bytes: MAX_STRING_TABLE_VALUE_BYTES,
         max_string_tables_bytes: MAX_STRING_TABLES_BYTES,
+        max_symbols: MAX_SYMBOLS,
+        max_symbol_bytes: MAX_SYMBOL_BYTES,
+        max_serializers: MAX_SERIALIZERS,
+        max_serializer_fields: MAX_SERIALIZER_FIELDS,
+        max_field_listings: MAX_FIELD_LISTINGS,
+        max_polymorphic_types: MAX_POLYMORPHIC_TYPES,
+        max_classes: MAX_CLASSES,
     };
 }
 

@@ -100,6 +100,50 @@ messages! { NET_MESSAGES in "netmessages.proto";
         messages { alternate_baselines: AlternateBaseline = 15 }
     }
 
+    /// A field's alternative serializer, when the field is a pointer that may point to several.
+    PolymorphicType = "ProtoFlattenedSerializerField_t.polymorphic_field_t" {
+        optional {
+            polymorphic_field_serializer_name_sym: i32 = 1,
+            polymorphic_field_serializer_version: i32 = 2,
+        }
+    }
+
+    /// A field of a flattened serializer: its type, name and how it is encoded. Names are
+    /// indices into the symbols of the message.
+    SerializerFieldEntry = "ProtoFlattenedSerializerField_t" {
+        optional {
+            var_type_sym: i32 = 1,
+            var_name_sym: i32 = 2,
+            bit_count: i32 = 3,
+            low_value: f32 = 4,
+            high_value: f32 = 5,
+            encode_flags: i32 = 6,
+            field_serializer_name_sym: i32 = 7,
+            field_serializer_version: i32 = 8,
+            var_encoder_sym: i32 = 10,
+        }
+        messages { polymorphic_types: PolymorphicType = 11 }
+    }
+
+    /// A flattened serializer: a name, a version and the indices of its fields.
+    SerializerEntry = "ProtoFlattenedSerializer_t" {
+        optional {
+            serializer_name_sym: i32 = 1,
+            serializer_version: i32 = 2,
+        }
+        repeated { fields_index: i32 = 3 }
+    }
+
+    /// `svc_FlattenedSerializer`, also the content of `DEM_SendTables`: the layouts of the
+    /// entity classes.
+    FlattenedSerializer = "CSVCMsg_FlattenedSerializer" {
+        repeated { symbols: &'a str = 2 }
+        messages {
+            serializers: SerializerEntry = 1,
+            fields: SerializerFieldEntry = 3,
+        }
+    }
+
     /// `svc_UserMessage`: a user message wrapped in a net message. Dota 2 sends its user messages
     /// as net messages of their own kind instead.
     UserMessage = "CSVCMsg_UserMessage" {

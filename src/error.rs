@@ -249,6 +249,55 @@ pub enum Fault {
         /// The size found.
         actual: usize,
     },
+    /// A field path component leaves the range its depth allows.
+    #[error("field path component {depth} would be {value}, but the range is 0 to {max}")]
+    FieldPathComponent {
+        /// The component's depth, from 0.
+        depth: usize,
+        /// The value it would take.
+        value: i64,
+        /// The greatest value that depth holds.
+        max: u16,
+    },
+    /// A field path would get deeper than the limit.
+    #[error("field path would get deeper than {limit} levels")]
+    FieldPathDepth {
+        /// The limit.
+        limit: usize,
+    },
+    /// A field path is told to leave more levels than it has.
+    #[error("field path leaves {count} levels, but its last component is at depth {depth}")]
+    FieldPathPop {
+        /// How many levels the op leaves.
+        count: usize,
+        /// The depth of the path's last component.
+        depth: usize,
+    },
+    /// An op needs the second-to-last component of a path that has one component.
+    #[error("field path has no second-to-last component")]
+    FieldPathNoParent,
+    /// An entity update lists more field paths than the limit.
+    #[error("more than {limit} field paths")]
+    TooManyFieldPaths {
+        /// The limit.
+        limit: usize,
+    },
+    /// A binary field is longer than the limit.
+    #[error("binary field is {size} bytes, above the {limit} limit")]
+    BlobTooLarge {
+        /// The size the field declares.
+        size: u64,
+        /// The limit.
+        limit: u64,
+    },
+    /// A polymorphic pointer names an alternative it does not have.
+    #[error("polymorphic pointer selects type {index}, but it has {types}")]
+    PolymorphicIndex {
+        /// The selected index.
+        index: u32,
+        /// How many alternatives the pointer has.
+        types: usize,
+    },
     /// Groups nest deeper than the limit.
     #[error("protobuf groups are nested deeper than {limit}")]
     ProtobufGroupDepth {

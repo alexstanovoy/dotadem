@@ -13,15 +13,20 @@ dependencies besides an error-derive macro, no `unsafe`, fuzzed against hostile 
 | Net messages in the bit stream of a packet frame: type id and payload | [`packet_messages`], [`full_packet_messages`], [`NetMessage`] |
 | The protobuf message in a frame or a net message | [`Frame::decode`], [`NetMessage::decode`], [`DemoMessage`], [`Message`], the decoders in [`message`] |
 | String tables: creation, updates, clearing and snapshots applied in order, entries by index, key or class id | [`StringTables`], [`string_tables`] |
+| Entity layout: the flattened serializers resolved into classes, fields and a decoder per field; fields by path or by dotted name | [`Serializers`], [`Classes`], [`serializers`] |
+| Field paths of an entity update: the 40 ops and their Huffman code | [`read_field_paths`], [`FieldPath`], [`FieldOp`] |
+| Field values: integers and varints, booleans, strings, floats (unscaled, quantized, coordinates), vectors, angles, handles, pointers | [`Decoder`], [`decode_field`], [`Value`] |
 | Message kinds (`EDemoCommands`, `NET_Messages`, `SVC_Messages`, the user-message and game-event enumerations) | [`kinds`] |
 | Building blocks | [`snappy::decompress`], [`bits::BitReader`], [`protobuf::Fields`] |
 
 A frame's payload and a net message's payload are protobuf messages. The decoders of
 [`message`] are written by hand, read only the fields a general reader uses (file header and
-info, string table, class and entity packet headers, ...), borrow strings and bytes from the
-input, and skip unknown fields and kinds. [`StringTables`] is the state machine that applies the
-string table messages and decodes their entries. What is decoded further (entity serializers and
-state, the game's own messages) is left to the layers above.
+info, string table, class and entity packet headers, the flattened serializers, ...), borrow
+strings and bytes from the input, and skip unknown fields and kinds. [`StringTables`] is the
+state machine that applies the string table messages and decodes their entries. [`Serializers`]
+turns the send tables into an immutable layout of every entity class, with the decoder of each
+field; [`read_field_paths`] and [`decode_field`] are what an entity update is read with. What is
+decoded further (entity state, the game's own messages) is left to the layers above.
 
 ```rust,no_run
 use dotadem::{Demo, FrameKind, packet_messages};
@@ -72,8 +77,9 @@ and lists them. The crate does not compile them: a test parses their text and ch
 field number, field type and enumeration value the decoders use, so a definition that changes
 upstream fails by name when the files are updated.
 
-The `dump` example prints one line per message of a file (`cargo run --release --example dump
--- messages match.dem`); its output format is described in the example.
+The `dump` example prints what the crate reads from a file, one line per item: the messages
+(`cargo run --release --example dump -- messages match.dem`), the string tables and the entity
+layout (`serializers`); its output formats are described in the example.
 
 ## Untrusted input
 

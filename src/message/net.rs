@@ -1,0 +1,137 @@
+//! The net messages of packets.
+
+messages! { NETWORK_BASE_TYPES in "networkbasetypes.proto";
+    /// `net_Tick`: the server tick the packet belongs to.
+    Tick = "CNETMsg_Tick" {
+        optional { tick: u32 = 1 }
+    }
+}
+
+messages! { NET_MESSAGES in "netmessages.proto";
+    /// `svc_ServerInfo`: what the server is and how its classes and clock are set up.
+    ServerInfo = "CSVCMsg_ServerInfo" {
+        optional {
+            protocol: i32 = 1,
+            server_count: i32 = 2,
+            is_dedicated: bool = 3,
+            is_hltv: bool = 4,
+            max_clients: i32 = 10,
+            max_classes: i32 = 11,
+            player_slot: i32 = 12,
+            tick_interval: f32 = 13,
+            game_dir: &'a str = 14,
+            map_name: &'a str = 15,
+        }
+    }
+
+    /// A class of entities by its id.
+    ClassEntry = "CSVCMsg_ClassInfo.class_t" {
+        optional {
+            class_id: i32 = 1,
+            class_name: &'a str = 3,
+        }
+    }
+
+    /// `svc_ClassInfo`: the entity classes.
+    ClassInfo = "CSVCMsg_ClassInfo" {
+        optional { create_on_client: bool = 1 }
+        messages { classes: ClassEntry = 2 }
+    }
+
+    /// `svc_CreateStringTable`: a table and its first rows.
+    CreateStringTable = "CSVCMsg_CreateStringTable" {
+        optional {
+            name: &'a str = 1,
+            num_entries: i32 = 2,
+            user_data_fixed_size: bool = 3,
+            user_data_size: i32 = 4,
+            user_data_size_bits: i32 = 5,
+            flags: i32 = 6,
+            string_data: &'a [u8] = 7,
+            uncompressed_size: i32 = 8,
+            data_compressed: bool = 9,
+            using_varint_bitcounts: bool = 10,
+        }
+    }
+
+    /// `svc_UpdateStringTable`: changes to the rows of a table.
+    UpdateStringTable = "CSVCMsg_UpdateStringTable" {
+        optional {
+            table_id: i32 = 1,
+            num_changed_entries: i32 = 2,
+            string_data: &'a [u8] = 3,
+        }
+    }
+
+    /// `svc_ClearAllStringTables`.
+    ClearAllStringTables = "CSVCMsg_ClearAllStringTables" {
+        optional {
+            mapname: &'a str = 1,
+            create_tables_skipped: bool = 3,
+        }
+    }
+
+    /// The baseline an entity takes instead of the one of its class.
+    AlternateBaseline = "CSVCMsg_PacketEntities.alternate_baseline_t" {
+        optional {
+            entity_index: i32 = 1,
+            baseline_index: i32 = 2,
+        }
+    }
+
+    /// `svc_PacketEntities`: the entities that were created, updated or deleted. The entity
+    /// data is a bit stream, see the entity stage of the crate.
+    PacketEntities = "CSVCMsg_PacketEntities" {
+        optional {
+            max_entries: i32 = 1,
+            updated_entries: i32 = 2,
+            legacy_is_delta: bool = 3,
+            update_baseline: bool = 4,
+            baseline: i32 = 5,
+            delta_from: i32 = 6,
+            entity_data: &'a [u8] = 7,
+            pending_full_frame: bool = 8,
+            active_spawngroup_handle: u32 = 9,
+            max_spawngroup_creationsequence: u32 = 10,
+            last_cmd_number_executed: u32 = 11,
+            server_tick: u32 = 12,
+            serialized_entities: &'a [u8] = 13,
+        }
+        messages { alternate_baselines: AlternateBaseline = 15 }
+    }
+
+    /// `svc_UserMessage`: a user message wrapped in a net message. Dota 2 sends its user messages
+    /// as net messages of their own kind instead.
+    UserMessage = "CSVCMsg_UserMessage" {
+        optional {
+            msg_type: i32 = 1,
+            msg_data: &'a [u8] = 2,
+            passthrough: i32 = 3,
+        }
+    }
+}
+
+messages! { GAME_EVENTS in "gameevents.proto";
+    /// A game event's description in the list; its keys are not decoded yet.
+    GameEventDescriptor = "CMsgSource1LegacyGameEventList.descriptor_t" {
+        optional {
+            eventid: i32 = 1,
+            name: &'a str = 2,
+        }
+    }
+
+    /// `GE_Source1LegacyGameEventList`: the game events the server sends, by id.
+    GameEventList = "CMsgSource1LegacyGameEventList" {
+        messages { descriptors: GameEventDescriptor = 1 }
+    }
+
+    /// `GE_Source1LegacyGameEvent`: one game event; its keys are not decoded yet.
+    GameEvent = "CMsgSource1LegacyGameEvent" {
+        optional {
+            event_name: &'a str = 1,
+            eventid: i32 = 2,
+            server_tick: i32 = 4,
+            passthrough: i32 = 5,
+        }
+    }
+}

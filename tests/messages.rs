@@ -1,0 +1,530 @@
+//! The message decoders on synthetic messages: what they read, what they skip and the exact
+//! errors of malformed ones.
+
+mod common;
+
+use common::*;
+use dotadem::kinds::{base_game_events, demo_commands, net_messages, svc_messages};
+use dotadem::message::{Decode, demo, net};
+use dotadem::{Demo, DemoMessage, FrameKind, Message};
+
+fn text(number: u32, value: &str) -> Vec<u8> {
+    field_bytes(number, value.as_bytes())
+}
+
+// --- scalars ---
+
+#[test]
+fn scalars_of_every_type_are_read_and_absent_fields_are_none() {
+    let bytes = message(&[
+        text(1, "genericprecache"),
+        field_varint(2, 7),
+        field_varint(3, 1),
+        field_bytes(7, &[1, 2, 3]),
+    ]);
+    let table = net::CreateStringTable::decode(&bytes).unwrap();
+    assert_eq!(table.name, Some("genericprecache"));
+    assert_eq!(table.num_entries, Some(7));
+    assert_eq!(table.user_data_fixed_size, Some(true));
+    assert_eq!(table.string_data, Some(&[1u8, 2, 3][..]));
+    assert_eq!(table.flags, None);
+    assert_eq!(table.data_compressed, None);
+}
+
+#[test]
+fn a_float_is_read_from_its_bits() {
+    let bytes = field_fixed32(13, 0x3d08_8889);
+    let info = net::ServerInfo::decode(&bytes).unwrap();
+    assert_eq!(info.tick_interval.map(f32::to_bits), Some(0x3d08_8889));
+}
+
+#[test]
+fn a_negative_int32_sent_as_ten_bytes_is_read_as_minus_one() {
+    let bytes = field_varint(12, u64::MAX);
+    assert_eq!(
+        net::ServerInfo::decode(&bytes).unwrap().player_slot,
+        Some(-1)
+    );
+}
+
+#[test]
+fn integers_keep_the_low_bits_of_their_varint_as_protobuf_libraries_do() {
+    let bytes = message(&[
+        field_varint(1, (1 << 32) | 5),
+        field_varint(12, (1 << 33) | 9),
+    ]);
+    assert_eq!(net::Tick::decode(&bytes).unwrap().tick, Some(5));
+    assert_eq!(
+        net::UpdateStringTable::decode(&field_varint(1, 0x1_0000_0003))
+            .unwrap()
+            .table_id,
+        Some(3)
+    );
+}
+
+#[test]
+fn a_bool_is_true_when_its_varint_is_not_zero() {
+    let bytes = message(&[field_varint(3, 2), field_varint(4, 0)]);
+    let info = net::ServerInfo::decode(&bytes).unwrap();
+    assert_eq!((info.is_dedicated, info.is_hltv), (Some(true), Some(false)));
+}
+
+#[test]
+fn a_field_that_appears_twice_keeps_its_last_value() {
+    let bytes = message(&[field_varint(1, 10), field_varint(1, 20)]);
+    assert_eq!(net::Tick::decode(&bytes).unwrap().tick, Some(20));
+}
+
+#[test]
+fn unknown_fields_of_every_wire_type_and_groups_are_skipped() {
+    let mut bytes = field_varint(1, 9);
+    bytes.extend(field_varint(100, 1));
+    bytes.extend(field_bytes(101, b"skip me"));
+    bytes.extend(field_fixed32(102, 5));
+    bytes.extend(varint(103 << 3 | 1));
+    bytes.extend([0; 8]);
+    bytes.extend(varint(104 << 3 | 3));
+    bytes.extend(field_varint(1, 99));
+    bytes.extend(varint(104 << 3 | 4));
+    assert_eq!(net::Tick::decode(&bytes).unwrap().tick, Some(9));
+}
+
+#[test]
+fn an_empty_message_decodes_with_every_field_absent() {
+    let tick = net::Tick::decode(&[]).unwrap();
+    assert_eq!(tick.tick, None);
+    demo::SyncTick::decode(&[]).unwrap();
+}
+
+// --- errors ---
+
+fn error(result: Result<impl std::fmt::Debug, dotadem::MessageError>) -> String {
+    result.unwrap_err().to_string()
+}
+
+#[test]
+fn a_field_with_another_wire_type_than_its_definition_is_an_error() {
+    let bytes = field_bytes(1, b"x");
+    assert_eq!(
+        error(net::Tick::decode(&bytes)),
+        "CNETMsg_Tick at byte 0: field 1 has wire type 2, expected 0"
+    );
+    let bytes = message(&[field_varint(1, 1), field_bytes(2, b"x")]);
+    assert_eq!(
+        error(net::UpdateStringTable::decode(&bytes)),
+        "CSVCMsg_UpdateStringTable at byte 2: field 2 has wire type 2, expected 0"
+    );
+}
+
+#[test]
+fn a_string_that_is_not_utf8_is_an_error_naming_the_field() {
+    let bytes = field_bytes(14, &[b'a', 0xff, b'b']);
+    assert_eq!(
+        error(net::ServerInfo::decode(&bytes)),
+        "CSVCMsg_ServerInfo at byte 0: field 14 is not valid UTF-8: valid up to byte 1"
+    );
+}
+
+#[test]
+fn a_truncated_field_reports_how_many_bytes_it_needs() {
+    let mut bytes = field_varint(1, 1);
+    bytes.extend(varint(14 << 3 | 2));
+    bytes.extend(varint(20));
+    bytes.extend(b"abc");
+    assert_eq!(
+        error(net::ServerInfo::decode(&bytes)),
+        "CSVCMsg_ServerInfo at byte 2: length-delimited field needs 20 bytes but only 3 are left"
+    );
+}
+
+#[test]
+fn a_truncated_varint_and_field_number_zero_are_errors_with_their_offset() {
+    assert_eq!(
+        error(net::Tick::decode(&[0x08])),
+        "CNETMsg_Tick at byte 0: varint field needs 1 bytes but only 0 are left"
+    );
+    assert_eq!(
+        error(net::Tick::decode(&[0x00, 0x01])),
+        "CNETMsg_Tick at byte 0: field number 0 is invalid"
+    );
+}
+
+#[test]
+fn an_error_in_a_skipped_field_is_still_an_error() {
+    let mut bytes = field_varint(1, 1);
+    bytes.extend(varint(50 << 3 | 4));
+    assert_eq!(
+        error(net::Tick::decode(&bytes)),
+        "CNETMsg_Tick at byte 2: protobuf group end of field 50 does not match an open group"
+    );
+}
+
+// --- nested and repeated fields ---
+
+fn class(id: u64, name: &str) -> Vec<u8> {
+    message(&[field_varint(1, id), text(2, name)])
+}
+
+#[test]
+fn repeated_messages_are_decoded_in_order_when_asked() {
+    let bytes = message(&[
+        field_bytes(1, &class(0, "CWorld")),
+        field_varint(9, 1),
+        field_bytes(1, &class(1, "CDOTA_Unit")),
+    ]);
+    let info = demo::ClassInfo::decode(&bytes).unwrap();
+    assert_eq!(info.classes().checked_len(), Ok(2));
+    let classes: Vec<_> = info
+        .classes()
+        .map(|class| {
+            let class = class.unwrap();
+            (class.class_id, class.network_name)
+        })
+        .collect();
+    assert_eq!(
+        classes,
+        [(Some(0), Some("CWorld")), (Some(1), Some("CDOTA_Unit"))]
+    );
+}
+
+#[test]
+fn a_malformed_element_is_reported_when_reached_and_ends_the_iteration() {
+    let bytes = message(&[
+        field_bytes(1, &class(0, "CWorld")),
+        field_bytes(1, &[0x08]),
+        field_bytes(1, &class(2, "never reached")),
+    ]);
+    let info = demo::ClassInfo::decode(&bytes).unwrap();
+    let mut classes = info.classes();
+    assert!(classes.next().unwrap().is_ok());
+    assert_eq!(
+        classes.next().unwrap().unwrap_err().to_string(),
+        "CDemoClassInfo.class_t at byte 0: varint field needs 1 bytes but only 0 are left"
+    );
+}
+
+#[test]
+fn counting_elements_does_not_decode_them_but_finds_a_broken_outer_message() {
+    let bytes = message(&[field_bytes(1, &[0xff]), field_bytes(1, &[])]);
+    assert_eq!(
+        demo::ClassInfo::decode(&bytes)
+            .unwrap()
+            .classes()
+            .checked_len(),
+        Ok(2)
+    );
+    let mut broken = field_bytes(1, &[]);
+    broken.extend(varint(1 << 3 | 2));
+    broken.push(5);
+    let info = demo::ClassInfo::decode(&broken);
+    assert_eq!(
+        error(info),
+        "CDemoClassInfo at byte 2: length-delimited field needs 5 bytes but only 0 are left"
+    );
+}
+
+#[test]
+fn a_repeated_field_sent_with_another_wire_type_is_an_error_when_iterated() {
+    let bytes = field_varint(1, 3);
+    let info = demo::ClassInfo::decode(&bytes).unwrap();
+    assert_eq!(
+        info.classes().next().unwrap().unwrap_err().to_string(),
+        "CDemoClassInfo at byte 0: field 1 has wire type 0, expected 2"
+    );
+}
+
+#[test]
+fn repeated_scalars_are_iterated_in_order() {
+    let bytes = message(&[field_bytes(3, b"a"), field_bytes(3, b"bc")]);
+    let groups = demo::SpawnGroups::decode(&bytes).unwrap();
+    let all: Vec<_> = groups.msgs().map(Result::unwrap).collect();
+    assert_eq!(all, [&b"a"[..], &b"bc"[..]]);
+}
+
+#[test]
+fn file_info_reaches_the_match_through_two_nested_messages() {
+    let dota = message(&[
+        field_varint(1, 9_048_931_878),
+        field_varint(2, 21),
+        field_varint(3, 2),
+        field_varint(5, 11845),
+        field_varint(11, 1_792_234_791),
+    ]);
+    let game_info = field_bytes(4, &dota);
+    let bytes = message(&[
+        field_fixed32(1, 0x4441_6aab),
+        field_varint(2, 23210),
+        field_varint(3, 11605),
+        field_bytes(4, &game_info),
+    ]);
+    let info = demo::FileInfo::decode(&bytes).unwrap();
+    assert_eq!(info.playback_ticks, Some(23210));
+    let dota = info.game_info().unwrap().unwrap().dota().unwrap().unwrap();
+    assert_eq!(dota.match_id, Some(9_048_931_878));
+    assert_eq!(
+        (dota.game_mode, dota.game_winner, dota.leagueid),
+        (Some(21), Some(2), Some(11845))
+    );
+    assert_eq!(dota.end_time, Some(1_792_234_791));
+}
+
+#[test]
+fn file_info_without_a_game_has_no_game_info() {
+    let bytes = field_varint(2, 5);
+    let info = demo::FileInfo::decode(&bytes).unwrap();
+    assert_eq!(info.game_info().unwrap(), None);
+}
+
+#[test]
+fn an_error_in_a_nested_message_names_the_nested_message() {
+    let bytes = field_bytes(4, &field_bytes(4, &field_bytes(1, b"x")));
+    let info = demo::FileInfo::decode(&bytes).unwrap();
+    let game = info.game_info().unwrap().unwrap();
+    assert_eq!(
+        game.dota().unwrap_err().to_string(),
+        "CGameInfo.CDotaGameInfo at byte 0: field 1 has wire type 2, expected 0"
+    );
+}
+
+#[test]
+fn a_string_table_snapshot_exposes_tables_and_items() {
+    let item =
+        |key: &str, data: &[u8]| field_bytes(2, &message(&[text(1, key), field_bytes(2, data)]));
+    let table = message(&[
+        text(1, "instancebaseline"),
+        item("1", &[9]),
+        item("2", &[]),
+        field_varint(4, 1),
+    ]);
+    let bytes = field_bytes(1, &table);
+    let snapshot = demo::StringTables::decode(&bytes).unwrap();
+    let table = snapshot.tables().next().unwrap().unwrap();
+    assert_eq!(
+        (table.table_name, table.table_flags),
+        (Some("instancebaseline"), Some(1))
+    );
+    let items: Vec<_> = table.items().map(|item| item.unwrap()).collect();
+    assert_eq!(items.len(), 2);
+    assert_eq!((items[0].str, items[0].data), (Some("1"), Some(&[9u8][..])));
+    assert_eq!(table.items_clientside().checked_len(), Ok(0));
+}
+
+#[test]
+fn a_full_packet_exposes_its_packet_and_string_table_snapshot() {
+    let stream = net_stream(&[(net_messages::TICK, &field_varint(1, 7))]);
+    let packet = field_bytes(3, &stream);
+    let bytes = message(&[field_bytes(1, &[]), field_bytes(2, &packet)]);
+    let full = demo::FullPacket::decode(&bytes).unwrap();
+    assert!(full.string_table().unwrap().is_some());
+    let inner = full.packet().unwrap().unwrap();
+    assert_eq!(inner.data, Some(&stream[..]));
+    assert_eq!(
+        inner.messages().next().unwrap().unwrap().kind,
+        net_messages::TICK
+    );
+}
+
+// --- the serializer of the send tables ---
+
+#[test]
+fn the_serializer_is_the_data_behind_its_length_and_trailing_bytes_are_ignored() {
+    let bytes = field_bytes(1, &[3, 7, 8, 9, 0xaa]);
+    let tables = demo::SendTables::decode(&bytes).unwrap();
+    assert_eq!(tables.serializer().unwrap(), &[7, 8, 9]);
+}
+
+#[test]
+fn a_serializer_longer_than_the_data_is_an_error() {
+    let bytes = field_bytes(1, &[5, 1, 2]);
+    let tables = demo::SendTables::decode(&bytes).unwrap();
+    assert_eq!(
+        tables.serializer().unwrap_err().to_string(),
+        "CDemoSendTables at byte 1: serializer needs 5 bytes but only 2 are left"
+    );
+}
+
+#[test]
+fn send_tables_without_data_have_no_serializer_length() {
+    let tables = demo::SendTables::decode(&[]).unwrap();
+    assert_eq!(
+        tables.serializer().unwrap_err().to_string(),
+        "CDemoSendTables at byte 0: serializer length needs 1 bytes but only 0 are left"
+    );
+}
+
+// --- dispatch ---
+
+#[test]
+fn every_kind_with_a_decoder_decodes_to_its_variant_and_others_stay_unread() {
+    fn decode(kind: FrameKind, payload: &[u8]) -> DemoMessage<'_> {
+        DemoMessage::decode(kind, payload).unwrap()
+    }
+    assert!(
+        matches!(decode(FrameKind::FileHeader, &text(1, "PBDEMS2")), DemoMessage::FileHeader(h) if h.demo_file_stamp == Some("PBDEMS2"))
+    );
+    assert!(matches!(
+        decode(FrameKind::FileInfo, &[]),
+        DemoMessage::FileInfo(_)
+    ));
+    assert!(matches!(
+        decode(FrameKind::SyncTick, &[]),
+        DemoMessage::SyncTick(_)
+    ));
+    assert!(matches!(
+        decode(FrameKind::SendTables, &[]),
+        DemoMessage::SendTables(_)
+    ));
+    assert!(matches!(
+        decode(FrameKind::ClassInfo, &[]),
+        DemoMessage::ClassInfo(_)
+    ));
+    assert!(matches!(
+        decode(FrameKind::StringTables, &[]),
+        DemoMessage::StringTables(_)
+    ));
+    assert!(matches!(
+        decode(FrameKind::Packet, &[]),
+        DemoMessage::Packet(_)
+    ));
+    assert!(matches!(
+        decode(FrameKind::SignonPacket, &[]),
+        DemoMessage::Packet(_)
+    ));
+    assert!(matches!(
+        decode(FrameKind::FullPacket, &[]),
+        DemoMessage::FullPacket(_)
+    ));
+    assert!(matches!(
+        decode(FrameKind::SpawnGroups, &[]),
+        DemoMessage::SpawnGroups(_)
+    ));
+    assert_eq!(
+        decode(FrameKind::ConsoleCmd, &[0xff]),
+        DemoMessage::Other(FrameKind::ConsoleCmd)
+    );
+    assert_eq!(
+        decode(FrameKind::Unknown(99), &[]),
+        DemoMessage::Other(FrameKind::Unknown(99))
+    );
+}
+
+#[test]
+fn net_messages_decode_by_kind_and_unknown_kinds_are_not_read() {
+    fn decode(kind: u32, payload: &[u8]) -> Message<'_> {
+        Message::decode(kind, payload).unwrap()
+    }
+    assert!(
+        matches!(decode(net_messages::TICK, &field_varint(1, 5)), Message::Tick(t) if t.tick == Some(5))
+    );
+    assert!(matches!(
+        decode(svc_messages::SERVER_INFO, &[]),
+        Message::ServerInfo(_)
+    ));
+    assert!(matches!(
+        decode(svc_messages::CLASS_INFO, &[]),
+        Message::ClassInfo(_)
+    ));
+    assert!(matches!(
+        decode(svc_messages::CREATE_STRING_TABLE, &[]),
+        Message::CreateStringTable(_)
+    ));
+    assert!(matches!(
+        decode(svc_messages::UPDATE_STRING_TABLE, &[]),
+        Message::UpdateStringTable(_)
+    ));
+    assert!(matches!(
+        decode(svc_messages::CLEAR_ALL_STRING_TABLES, &[]),
+        Message::ClearAllStringTables(_)
+    ));
+    assert!(matches!(
+        decode(svc_messages::PACKET_ENTITIES, &[]),
+        Message::PacketEntities(_)
+    ));
+    assert!(matches!(
+        decode(svc_messages::USER_MESSAGE, &[]),
+        Message::UserMessage(_)
+    ));
+    assert!(matches!(
+        decode(base_game_events::SOURCE1_LEGACY_GAME_EVENT_LIST, &[]),
+        Message::GameEventList(_)
+    ));
+    assert!(matches!(
+        decode(base_game_events::SOURCE1_LEGACY_GAME_EVENT, &[]),
+        Message::GameEvent(_)
+    ));
+    assert_eq!(decode(466, &[0xff, 0xff]), Message::Other(466));
+    assert_eq!(decode(u32::MAX, &[]), Message::Other(u32::MAX));
+}
+
+#[test]
+fn a_malformed_payload_of_a_known_kind_is_an_error_naming_the_message() {
+    assert_eq!(
+        Message::decode(net_messages::TICK, &[0x08])
+            .unwrap_err()
+            .to_string(),
+        "CNETMsg_Tick at byte 0: varint field needs 1 bytes but only 0 are left"
+    );
+    assert_eq!(
+        DemoMessage::decode(FrameKind::FileHeader, &[0x0a, 0x05])
+            .unwrap_err()
+            .to_string(),
+        "CDemoFileHeader at byte 0: length-delimited field needs 5 bytes but only 0 are left"
+    );
+}
+
+#[test]
+fn the_frame_and_net_message_decoders_read_a_whole_synthetic_demo() {
+    let tick = field_varint(1, 231);
+    let created = message(&[text(1, "instancebaseline"), field_varint(2, 163)]);
+    let packet = packet_payload(&[
+        (net_messages::TICK, &tick),
+        (svc_messages::CREATE_STRING_TABLE, &created),
+        (466, &[1, 2, 3]),
+    ]);
+    let file = demo(&[
+        frame(
+            demo_commands::FILE_HEADER as u32,
+            NO_TICK,
+            &text(1, "PBDEMS2"),
+        ),
+        frame(demo_commands::SIGNON_PACKET as u32, 0, &packet),
+    ]);
+    let parsed = Demo::parse(&file).unwrap();
+    let frames: Vec<_> = parsed.frames().map(Result::unwrap).collect();
+    assert!(matches!(
+        frames[0].decode().unwrap(),
+        DemoMessage::FileHeader(_)
+    ));
+    let DemoMessage::Packet(body) = frames[1].decode().unwrap() else {
+        panic!("a packet frame decodes to a packet");
+    };
+    let messages: Vec<_> = body.messages().map(Result::unwrap).collect();
+    let decoded: Vec<_> = messages
+        .iter()
+        .map(|message| message.decode().unwrap())
+        .collect();
+    assert!(matches!(decoded[0], Message::Tick(t) if t.tick == Some(231)));
+    assert!(
+        matches!(decoded[1], Message::CreateStringTable(t) if t.name == Some("instancebaseline") && t.num_entries == Some(163))
+    );
+    assert_eq!(decoded[2], Message::Other(466));
+}
+
+#[test]
+fn debug_output_leaves_out_the_raw_bytes_of_the_message() {
+    let bytes = field_varint(1, 5);
+    let tick = net::Tick::decode(&bytes).unwrap();
+    assert_eq!(format!("{tick:?}"), "Tick { tick: Some(5), .. }");
+}
+
+#[test]
+fn decoders_know_the_protobuf_name_of_their_message() {
+    assert_eq!(
+        <net::PacketEntities as Decode>::NAME,
+        "CSVCMsg_PacketEntities"
+    );
+    assert_eq!(
+        <demo::StringTable as Decode>::NAME,
+        "CDemoStringTables.table_t"
+    );
+}

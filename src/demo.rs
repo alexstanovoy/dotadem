@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use crate::bytes::Cursor;
 use crate::error::{Error, Fault, Result};
+use crate::kinds::demo_commands as command;
 use crate::limits::Limits;
 use crate::snappy;
 
@@ -12,9 +13,9 @@ pub const HEADER_BYTES: usize = 16;
 /// The tick value that means "no tick": frames before the game starts carry it.
 pub const NO_TICK: u32 = u32::MAX;
 /// The bit of a frame's command that says its payload is Snappy-compressed (`DEM_IsCompressed`).
-const COMPRESSED_FLAG: u32 = 64;
+const COMPRESSED_FLAG: u32 = command::IS_COMPRESSED as u32;
 /// A command of all ones is `DEM_Error` (-1); no real file holds one, and it carries no flag.
-const ERROR_COMMAND: u32 = u32::MAX;
+const ERROR_COMMAND: u32 = command::ERROR as u32;
 
 /// The kind of a frame (`EDemoCommands`). New kinds Valve adds read as [`FrameKind::Unknown`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -78,57 +79,58 @@ impl FrameKind {
     /// The kind with `EDemoCommands` value `code`.
     #[must_use]
     pub fn from_code(code: u32) -> Self {
-        match code {
-            ERROR_COMMAND => Self::Error,
-            0 => Self::Stop,
-            1 => Self::FileHeader,
-            2 => Self::FileInfo,
-            3 => Self::SyncTick,
-            4 => Self::SendTables,
-            5 => Self::ClassInfo,
-            6 => Self::StringTables,
-            7 => Self::Packet,
-            8 => Self::SignonPacket,
-            9 => Self::ConsoleCmd,
-            10 => Self::CustomData,
-            11 => Self::CustomDataCallbacks,
-            12 => Self::UserCmd,
-            13 => Self::FullPacket,
-            14 => Self::SaveGame,
-            15 => Self::SpawnGroups,
-            16 => Self::AnimationData,
-            17 => Self::AnimationHeader,
-            18 => Self::Recovery,
-            other => Self::Unknown(other),
+        match code as i32 {
+            command::ERROR => Self::Error,
+            command::STOP => Self::Stop,
+            command::FILE_HEADER => Self::FileHeader,
+            command::FILE_INFO => Self::FileInfo,
+            command::SYNC_TICK => Self::SyncTick,
+            command::SEND_TABLES => Self::SendTables,
+            command::CLASS_INFO => Self::ClassInfo,
+            command::STRING_TABLES => Self::StringTables,
+            command::PACKET => Self::Packet,
+            command::SIGNON_PACKET => Self::SignonPacket,
+            command::CONSOLE_CMD => Self::ConsoleCmd,
+            command::CUSTOM_DATA => Self::CustomData,
+            command::CUSTOM_DATA_CALLBACKS => Self::CustomDataCallbacks,
+            command::USER_CMD => Self::UserCmd,
+            command::FULL_PACKET => Self::FullPacket,
+            command::SAVE_GAME => Self::SaveGame,
+            command::SPAWN_GROUPS => Self::SpawnGroups,
+            command::ANIMATION_DATA => Self::AnimationData,
+            command::ANIMATION_HEADER => Self::AnimationHeader,
+            command::RECOVERY => Self::Recovery,
+            _ => Self::Unknown(code),
         }
     }
 
     /// The `EDemoCommands` value, as an unsigned number (`DEM_Error` is `u32::MAX`).
     #[must_use]
     pub fn code(self) -> u32 {
-        match self {
-            Self::Error => ERROR_COMMAND,
-            Self::Stop => 0,
-            Self::FileHeader => 1,
-            Self::FileInfo => 2,
-            Self::SyncTick => 3,
-            Self::SendTables => 4,
-            Self::ClassInfo => 5,
-            Self::StringTables => 6,
-            Self::Packet => 7,
-            Self::SignonPacket => 8,
-            Self::ConsoleCmd => 9,
-            Self::CustomData => 10,
-            Self::CustomDataCallbacks => 11,
-            Self::UserCmd => 12,
-            Self::FullPacket => 13,
-            Self::SaveGame => 14,
-            Self::SpawnGroups => 15,
-            Self::AnimationData => 16,
-            Self::AnimationHeader => 17,
-            Self::Recovery => 18,
-            Self::Unknown(code) => code,
-        }
+        let code = match self {
+            Self::Error => command::ERROR,
+            Self::Stop => command::STOP,
+            Self::FileHeader => command::FILE_HEADER,
+            Self::FileInfo => command::FILE_INFO,
+            Self::SyncTick => command::SYNC_TICK,
+            Self::SendTables => command::SEND_TABLES,
+            Self::ClassInfo => command::CLASS_INFO,
+            Self::StringTables => command::STRING_TABLES,
+            Self::Packet => command::PACKET,
+            Self::SignonPacket => command::SIGNON_PACKET,
+            Self::ConsoleCmd => command::CONSOLE_CMD,
+            Self::CustomData => command::CUSTOM_DATA,
+            Self::CustomDataCallbacks => command::CUSTOM_DATA_CALLBACKS,
+            Self::UserCmd => command::USER_CMD,
+            Self::FullPacket => command::FULL_PACKET,
+            Self::SaveGame => command::SAVE_GAME,
+            Self::SpawnGroups => command::SPAWN_GROUPS,
+            Self::AnimationData => command::ANIMATION_DATA,
+            Self::AnimationHeader => command::ANIMATION_HEADER,
+            Self::Recovery => command::RECOVERY,
+            Self::Unknown(code) => return code,
+        };
+        code as u32
     }
 }
 

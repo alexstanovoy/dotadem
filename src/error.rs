@@ -155,6 +155,14 @@ pub enum Fault {
         /// The wire type expected.
         expected: u8,
     },
+    /// A string field holds bytes that are not UTF-8.
+    #[error("field {field} is not valid UTF-8: valid up to byte {valid_up_to}")]
+    InvalidUtf8 {
+        /// The field number.
+        field: u32,
+        /// How many bytes of the string are valid.
+        valid_up_to: usize,
+    },
     /// Groups nest deeper than the limit.
     #[error("protobuf groups are nested deeper than {limit}")]
     ProtobufGroupDepth {

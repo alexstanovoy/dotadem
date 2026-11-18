@@ -223,3 +223,15 @@ pub fn field_varint(number: u32, value: u64) -> Vec<u8> {
 pub fn packet_payload(messages: &[(u32, &[u8])]) -> Vec<u8> {
     field_bytes(3, &net_stream(messages))
 }
+
+/// A fixed32 protobuf field.
+pub fn field_fixed32(number: u32, value: u32) -> Vec<u8> {
+    let mut out = varint(u64::from(number) << 3 | 5);
+    out.extend_from_slice(&value.to_le_bytes());
+    out
+}
+
+/// A message made of the given fields.
+pub fn message(fields: &[Vec<u8>]) -> Vec<u8> {
+    fields.concat()
+}

@@ -1,0 +1,399 @@
+//! Decoders of the protobuf messages in a demo: the payloads of its frames and the net messages
+//! of its packets. They are written by hand over [`protobuf::Fields`],
+//! read only the fields general readers use, borrow strings and bytes from the input and skip
+//! everything else, unknown fields and kinds included. The definitions they follow are the files
+//! in `proto/`; see [`definitions`](crate::definitions).
+//!
+//! Every loop of a decoder walks the bytes of the message it was given (frame and net message
+//! sizes are bounded by [`Limits`](crate::Limits) before a decoder sees them), nested messages are
+//! a fixed number of levels deep by their types, and no decoder allocates.
+
+pub mod demo;
+pub mod net;
+
+use std::marker::PhantomData;
+
+use crate::error::Fault;
+use crate::protobuf::{self, Fields, Value};
+use crate::{Frame, FrameKind, NetMessage, kinds};
+
+/// A malformed message: which one, where in its bytes and what is wrong with them.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{message} at byte {offset}: {fault}")]
+#[non_exhaustive]
+pub struct MessageError {
+    /// The name of the protobuf message in the `.proto` file.
+    pub message: &'static str,
+    /// The offset in the message's bytes of the field that failed.
+    pub offset: usize,
+    /// What is wrong.
+    pub fault: Fault,
+}
+
+impl MessageError {
+    pub(crate) fn new(message: &'static str, offset: usize, fault: Fault) -> Self {
+        Self {
+            message,
+            offset,
+            fault,
+        }
+    }
+}
+
+/// A message decoder.
+pub trait Decode<'a>: Sized {
+    /// The protobuf name of the message.
+    const NAME: &'static str;
+
+    /// Reads the message from its bytes.
+    ///
+    /// # Errors
+    ///
+    /// When the bytes are malformed.
+    fn decode(message: &'a [u8]) -> Result<Self, MessageError>;
+}
+
+/// A protobuf scalar type, how it is read from a field and what the `.proto` files call it.
+pub trait FieldValue<'a>: Sized {
+    /// The type's name in a `.proto` file.
+    const PROTO_TYPE: &'static str;
+    /// The wire type the field must have.
+    const WIRE_TYPE: u8;
+
+    /// Reads the value of field `field`.
+    ///
+    /// # Errors
+    ///
+    /// When the value has another wire type or is not valid for the type.
+    fn from_value(field: u32, value: Value<'a>) -> Result<Self, Fault>;
+}
+
+fn wrong_wire_type(field: u32, found: Value<'_>, expected: u8) -> Fault {
+    Fault::ProtobufUnexpectedWireType {
+        field,
+        found: found.wire_type(),
+        expected,
+    }
+}
+
+/// Integers keep the low bits of their varint, as protobuf libraries do: a negative `int32` is
+/// sent as 10 bytes, and an `int32` field holding more than 32 bits is read truncated.
+macro_rules! varint_value {
+    ($($ty:ty => $proto:literal),+) => {$(
+        impl FieldValue<'_> for $ty {
+            const PROTO_TYPE: &'static str = $proto;
+            const WIRE_TYPE: u8 = protobuf::VARINT;
+
+            fn from_value(field: u32, value: Value<'_>) -> Result<Self, Fault> {
+                match value {
+                    Value::Varint(number) => Ok(number as $ty),
+                    other => Err(wrong_wire_type(field, other, Self::WIRE_TYPE)),
+                }
+            }
+        }
+    )+};
+}
+
+varint_value!(i32 => "int32", u32 => "uint32", u64 => "uint64", i64 => "int64");
+
+impl FieldValue<'_> for bool {
+    const PROTO_TYPE: &'static str = "bool";
+    const WIRE_TYPE: u8 = protobuf::VARINT;
+
+    fn from_value(field: u32, value: Value<'_>) -> Result<Self, Fault> {
+        match value {
+            Value::Varint(number) => Ok(number != 0),
+            other => Err(wrong_wire_type(field, other, Self::WIRE_TYPE)),
+        }
+    }
+}
+
+impl FieldValue<'_> for f32 {
+    const PROTO_TYPE: &'static str = "float";
+    const WIRE_TYPE: u8 = protobuf::FIXED32;
+
+    fn from_value(field: u32, value: Value<'_>) -> Result<Self, Fault> {
+        match value {
+            Value::Fixed32(bits) => Ok(f32::from_bits(bits)),
+            other => Err(wrong_wire_type(field, other, Self::WIRE_TYPE)),
+        }
+    }
+}
+
+impl<'a> FieldValue<'a> for &'a [u8] {
+    const PROTO_TYPE: &'static str = "bytes";
+    const WIRE_TYPE: u8 = protobuf::LENGTH_DELIMITED;
+
+    fn from_value(field: u32, value: Value<'a>) -> Result<Self, Fault> {
+        match value {
+            Value::Bytes(bytes) => Ok(bytes),
+            other => Err(wrong_wire_type(field, other, Self::WIRE_TYPE)),
+        }
+    }
+}
+
+impl<'a> FieldValue<'a> for &'a str {
+    const PROTO_TYPE: &'static str = "string";
+    const WIRE_TYPE: u8 = protobuf::LENGTH_DELIMITED;
+
+    fn from_value(field: u32, value: Value<'a>) -> Result<Self, Fault> {
+        let bytes = <&[u8]>::from_value(field, value)?;
+        std::str::from_utf8(bytes).map_err(|error| Fault::InvalidUtf8 {
+            field,
+            valid_up_to: error.valid_up_to(),
+        })
+    }
+}
+
+/// The values of one field of a message, in order, without reading them: its raw wire values.
+#[derive(Clone, Debug)]
+struct Occurrences<'a> {
+    message: &'static str,
+    fields: Fields<'a>,
+    number: u32,
+}
+
+impl<'a> Occurrences<'a> {
+    fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
+        Self {
+            message,
+            fields: Fields::new(raw),
+            number,
+        }
+    }
+
+    /// The next value of the field and the offset it starts at.
+    fn next(&mut self) -> Option<Result<(usize, Value<'a>), MessageError>> {
+        loop {
+            let offset = self.fields.offset();
+            match self.fields.next()? {
+                Err(fault) => return Some(Err(MessageError::new(self.message, offset, fault))),
+                Ok(field) if field.number == self.number => return Some(Ok((offset, field.value))),
+                Ok(_) => {}
+            }
+        }
+    }
+
+    fn checked_len(mut self) -> Result<usize, MessageError> {
+        let mut len = 0;
+        while let Some(next) = self.next() {
+            next?;
+            len += 1;
+        }
+        Ok(len)
+    }
+}
+
+/// The values of a repeated scalar field, in order. Ends after the first error.
+#[derive(Clone, Debug)]
+pub struct Repeated<'a, T> {
+    occurrences: Occurrences<'a>,
+    marker: PhantomData<fn() -> T>,
+}
+
+impl<'a, T> Repeated<'a, T> {
+    pub(crate) fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
+        Self {
+            occurrences: Occurrences::new(message, raw, number),
+            marker: PhantomData,
+        }
+    }
+
+    /// How many values the field has, without reading them.
+    ///
+    /// # Errors
+    ///
+    /// When the message is malformed before the last of them.
+    pub fn checked_len(&self) -> Result<usize, MessageError> {
+        self.occurrences.clone().checked_len()
+    }
+}
+
+impl<'a, T: FieldValue<'a>> Iterator for Repeated<'a, T> {
+    type Item = Result<T, MessageError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let name = self.occurrences.message;
+        let number = self.occurrences.number;
+        Some(self.occurrences.next()?.and_then(|(offset, value)| {
+            T::from_value(number, value).map_err(|fault| MessageError::new(name, offset, fault))
+        }))
+    }
+}
+
+/// The nested messages of a repeated field, in order, each decoded when it is reached. Ends
+/// after the first error.
+#[derive(Clone, Debug)]
+pub struct Submessages<'a, T> {
+    occurrences: Occurrences<'a>,
+    marker: PhantomData<fn() -> T>,
+}
+
+impl<'a, T> Submessages<'a, T> {
+    pub(crate) fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
+        Self {
+            occurrences: Occurrences::new(message, raw, number),
+            marker: PhantomData,
+        }
+    }
+
+    /// How many messages the field has, without decoding them.
+    ///
+    /// # Errors
+    ///
+    /// When the outer message is malformed before the last of them.
+    pub fn checked_len(&self) -> Result<usize, MessageError> {
+        self.occurrences.clone().checked_len()
+    }
+}
+
+impl<'a, T: Decode<'a>> Iterator for Submessages<'a, T> {
+    type Item = Result<T, MessageError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let name = self.occurrences.message;
+        let number = self.occurrences.number;
+        Some(self.occurrences.next()?.and_then(|(offset, value)| {
+            let bytes = <&[u8]>::from_value(number, value)
+                .map_err(|fault| MessageError::new(name, offset, fault))?;
+            T::decode(bytes)
+        }))
+    }
+}
+
+/// The decoded payload of a frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum DemoMessage<'a> {
+    /// `DEM_FileHeader`.
+    FileHeader(demo::FileHeader<'a>),
+    /// `DEM_FileInfo`.
+    FileInfo(demo::FileInfo<'a>),
+    /// `DEM_SyncTick`.
+    SyncTick(demo::SyncTick<'a>),
+    /// `DEM_SendTables`.
+    SendTables(demo::SendTables<'a>),
+    /// `DEM_ClassInfo`.
+    ClassInfo(demo::ClassInfo<'a>),
+    /// `DEM_StringTables`.
+    StringTables(demo::StringTables<'a>),
+    /// `DEM_Packet` and `DEM_SignonPacket`.
+    Packet(demo::Packet<'a>),
+    /// `DEM_FullPacket`.
+    FullPacket(demo::FullPacket<'a>),
+    /// `DEM_SpawnGroups`.
+    SpawnGroups(demo::SpawnGroups<'a>),
+    /// A kind this crate has no decoder for.
+    Other(FrameKind),
+}
+
+impl<'a> DemoMessage<'a> {
+    /// Decodes the payload of a frame of `kind`.
+    ///
+    /// # Errors
+    ///
+    /// When the payload is malformed.
+    pub fn decode(kind: FrameKind, payload: &'a [u8]) -> Result<Self, MessageError> {
+        Ok(match kind {
+            FrameKind::FileHeader => Self::FileHeader(demo::FileHeader::decode(payload)?),
+            FrameKind::FileInfo => Self::FileInfo(demo::FileInfo::decode(payload)?),
+            FrameKind::SyncTick => Self::SyncTick(demo::SyncTick::decode(payload)?),
+            FrameKind::SendTables => Self::SendTables(demo::SendTables::decode(payload)?),
+            FrameKind::ClassInfo => Self::ClassInfo(demo::ClassInfo::decode(payload)?),
+            FrameKind::StringTables => Self::StringTables(demo::StringTables::decode(payload)?),
+            FrameKind::Packet | FrameKind::SignonPacket => {
+                Self::Packet(demo::Packet::decode(payload)?)
+            }
+            FrameKind::FullPacket => Self::FullPacket(demo::FullPacket::decode(payload)?),
+            FrameKind::SpawnGroups => Self::SpawnGroups(demo::SpawnGroups::decode(payload)?),
+            other => Self::Other(other),
+        })
+    }
+}
+
+impl<'a> Frame<'a> {
+    /// Decodes the payload; see [`DemoMessage::decode`].
+    ///
+    /// # Errors
+    ///
+    /// When the payload is malformed.
+    pub fn decode(&'a self) -> Result<DemoMessage<'a>, MessageError> {
+        DemoMessage::decode(self.kind, &self.payload)
+    }
+}
+
+/// The decoded payload of a net message.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Message<'a> {
+    /// `net_Tick`.
+    Tick(net::Tick<'a>),
+    /// `svc_ServerInfo`.
+    ServerInfo(net::ServerInfo<'a>),
+    /// `svc_ClassInfo`.
+    ClassInfo(net::ClassInfo<'a>),
+    /// `svc_CreateStringTable`.
+    CreateStringTable(net::CreateStringTable<'a>),
+    /// `svc_UpdateStringTable`.
+    UpdateStringTable(net::UpdateStringTable<'a>),
+    /// `svc_ClearAllStringTables`.
+    ClearAllStringTables(net::ClearAllStringTables<'a>),
+    /// `svc_PacketEntities`.
+    PacketEntities(net::PacketEntities<'a>),
+    /// `GE_Source1LegacyGameEventList`.
+    GameEventList(net::GameEventList<'a>),
+    /// `GE_Source1LegacyGameEvent`.
+    GameEvent(net::GameEvent<'a>),
+    /// `svc_UserMessage`.
+    UserMessage(net::UserMessage<'a>),
+    /// A kind this crate has no decoder for, such as the user messages of the game.
+    Other(u32),
+}
+
+impl<'a> Message<'a> {
+    /// Decodes the payload of a net message of `kind`.
+    ///
+    /// # Errors
+    ///
+    /// When the payload is malformed.
+    pub fn decode(kind: u32, payload: &'a [u8]) -> Result<Self, MessageError> {
+        Ok(match kind {
+            kinds::net_messages::TICK => Self::Tick(net::Tick::decode(payload)?),
+            kinds::svc_messages::SERVER_INFO => Self::ServerInfo(net::ServerInfo::decode(payload)?),
+            kinds::svc_messages::CLASS_INFO => Self::ClassInfo(net::ClassInfo::decode(payload)?),
+            kinds::svc_messages::CREATE_STRING_TABLE => {
+                Self::CreateStringTable(net::CreateStringTable::decode(payload)?)
+            }
+            kinds::svc_messages::UPDATE_STRING_TABLE => {
+                Self::UpdateStringTable(net::UpdateStringTable::decode(payload)?)
+            }
+            kinds::svc_messages::CLEAR_ALL_STRING_TABLES => {
+                Self::ClearAllStringTables(net::ClearAllStringTables::decode(payload)?)
+            }
+            kinds::svc_messages::PACKET_ENTITIES => {
+                Self::PacketEntities(net::PacketEntities::decode(payload)?)
+            }
+            kinds::base_game_events::SOURCE1_LEGACY_GAME_EVENT_LIST => {
+                Self::GameEventList(net::GameEventList::decode(payload)?)
+            }
+            kinds::base_game_events::SOURCE1_LEGACY_GAME_EVENT => {
+                Self::GameEvent(net::GameEvent::decode(payload)?)
+            }
+            kinds::svc_messages::USER_MESSAGE => {
+                Self::UserMessage(net::UserMessage::decode(payload)?)
+            }
+            other => Self::Other(other),
+        })
+    }
+}
+
+impl<'a> NetMessage<'a> {
+    /// Decodes the payload; see [`Message::decode`].
+    ///
+    /// # Errors
+    ///
+    /// When the payload is malformed.
+    pub fn decode(&'a self) -> Result<Message<'a>, MessageError> {
+        Message::decode(self.kind, &self.payload)
+    }
+}

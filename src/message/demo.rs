@@ -1,0 +1,149 @@
+//! The messages of demo frames.
+
+use crate::error::Fault;
+use crate::message::MessageError;
+use crate::{Limits, PacketMessages};
+
+messages! { DEMO in "demo.proto";
+    /// `DEM_FileHeader`: the first frame, which says what recorded the file.
+    FileHeader = "CDemoFileHeader" {
+        optional {
+            demo_file_stamp: &'a str = 1,
+            patch_version: i32 = 2,
+            server_name: &'a str = 3,
+            client_name: &'a str = 4,
+            map_name: &'a str = 5,
+            game_directory: &'a str = 6,
+            fullpackets_version: i32 = 7,
+            allow_clientside_entities: bool = 8,
+            allow_clientside_particles: bool = 9,
+            addons: &'a str = 10,
+            demo_version_name: &'a str = 11,
+            demo_version_guid: &'a str = 12,
+            build_num: i32 = 13,
+            game: &'a str = 14,
+            server_start_tick: i32 = 15,
+        }
+    }
+
+    /// What a Dota 2 match was: the part of `CGameInfo` for Dota. The players are skipped.
+    DotaGameInfo = "CGameInfo.CDotaGameInfo" {
+        optional {
+            match_id: u64 = 1,
+            game_mode: i32 = 2,
+            game_winner: i32 = 3,
+            leagueid: u32 = 5,
+            end_time: u32 = 11,
+        }
+    }
+
+    /// The game a recording is of.
+    GameInfo = "CGameInfo" {
+        message { dota: DotaGameInfo = 4 }
+    }
+
+    /// `DEM_FileInfo`: the last frame of a finished recording, with its length and the match.
+    FileInfo = "CDemoFileInfo" {
+        optional {
+            playback_time: f32 = 1,
+            playback_ticks: i32 = 2,
+            playback_frames: i32 = 3,
+        }
+        message { game_info: GameInfo = 4 }
+    }
+
+    /// `DEM_Packet` and `DEM_SignonPacket`: net messages in a bit stream, see
+    /// [`packet_messages`](crate::packet_messages).
+    Packet = "CDemoPacket" {
+        optional { data: &'a [u8] = 3 }
+    }
+
+    /// `DEM_SyncTick`: the point where the recording's ticks start to count.
+    SyncTick = "CDemoSyncTick" {}
+
+    /// `DEM_SendTables`: the entity serializers.
+    SendTables = "CDemoSendTables" {
+        optional { data: &'a [u8] = 1 }
+    }
+
+    /// A class of entities by its id.
+    ClassEntry = "CDemoClassInfo.class_t" {
+        optional {
+            class_id: i32 = 1,
+            network_name: &'a str = 2,
+            table_name: &'a str = 3,
+        }
+    }
+
+    /// `DEM_ClassInfo`: the entity classes.
+    ClassInfo = "CDemoClassInfo" {
+        messages { classes: ClassEntry = 1 }
+    }
+
+    /// A row of a string table snapshot.
+    StringTableItem = "CDemoStringTables.items_t" {
+        optional {
+            str: &'a str = 1,
+            data: &'a [u8] = 2,
+        }
+    }
+
+    /// A string table of a snapshot.
+    StringTable = "CDemoStringTables.table_t" {
+        optional {
+            table_name: &'a str = 1,
+            table_flags: i32 = 4,
+        }
+        messages {
+            items: StringTableItem = 2,
+            items_clientside: StringTableItem = 3,
+        }
+    }
+
+    /// `DEM_StringTables`: a snapshot of all string tables.
+    StringTables = "CDemoStringTables" {
+        messages { tables: StringTable = 1 }
+    }
+
+    /// `DEM_FullPacket`: a snapshot of the string tables and a packet that brings all entities
+    /// up to date.
+    FullPacket = "CDemoFullPacket" {
+        message {
+            string_table: StringTables = 1,
+            packet: Packet = 2,
+        }
+    }
+
+    /// `DEM_SpawnGroups`: the net messages that load the spawn groups, one message each.
+    SpawnGroups = "CDemoSpawnGroups" {
+        repeated { msgs: &'a [u8] = 3 }
+    }
+}
+
+impl<'a> Packet<'a> {
+    /// The net messages in the packet's data, under [`Limits::DEFAULT`].
+    #[must_use]
+    pub fn messages(&self) -> PacketMessages<'a> {
+        PacketMessages::of_bit_stream(self.data.unwrap_or_default(), Limits::DEFAULT)
+    }
+}
+
+impl<'a> SendTables<'a> {
+    /// The bytes of the `CSVCMsg_FlattenedSerializer` the message holds: its data is that
+    /// message behind a varint length. Bytes after it are ignored.
+    ///
+    /// # Errors
+    ///
+    /// When the message has no data, the length is malformed or longer than the data.
+    pub fn serializer(&self) -> Result<&'a [u8], MessageError> {
+        let name = <Self as crate::message::Decode>::NAME;
+        let data = self.data.unwrap_or_default();
+        let mut cursor = crate::bytes::Cursor::new(data);
+        let at = |fault: Fault| MessageError::new(name, 0, fault);
+        let len = cursor.varint32("serializer length").map_err(at)?;
+        let len = usize::try_from(len).unwrap_or(usize::MAX);
+        cursor
+            .take("serializer", len)
+            .map_err(|fault| MessageError::new(name, cursor.pos(), fault))
+    }
+}

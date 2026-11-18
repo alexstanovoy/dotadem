@@ -72,15 +72,20 @@ impl<'a> PacketMessages<'a> {
         Self::start(packet, limits)
     }
 
-    fn start(packet: &'a [u8], limits: Limits) -> Self {
-        let data = match nested(packet, PACKET_DATA_FIELD, &limits) {
-            Ok(data) => data,
-            Err(error) => return Self::failed(error, limits),
-        };
+    /// The messages of a bit stream: the `data` field of a packet that is already decoded.
+    #[must_use]
+    pub fn of_bit_stream(data: &'a [u8], limits: Limits) -> Self {
         Self {
             state: State::Reading(BitReader::new(data)),
             limits,
             index: 0,
+        }
+    }
+
+    fn start(packet: &'a [u8], limits: Limits) -> Self {
+        match nested(packet, PACKET_DATA_FIELD, &limits) {
+            Ok(data) => Self::of_bit_stream(data, limits),
+            Err(error) => Self::failed(error, limits),
         }
     }
 

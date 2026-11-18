@@ -8,12 +8,12 @@ use crate::error::Fault;
 /// Deepest nesting of (deprecated) groups a skipped field may have.
 pub const MAX_GROUP_DEPTH: usize = 16;
 
-const VARINT: u8 = 0;
-const FIXED64: u8 = 1;
-const LENGTH_DELIMITED: u8 = 2;
+pub(crate) const VARINT: u8 = 0;
+pub(crate) const FIXED64: u8 = 1;
+pub(crate) const LENGTH_DELIMITED: u8 = 2;
 const START_GROUP: u8 = 3;
 const END_GROUP: u8 = 4;
-const FIXED32: u8 = 5;
+pub(crate) const FIXED32: u8 = 5;
 
 /// The value of a field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +26,19 @@ pub enum Value<'a> {
     Bytes(&'a [u8]),
     /// Wire type 5.
     Fixed32(u32),
+}
+
+impl Value<'_> {
+    /// The wire type that carries this kind of value.
+    #[must_use]
+    pub fn wire_type(&self) -> u8 {
+        match self {
+            Value::Varint(_) => VARINT,
+            Value::Fixed64(_) => FIXED64,
+            Value::Bytes(_) => LENGTH_DELIMITED,
+            Value::Fixed32(_) => FIXED32,
+        }
+    }
 }
 
 /// A field: its number and its value.

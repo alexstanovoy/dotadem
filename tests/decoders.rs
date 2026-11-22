@@ -213,7 +213,7 @@ fn a_string_ends_at_its_zero_byte() {
     let mut writer = BitWriter::default();
     writer.bytes(b"abc\0").bits(0b101, 3);
     let (value, rest) = decode_with_rest(Decoder::String, &writer);
-    assert_eq!(value, Value::String(b"abc".to_vec()));
+    assert_eq!(value, Value::String(b"abc"[..].into()));
     // The 3 bits behind the string and the 5 that pad the last byte.
     assert_eq!(rest, 8);
 }
@@ -222,7 +222,7 @@ fn a_string_ends_at_its_zero_byte() {
 fn an_empty_string_is_one_zero_byte() {
     assert_eq!(
         decode(Decoder::String, &bits(&[(0, 8)])),
-        Ok(Value::String(Vec::new()))
+        Ok(Value::String([][..].into()))
     );
 }
 
@@ -232,7 +232,7 @@ fn a_string_keeps_bytes_that_are_not_utf8() {
     writer.bytes(&[0xFF, 0xFE, 0]);
     assert_eq!(
         decode(Decoder::String, &writer),
-        Ok(Value::String(vec![0xFF, 0xFE]))
+        Ok(Value::String([0xFF, 0xFE][..].into()))
     );
 }
 
@@ -241,7 +241,7 @@ fn a_string_stops_after_the_longest_it_can_be_without_reading_a_terminator() {
     let mut writer = BitWriter::default();
     writer.bytes(&vec![b'x'; MAX_STRING_BYTES + 40]);
     let (value, rest) = decode_with_rest(Decoder::String, &writer);
-    assert_eq!(value, Value::String(vec![b'x'; MAX_STRING_BYTES]));
+    assert_eq!(value, Value::String(vec![b'x'; MAX_STRING_BYTES].into()));
     assert_eq!(rest, 40 * 8);
 }
 
@@ -264,7 +264,7 @@ fn a_blob_is_a_length_and_that_many_bytes() {
     reader.read_bits(3).unwrap();
     assert_eq!(
         Decoder::Blob.decode(&mut reader),
-        Ok(Value::Blob(vec![7, 8, 9]))
+        Ok(Value::Blob([7, 8, 9][..].into()))
     );
 }
 

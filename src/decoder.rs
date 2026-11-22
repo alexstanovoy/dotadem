@@ -7,6 +7,8 @@
 //! binary block after [`MAX_BLOB_BYTES`], a varint after the bytes its type has (the way the
 //! game reads them: see [`BitReader::read_truncated_varint32`]).
 
+use std::sync::Arc;
+
 use crate::bits::BitReader;
 use crate::error::Fault;
 use crate::quantized::{self, FLAGS_MASK, Quantized};
@@ -169,9 +171,9 @@ pub enum Value {
     /// Four floats.
     Vector4([f32; 4]),
     /// A string's bytes, not necessarily UTF-8.
-    String(Vec<u8>),
+    String(Arc<[u8]>),
     /// A binary block.
-    Blob(Vec<u8>),
+    Blob(Arc<[u8]>),
     /// The alternative serializer a polymorphic pointer selects, if it is set.
     Pointer(Option<u32>),
 }
@@ -518,7 +520,7 @@ impl Decoder {
             Self::String => {
                 let mut bytes = Vec::new();
                 reader.read_terminated(&mut bytes, MAX_STRING_BYTES)?;
-                Value::String(bytes)
+                Value::String(bytes.into())
             }
             Self::Blob => {
                 let size = reader.read_truncated_varint32()?;
@@ -528,7 +530,7 @@ impl Decoder {
                         limit: MAX_BLOB_BYTES as u64,
                     });
                 }
-                Value::Blob(reader.read_bytes(size as usize)?.into_owned())
+                Value::Blob(Arc::from(reader.read_bytes(size as usize)?.as_ref()))
             }
             Self::Float(float) => Value::F32(float.read(reader)?),
             Self::QAngle(angle) => Value::Vector3(angle.read(reader)?),

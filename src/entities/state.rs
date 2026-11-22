@@ -90,38 +90,86 @@ fn child_key(key: u64, depth: usize, index: u32) -> Option<u64> {
     Some(key | (u64::from(index) + 1) << SHIFTS[depth])
 }
 
-/// How many values all states of one `Entities` store: the sum of their lengths, shared so that
-/// every state counts itself in and out.
+/// Memory cost of one stored `(key, value)` entry, including heap payload bytes of strings and
+/// binary blocks so shared baselines cannot amplify memory beyond the budget.
+pub(super) fn value_bytes(value: &Value) -> usize {
+    let base = std::mem::size_of::<u64>() + std::mem::size_of::<Value>();
+    let payload = match value {
+        Value::String(bytes) | Value::Blob(bytes) => bytes.len(),
+        _ => 0,
+    };
+    base + payload
+}
+
+/// How many values and bytes all states of one `Entities` store: shared so that every state counts
+/// itself in and out.
 #[derive(Clone, Debug)]
 pub(super) struct Budget {
-    used: Arc<AtomicUsize>,
-    limit: usize,
+    used_values: Arc<AtomicUsize>,
+    limit_values: usize,
+    used_bytes: Arc<AtomicUsize>,
+    limit_bytes: usize,
 }
 
 impl Budget {
-    pub(super) fn new(limit: usize) -> Self {
+    pub(super) fn new(limit_values: usize, limit_bytes: usize) -> Self {
         Self {
-            used: Arc::new(AtomicUsize::new(0)),
-            limit,
+            used_values: Arc::new(AtomicUsize::new(0)),
+            limit_values,
+            used_bytes: Arc::new(AtomicUsize::new(0)),
+            limit_bytes,
         }
     }
 
-    pub(super) fn limit(&self) -> usize {
-        self.limit
+    fn reserve(&self, values: usize, bytes: usize) -> Result<(), OverBudget> {
+        self.adjust(0, values, 0, bytes)
     }
 
-    fn reserve(&self, count: usize) -> Result<(), ()> {
-        let used = self.used.load(Ordering::Relaxed);
-        if used.saturating_add(count) > self.limit {
-            return Err(());
+    fn adjust(
+        &self,
+        removed_values: usize,
+        added_values: usize,
+        removed_bytes: usize,
+        added_bytes: usize,
+    ) -> Result<(), OverBudget> {
+        let cur_values = self.used_values.load(Ordering::Relaxed);
+        debug_assert!(
+            cur_values >= removed_values,
+            "released more values than were reserved"
+        );
+        let next_values = (cur_values - removed_values).saturating_add(added_values);
+        if next_values > self.limit_values {
+            return Err(OverBudget::Values {
+                limit: self.limit_values,
+            });
         }
-        self.used.fetch_add(count, Ordering::Relaxed);
+        let cur_bytes = self.used_bytes.load(Ordering::Relaxed);
+        debug_assert!(
+            cur_bytes >= removed_bytes,
+            "released more bytes than were reserved"
+        );
+        let next_bytes = (cur_bytes - removed_bytes).saturating_add(added_bytes);
+        if next_bytes > self.limit_bytes {
+            return Err(OverBudget::Bytes {
+                limit: self.limit_bytes,
+            });
+        }
+        self.used_values.store(next_values, Ordering::Relaxed);
+        self.used_bytes.store(next_bytes, Ordering::Relaxed);
         Ok(())
     }
 
-    fn release(&self, count: usize) {
-        let before = self.used.fetch_sub(count, Ordering::Relaxed);
-        debug_assert!(before >= count, "released more values than were reserved");
+    fn release(&self, values: usize, bytes: usize) {
+        let before_values = self.used_values.fetch_sub(values, Ordering::Relaxed);
+        debug_assert!(
+            before_values >= values,
+            "released more values than were reserved"
+        );
+        let before_bytes = self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        debug_assert!(
+            before_bytes >= bytes,
+            "released more bytes than were reserved"
+        );
     }
 }
 
@@ -156,24 +204,26 @@ struct Insert {
     value: Value,
 }
 
-/// The values of an entity. Dropping a state gives its values back to the budget.
+/// The values of an entity. Dropping a state gives its values and bytes back to the budget.
 #[derive(Debug)]
 pub(super) struct State {
     keys: Vec<u64>,
     values: Vec<Value>,
+    bytes: usize,
     budget: Budget,
 }
 
 impl Drop for State {
     fn drop(&mut self) {
-        self.budget.release(self.keys.len());
+        self.budget.release(self.keys.len(), self.bytes);
     }
 }
 
-/// A state would hold more values than the budget allows.
+/// A state would hold more values or bytes than the budget allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct OverBudget {
-    pub(super) limit: usize,
+pub(super) enum OverBudget {
+    Values { limit: usize },
+    Bytes { limit: usize },
 }
 
 impl State {
@@ -181,20 +231,18 @@ impl State {
         Self {
             keys: Vec::new(),
             values: Vec::new(),
+            bytes: 0,
             budget: budget.clone(),
         }
     }
 
     /// A copy, which counts against the budget too.
     pub(super) fn try_clone(&self) -> Result<Self, OverBudget> {
-        self.budget
-            .reserve(self.keys.len())
-            .map_err(|()| OverBudget {
-                limit: self.budget.limit(),
-            })?;
+        self.budget.reserve(self.keys.len(), self.bytes)?;
         Ok(Self {
             keys: self.keys.clone(),
             values: self.values.clone(),
+            bytes: self.bytes,
             budget: self.budget.clone(),
         })
     }
@@ -247,9 +295,9 @@ impl State {
     }
 
     /// Stores `value` under `key`, whose place in the list is `position`.
-    fn put(&mut self, position: usize, key: u64, value: Value, edits: &mut Edits) {
+    fn put(&self, position: usize, key: u64, value: Value, edits: &mut Edits) {
         if self.live_at(position, key, edits) {
-            self.values[position] = value;
+            edits.updates.push((position, value));
         } else {
             edits.inserts.push(Insert {
                 before: position,
@@ -281,7 +329,7 @@ impl State {
         edits.drop(from..to);
     }
 
-    fn edit(&mut self, item: &Item, position: usize, edits: &mut Edits) {
+    fn edit(&self, item: &Item, position: usize, edits: &mut Edits) {
         let key = item.key;
         match &item.write {
             Write::Value(value) => self.put(position, key, value.clone(), edits),
@@ -312,9 +360,10 @@ impl State {
     }
 }
 
-/// The inserts and drops of one update, in ascending order of position.
+/// The overwrites, inserts and drops of one update, in ascending order of position.
 #[derive(Default)]
 struct Edits {
+    updates: Vec<(usize, Value)>,
     inserts: Vec<Insert>,
     drops: Vec<Range<usize>>,
 }
@@ -347,18 +396,41 @@ impl Edits {
             .is_some_and(|last| last.contains(&position))
     }
 
-    /// Rewrites the state once with every insert and drop, if there is any.
+    /// Checks the budget first, then applies every overwrite, insert and drop atomically.
     fn finish(self, state: &mut State) -> Result<(), OverBudget> {
-        if self.inserts.is_empty() && self.drops.is_empty() {
+        if self.updates.is_empty() && self.inserts.is_empty() && self.drops.is_empty() {
             return Ok(());
         }
         let dropped: usize = self.drops.iter().map(ExactSizeIterator::len).sum();
         let added = self.inserts.len();
-        let over = || OverBudget {
-            limit: state.budget.limit(),
-        };
-        if added > dropped {
-            state.budget.reserve(added - dropped).map_err(|()| over())?;
+        let mut removed_bytes: usize = self
+            .drops
+            .iter()
+            .flat_map(|range| state.values[range.clone()].iter())
+            .map(value_bytes)
+            .sum();
+        let mut added_bytes: usize = self
+            .inserts
+            .iter()
+            .map(|insert| value_bytes(&insert.value))
+            .sum();
+        for (position, value) in &self.updates {
+            removed_bytes += value_bytes(&state.values[*position]);
+            added_bytes += value_bytes(value);
+        }
+        state
+            .budget
+            .adjust(dropped, added, removed_bytes, added_bytes)?;
+        state.bytes = state.bytes - removed_bytes + added_bytes;
+        for (position, value) in self.updates {
+            state.values[position] = value;
+        }
+        if self.inserts.is_empty() && self.drops.is_empty() {
+            debug_assert_eq!(
+                state.bytes,
+                state.values.iter().map(value_bytes).sum::<usize>()
+            );
+            return Ok(());
         }
         let new_len = state.keys.len() - dropped + added;
         let mut keys = Vec::with_capacity(new_len);
@@ -386,9 +458,10 @@ impl Edits {
         }
         state.keys = keys;
         state.values = values;
-        if dropped > added {
-            state.budget.release(dropped - added);
-        }
+        debug_assert_eq!(
+            state.bytes,
+            state.values.iter().map(value_bytes).sum::<usize>()
+        );
         Ok(())
     }
 }

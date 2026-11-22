@@ -8,6 +8,8 @@
 
 /// Deepest nesting of generic arguments read.
 pub const MAX_DEPTH: usize = 16;
+/// Longest type name accepted, in bytes.
+pub const MAX_TYPE_NAME_LEN: usize = 1024;
 
 /// A parsed type name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -44,32 +46,101 @@ fn pointer_and_count(rest: &str) -> Option<(bool, Option<&str>)> {
     count_of(rest).map(|count| (false, count))
 }
 
-/// Splits `rest` as `[< arguments >][*][[count]]`, trying the longest arguments first.
-fn tail_of(rest: &str) -> Option<Tail<'_>> {
-    if let Some(after) = rest.strip_prefix("< ") {
-        // The arguments end at a ` >`; longer arguments are tried first.
-        for (end, _) in after.rmatch_indices(" >") {
-            let arguments = &after[..end];
-            if let Some((pointer, count)) = pointer_and_count(&after[end + 2..]) {
-                return Some(Tail {
-                    generic: Some(arguments),
+/// Splits `name` into `(base, tail)` in linear time, matching the shortest `base` whose remainder
+/// has the shape `[< arguments >][*][[count]]`, with the longest `arguments` when `< ` is used.
+fn split_name(name: &str) -> (&str, Tail<'_>) {
+    // Case A: `< arguments >[*][[count]]`. The longest valid `arguments` ends at the rightmost
+    // ` >` whose suffix matches `[*][[count]]`, and the shortest base ends at the first `< `
+    // strictly before it.
+    let first_open = name.find("< ");
+    let generic_match = first_open.and_then(|open| {
+        name.rmatch_indices(" >").find_map(|(close, _)| {
+            if close < open + 2 {
+                return None;
+            }
+            let (pointer, count) = pointer_and_count(&name[close + 2..])?;
+            Some((
+                open,
+                Tail {
+                    generic: Some(&name[open + 2..close]),
                     pointer,
                     count,
-                });
+                },
+            ))
+        })
+    });
+
+    // Case B: `[*][[count]]` with no generic arguments.
+    let (plain_start, plain_tail) = if name.ends_with(']') {
+        if let Some(bracket) = name.find('[') {
+            let inside = &name[bracket + 1..name.len() - 1];
+            if bracket > 0 && name.as_bytes()[bracket - 1] == b'*' {
+                (
+                    bracket - 1,
+                    Tail {
+                        generic: None,
+                        pointer: true,
+                        count: Some(inside),
+                    },
+                )
+            } else {
+                (
+                    bracket,
+                    Tail {
+                        generic: None,
+                        pointer: false,
+                        count: Some(inside),
+                    },
+                )
             }
+        } else {
+            (
+                name.len(),
+                Tail {
+                    generic: None,
+                    pointer: false,
+                    count: None,
+                },
+            )
         }
+    } else if name.ends_with('*') {
+        (
+            name.len() - 1,
+            Tail {
+                generic: None,
+                pointer: true,
+                count: None,
+            },
+        )
+    } else {
+        (
+            name.len(),
+            Tail {
+                generic: None,
+                pointer: false,
+                count: None,
+            },
+        )
+    };
+
+    match generic_match {
+        Some((open, tail)) if open <= plain_start => (&name[..open], tail),
+        _ => (&name[..plain_start], plain_tail),
     }
-    pointer_and_count(rest).map(|(pointer, count)| Tail {
-        generic: None,
-        pointer,
-        count,
-    })
 }
 
 /// Why a type name does not parse.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum FieldTypeError {
+    /// The name is longer than the limit.
+    #[error("type name is {len} bytes, above the {limit} limit")]
+    TooLong {
+        /// The name's length in bytes.
+        len: usize,
+        /// The limit.
+        limit: usize,
+    },
     /// The name has a line break, which no part of a name can contain.
     #[error("type name {name:?} contains a line break")]
     LineBreak {
@@ -91,8 +162,15 @@ impl FieldType {
     ///
     /// # Errors
     ///
-    /// When the name has a line break or nests generic arguments deeper than [`MAX_DEPTH`].
+    /// When the name is longer than [`MAX_TYPE_NAME_LEN`], has a line break or nests generic
+    /// arguments deeper than [`MAX_DEPTH`].
     pub fn parse(name: &str) -> Result<Self, FieldTypeError> {
+        if name.len() > MAX_TYPE_NAME_LEN {
+            return Err(FieldTypeError::TooLong {
+                len: name.len(),
+                limit: MAX_TYPE_NAME_LEN,
+            });
+        }
         Self::parse_at(name, 0)
     }
 
@@ -108,14 +186,7 @@ impl FieldType {
                 limit: MAX_DEPTH,
             });
         }
-        // The base is the shortest start of the name whose rest has the shape of a tail; the
-        // whole name always does, as an empty rest.
-        let (base, tail) = name
-            .char_indices()
-            .map(|(start, _)| start)
-            .chain([name.len()])
-            .find_map(|start| tail_of(&name[start..]).map(|tail| (&name[..start], tail)))
-            .expect("the empty rest after the whole name is a tail");
+        let (base, tail) = split_name(name);
         Ok(Self {
             base: base.into(),
             generic: tail

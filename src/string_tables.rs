@@ -197,6 +197,7 @@ pub struct StringTables {
     tables: Vec<Table>,
     limits: Limits,
     stored_bytes: usize,
+    generation: u64,
 }
 
 impl Default for StringTables {
@@ -213,7 +214,14 @@ impl StringTables {
             tables: Vec::new(),
             limits,
             stored_bytes: 0,
+            generation: 0,
         }
+    }
+
+    /// Monotonic counter incremented on every [`clear`](Self::clear), so caches keyed on table
+    /// entries can invalidate cleanly.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// How many tables exist.
@@ -256,6 +264,7 @@ impl StringTables {
     pub fn clear(&mut self) {
         self.tables.clear();
         self.stored_bytes = 0;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Applies a decoded frame: a string table snapshot is applied, any other frame is not
@@ -457,19 +466,34 @@ impl StringTables {
         let name = format!("{:?}", store.table.name);
         let fail = |fault| StringTableError::new(name.clone(), fault);
         let existing = store.table.entries.len();
+        let value_limit = store.limits.max_string_table_value_bytes;
         let mut seen = 0;
         for item in snapshot.items() {
             let item = item.map_err(snapshot_error)?;
             let key = item.str.unwrap_or_default().as_bytes();
+            if key.len() > MAX_KEY_BYTES {
+                return Err(fail(Fault::StringTableLimit {
+                    what: "bytes in a key",
+                    limit: MAX_KEY_BYTES as u64,
+                }));
+            }
+            if let Some(data) = item.data
+                && data.len() > value_limit
+            {
+                return Err(fail(Fault::StringTableLimit {
+                    what: "bytes in a value",
+                    limit: value_limit as u64,
+                }));
+            }
             if seen < existing {
                 store.check_key(seen, Some(key)).map_err(fail)?;
                 if let Some(data) = item.data {
-                    store.replace(seen, Some(data.into())).map_err(fail)?;
+                    store.replace_slice(seen, Some(data)).map_err(fail)?;
                 }
             } else {
                 // A new entry of a snapshot always has a value, empty when the item has none.
                 store
-                    .add(key, Some(item.data.unwrap_or_default().into()))
+                    .add_slice(key, Some(item.data.unwrap_or_default()))
                     .map_err(fail)?;
             }
             seen += 1;
@@ -546,7 +570,7 @@ impl<'a> Store<'a> {
     }
 
     fn charge(&mut self, released: usize, added: usize) -> Result<(), Fault> {
-        let total = *self.stored_bytes - released + added;
+        let total = (*self.stored_bytes - released).saturating_add(added);
         if total > self.limits.max_string_tables_bytes {
             return Err(Fault::StringTableLimit {
                 what: "bytes in all string tables",
@@ -566,6 +590,17 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
+    fn replace_slice(&mut self, index: usize, value: Option<&[u8]>) -> Result<(), Fault> {
+        let released = self.table.entries[index]
+            .value
+            .as_ref()
+            .map_or(0, |value| value.len());
+        let added = value.map_or(0, <[u8]>::len);
+        self.charge(released, added)?;
+        self.table.entries[index].value = value.map(Into::into);
+        Ok(())
+    }
+
     fn add(&mut self, key: &[u8], value: Option<Box<[u8]>>) -> Result<(), Fault> {
         let index = self.table.entries.len();
         if index >= self.limits.max_string_table_entries {
@@ -574,11 +609,38 @@ impl<'a> Store<'a> {
                 limit: self.limits.max_string_table_entries as u64,
             });
         }
+        let cost = ENTRY_OVERHEAD_BYTES
+            .saturating_add(key.len())
+            .saturating_add(value.as_ref().map_or(0, |v| v.len()));
+        self.charge(0, cost)?;
         let stored = Stored {
             key: key.into(),
             value,
         };
-        self.charge(0, stored.cost())?;
+        self.table
+            .first_index_of
+            .entry(stored.key.clone())
+            .or_insert(index);
+        self.table.entries.push(stored);
+        Ok(())
+    }
+
+    fn add_slice(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), Fault> {
+        let index = self.table.entries.len();
+        if index >= self.limits.max_string_table_entries {
+            return Err(Fault::StringTableLimit {
+                what: "entries in a table",
+                limit: self.limits.max_string_table_entries as u64,
+            });
+        }
+        let cost = ENTRY_OVERHEAD_BYTES
+            .saturating_add(key.len())
+            .saturating_add(value.map_or(0, <[u8]>::len));
+        self.charge(0, cost)?;
+        let stored = Stored {
+            key: key.into(),
+            value: value.map(Into::into),
+        };
         self.table
             .first_index_of
             .entry(stored.key.clone())

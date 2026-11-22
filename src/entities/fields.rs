@@ -123,7 +123,5 @@ pub(super) fn read_update(
             write,
         });
     }
-    state
-        .apply(items)
-        .map_err(|over| EntityFault::TooManyValues { limit: over.limit })
+    state.apply(items).map_err(Into::into)
 }

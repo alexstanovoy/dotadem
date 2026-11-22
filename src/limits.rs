@@ -45,14 +45,19 @@ pub const MAX_CLASSES: usize = 1 << 16;
 /// the parsed class baselines. A value takes some 40 bytes, so the limit is a couple of hundred
 /// megabytes. Real matches store up to a few hundred thousand.
 pub const MAX_ENTITY_VALUES: usize = 1 << 22;
+/// Most bytes all entity states of a match store together (keys, values and payload bytes).
+pub const MAX_ENTITY_BYTES: usize = 256 << 20;
 /// Most packet entities messages held back until the update they are a delta from has been read.
 pub const MAX_DEFERRED_PACKETS: usize = 20;
+/// Most bytes held by deferred packet entities messages at once.
+pub const MAX_DEFERRED_BYTES: usize = 64 << 20;
 
 const _: () = assert!(MAX_PAYLOAD_BYTES <= MAX_FILE_BYTES);
 const _: () = assert!(MAX_DECOMPRESSED_BYTES <= MAX_FILE_BYTES);
 const _: () = assert!(MAX_PAYLOAD_BYTES <= u32::MAX as usize);
 
 const _: () = assert!(MAX_STRING_TABLE_VALUE_BYTES <= MAX_STRING_TABLES_BYTES);
+const _: () = assert!(MAX_DECOMPRESSED_BYTES <= MAX_DEFERRED_BYTES);
 
 /// The bounds one reading runs under; [`Limits::DEFAULT`] holds the constants of this module.
 /// Lower a field to read untrusted files with less memory, or use small values in a test.
@@ -92,8 +97,12 @@ pub struct Limits {
     pub max_classes: usize,
     /// Most values all entity states store together.
     pub max_entity_values: usize,
+    /// Most bytes all entity states store together.
+    pub max_entity_bytes: usize,
     /// Most packet entities messages held back at once.
     pub max_deferred_packets: usize,
+    /// Most bytes held by deferred packet entities messages at once.
+    pub max_deferred_bytes: usize,
 }
 
 impl Limits {
@@ -116,7 +125,9 @@ impl Limits {
         max_polymorphic_types: MAX_POLYMORPHIC_TYPES,
         max_classes: MAX_CLASSES,
         max_entity_values: MAX_ENTITY_VALUES,
+        max_entity_bytes: MAX_ENTITY_BYTES,
         max_deferred_packets: MAX_DEFERRED_PACKETS,
+        max_deferred_bytes: MAX_DEFERRED_BYTES,
     };
 }
 

@@ -72,6 +72,13 @@ impl Classes {
         let mut slots: Vec<Option<Class>> = Vec::new();
         for entry in info.classes() {
             let entry = entry?;
+            if limits.max_classes == 0 {
+                return Err(SerializerError::Limit {
+                    what: "classes",
+                    count: 1,
+                    limit: 0,
+                });
+            }
             let name = entry.network_name.unwrap_or_default();
             let raw_id = entry.class_id.unwrap_or(0);
             let id = usize::try_from(raw_id)

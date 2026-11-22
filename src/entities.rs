@@ -29,7 +29,8 @@
 //!     let frame = frame?;
 //!     let DemoMessage::Packet(packet) = frame.decode()? else { continue };
 //!     for message in packet.messages() {
-//!         let message = message?.decode()?;
+//!         let message = message?;
+//!         let message = message.decode()?;
 //!         tables.apply_message(&message, |_, _| {})?;
 //!         entities.apply_message(&message, &tables)?;
 //!     }
@@ -47,7 +48,7 @@
 mod fields;
 mod state;
 
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -424,6 +425,12 @@ pub enum EntityFault {
         /// The limit.
         limit: usize,
     },
+    /// More deferred bytes wait for their base than the limit allows.
+    #[error("more than {limit} deferred bytes wait for an update they are from")]
+    TooManyDeferredBytes {
+        /// The limit.
+        limit: usize,
+    },
     /// The update's paths do not ascend.
     #[error("path {number} ({path}) does not come after the one before it ({previous})")]
     PathsNotAscending {
@@ -482,12 +489,29 @@ pub enum EntityFault {
         /// The limit.
         limit: usize,
     },
+    /// The entities would hold more bytes than the limit allows.
+    #[error("the entities would hold more than {limit} bytes")]
+    TooManyBytes {
+        /// The limit.
+        limit: usize,
+    },
+}
+
+impl From<state::OverBudget> for EntityFault {
+    fn from(over: state::OverBudget) -> Self {
+        match over {
+            state::OverBudget::Values { limit } => Self::TooManyValues { limit },
+            state::OverBudget::Bytes { limit } => Self::TooManyBytes { limit },
+        }
+    }
 }
 
 /// A message held back until the update it is a delta from has been read.
 #[derive(Debug)]
 struct Deferred {
+    tick: u32,
     body: Body<'static>,
+    bytes: usize,
 }
 
 /// What `apply` reads of a packet entities message.
@@ -500,7 +524,7 @@ struct Body<'a> {
     has_pvs_vis_bits: bool,
     entity_data: std::borrow::Cow<'a, [u8]>,
     alternate_baselines: Vec<(u32, Option<usize>)>,
-    delta_from: i32,
+    delta_from: Option<u32>,
 }
 
 /// An entity as a queued change refers to it. A change to a slot that holds another entity by
@@ -541,6 +565,7 @@ enum Op {
 /// The parsed baseline of a class and the bytes it was parsed from.
 #[derive(Debug)]
 struct ClassBaseline {
+    generation: u64,
     class_id: u32,
     raw: Box<[u8]>,
     state: State,
@@ -561,9 +586,12 @@ pub struct Entities {
     entity_baselines: Vec<[Option<Arc<State>>; 2]>,
     /// The parsed baselines of the classes by entry of the baseline table.
     class_baselines: Vec<Option<ClassBaseline>>,
+    /// The `StringTables` generation `class_baselines` was populated from.
+    baseline_generation: u64,
     server_tick: u32,
-    entities_tick: u32,
-    deferred: BTreeMap<u32, Deferred>,
+    entities_tick: Option<u32>,
+    deferred: VecDeque<Deferred>,
+    deferred_bytes: usize,
     events: Vec<Event>,
     changed: Vec<FieldPath>,
     ops: Vec<Op>,
@@ -583,7 +611,7 @@ impl Entities {
         Self {
             serializers,
             classes,
-            budget: Budget::new(limits.max_entity_values),
+            budget: Budget::new(limits.max_entity_values, limits.max_entity_bytes),
             limits,
             slots: std::iter::repeat_with(|| None).take(MAX_ENTITIES).collect(),
             alternate_baselines: vec![None; MAX_ENTITIES],
@@ -591,9 +619,11 @@ impl Entities {
                 .take(MAX_ENTITIES)
                 .collect(),
             class_baselines: Vec::new(),
+            baseline_generation: 0,
             server_tick: 0,
-            entities_tick: 0,
-            deferred: BTreeMap::new(),
+            entities_tick: None,
+            deferred: VecDeque::new(),
+            deferred_bytes: 0,
             events: Vec::new(),
             changed: Vec::new(),
             ops: Vec::new(),
@@ -771,48 +801,65 @@ impl Entities {
         self.changed.clear();
         let body = Body::read(packet)?;
         if body.is_delta {
-            if i64::from(self.server_tick) == i64::from(body.delta_from) {
+            if body.delta_from == Some(self.server_tick) {
                 return Err(EntityError::new(EntityFault::SelfReferentialDelta {
                     tick: self.server_tick,
                 }));
             }
-            if i64::from(self.entities_tick) < i64::from(body.delta_from) {
-                return self.defer(body, tables);
+            if let Some(delta_from) = body.delta_from
+                && self.entities_tick.unwrap_or(0) < delta_from
+            {
+                return self.defer(body);
             }
         } else {
             self.deferred.clear();
-        }
-        if !self.deferred.is_empty() {
-            let due: Vec<u32> = self
-                .deferred
-                .range(..self.server_tick)
-                .map(|(&tick, _)| tick)
-                .collect();
-            for tick in due {
-                if let Some(deferred) = self.deferred.remove(&tick) {
-                    self.process(&deferred.body, tables, tick)?;
-                }
-            }
+            self.deferred_bytes = 0;
         }
         let tick = self.server_tick;
-        self.process(&body, tables, tick)
+        self.process(&body, tables, tick)?;
+        self.drain_deferred(tables)
     }
 
-    fn defer(&mut self, body: Body<'_>, tables: &StringTables) -> Result<(), EntityError> {
-        self.deferred.insert(
-            self.server_tick,
-            Deferred {
-                body: body.into_owned(),
-            },
+    fn defer(&mut self, body: Body<'_>) -> Result<(), EntityError> {
+        if self.deferred.len() >= self.limits.max_deferred_packets {
+            return Err(EntityError::new(EntityFault::TooManyDeferred {
+                limit: self.limits.max_deferred_packets,
+            }));
+        }
+        let bytes = body.entity_data.len().saturating_add(
+            body.alternate_baselines
+                .len()
+                .saturating_mul(std::mem::size_of::<(u32, Option<usize>)>()),
         );
-        if self.deferred.len() <= self.limits.max_deferred_packets {
-            return Ok(());
+        if self.deferred_bytes.saturating_add(bytes) > self.limits.max_deferred_bytes {
+            return Err(EntityError::new(EntityFault::TooManyDeferredBytes {
+                limit: self.limits.max_deferred_bytes,
+            }));
         }
-        // Too many wait: the base never comes, so they are read as they are, oldest first.
-        for (tick, deferred) in std::mem::take(&mut self.deferred) {
-            self.process(&deferred.body, tables, tick)?;
-        }
+        self.deferred.push_back(Deferred {
+            tick: self.server_tick,
+            body: body.into_owned(),
+            bytes,
+        });
+        self.deferred_bytes += bytes;
         Ok(())
+    }
+
+    fn drain_deferred(&mut self, tables: &StringTables) -> Result<(), EntityError> {
+        loop {
+            let current = self.entities_tick.unwrap_or(0);
+            let Some(position) = self
+                .deferred
+                .iter()
+                .position(|deferred| deferred.body.delta_from.is_none_or(|from| from <= current))
+            else {
+                return Ok(());
+            };
+            if let Some(deferred) = self.deferred.remove(position) {
+                self.deferred_bytes -= deferred.bytes;
+                self.process(&deferred.body, tables, deferred.tick)?;
+            }
+        }
     }
 
     /// Reads and applies one message as of `tick`.
@@ -833,7 +880,11 @@ impl Entities {
         ops.clear();
         self.ops = ops;
         result?;
-        self.entities_tick = tick;
+        self.entities_tick = Some(if body.is_delta {
+            self.entities_tick.map_or(tick, |prev| prev.max(tick))
+        } else {
+            tick
+        });
         Ok(())
     }
 
@@ -1054,9 +1105,12 @@ impl Entities {
         body: &Body<'_>,
         tables: &StringTables,
     ) -> Result<State, EntityError> {
-        let over = |over: state::OverBudget| {
-            EntityError::new(EntityFault::TooManyValues { limit: over.limit })
-        };
+        let generation = tables.generation();
+        if self.baseline_generation != generation {
+            self.class_baselines.clear();
+            self.baseline_generation = generation;
+        }
+        let over = |over: state::OverBudget| EntityError::new(over.into());
         let alternate = self.alternate_baselines[index as usize];
         if body.is_delta
             && alternate.is_none()
@@ -1083,10 +1137,9 @@ impl Entities {
             self.class_baselines.resize_with(entry + 1, || None);
         }
         let cached = &self.class_baselines[entry];
-        if !cached
-            .as_ref()
-            .is_some_and(|cached| cached.class_id == class_id && *cached.raw == *raw)
-        {
+        if !cached.as_ref().is_some_and(|cached| {
+            cached.generation == generation && cached.class_id == class_id && *cached.raw == *raw
+        }) {
             self.class_baselines[entry] = None;
             let class = self
                 .classes
@@ -1106,6 +1159,7 @@ impl Entities {
                 error
             })?;
             self.class_baselines[entry] = Some(ClassBaseline {
+                generation,
                 class_id,
                 raw: raw.into(),
                 state,
@@ -1225,14 +1279,14 @@ impl Entities {
         let copy = entity
             .state
             .try_clone()
-            .map_err(|over| EntityError::new(EntityFault::TooManyValues { limit: over.limit }))?;
+            .map_err(|over| EntityError::new(over.into()))?;
         self.entity_baselines[index as usize][1 - body.baseline] = Some(Arc::new(copy));
         Ok(())
     }
 
-    /// Appends the values of the entity in slot `index` that differ from `old`, or that `old`
-    /// did not have, to the changed paths. Pointers and vector lengths are no values of their
-    /// own: what they say is in the values below them.
+    /// Appends the values of the entity in slot `index` that differ from `old`, were added, or
+    /// were removed from `old`, to the changed paths. Pointers and vector lengths are no values of
+    /// their own: what they say is in the values below them.
     fn diff(&mut self, index: u32, old: &State) {
         let Some(entity) = self.slots[index as usize].as_ref() else {
             return;
@@ -1241,9 +1295,21 @@ impl Entities {
             .classes
             .get(entity.class_id)
             .expect("an entity's class exists");
+        let is_leaf = |state: &State, path: &FieldPath| {
+            self.serializers
+                .resolve(class.serializer(), path, |pointer| {
+                    pointer_of_state(state, pointer)
+                })
+                .is_ok_and(|field| matches!(field.kind(), crate::serializers::FieldKind::Value(_)))
+        };
         let mut previous = old.iter_keys().peekable();
         for (key, value) in entity.state.iter_keys() {
-            while previous.next_if(|&(old_key, _)| old_key < key).is_some() {}
+            while let Some((old_key, _)) = previous.next_if(|&(old_key, _)| old_key < key) {
+                let path = state::unpack(old_key);
+                if is_leaf(old, &path) {
+                    self.changed.push(path);
+                }
+            }
             let unchanged = previous
                 .next_if(|&(old_key, _)| old_key == key)
                 .is_some_and(|(_, old_value)| same_value(old_value, value));
@@ -1251,13 +1317,13 @@ impl Entities {
                 continue;
             }
             let path = state::unpack(key);
-            let leaf = self
-                .serializers
-                .resolve(class.serializer(), &path, |pointer| {
-                    pointer_of(entity, pointer)
-                })
-                .is_ok_and(|field| matches!(field.kind(), crate::serializers::FieldKind::Value(_)));
-            if leaf {
+            if is_leaf(&entity.state, &path) {
+                self.changed.push(path);
+            }
+        }
+        for (old_key, _) in previous {
+            let path = state::unpack(old_key);
+            if is_leaf(old, &path) {
                 self.changed.push(path);
             }
         }
@@ -1281,7 +1347,11 @@ fn unknown_class(classes: &Classes, class_id: u32) -> EntityError {
 const DELETIONS_MIN_BITS: u64 = 12;
 
 fn pointer_of(entity: &Entity, pointer: &FieldPath) -> Option<u32> {
-    match entity.get(pointer) {
+    pointer_of_state(&entity.state, pointer)
+}
+
+fn pointer_of_state(state: &State, pointer: &FieldPath) -> Option<u32> {
+    match state.get(pointer) {
         Some(Value::Pointer(alternative)) => *alternative,
         _ => None,
     }
@@ -1356,7 +1426,9 @@ impl<'a> Body<'a> {
             has_pvs_vis_bits: packet.has_pvs_vis_bits_deprecated.unwrap_or(0) != 0,
             entity_data: std::borrow::Cow::Borrowed(packet.entity_data.unwrap_or_default()),
             alternate_baselines,
-            delta_from: packet.delta_from.unwrap_or(0),
+            delta_from: packet
+                .delta_from
+                .map_or(Some(0), |value| u32::try_from(value).ok()),
         })
     }
 

@@ -190,10 +190,18 @@ impl<'a> BitReader<'a> {
     ///
     /// When fewer bytes are left.
     pub fn read_bytes(&mut self, len: usize) -> Result<Cow<'a, [u8]>, Fault> {
-        self.check("bytes", len as u64 * 8)?;
+        let needed = u64::try_from(len)
+            .ok()
+            .and_then(|n| n.checked_mul(8))
+            .ok_or_else(|| Fault::TruncatedBits {
+                what: "bytes",
+                needed: u64::MAX,
+                available: self.bits_left(),
+            })?;
+        self.check("bytes", needed)?;
         let start = (self.position / 8) as usize;
         let shift = (self.position % 8) as u32;
-        self.position += len as u64 * 8;
+        self.position += needed;
         if shift == 0 {
             return Ok(Cow::Borrowed(&self.data[start..start + len]));
         }

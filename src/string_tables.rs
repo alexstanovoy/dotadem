@@ -85,6 +85,7 @@ pub struct Entry<'a> {
 struct Stored {
     key: Box<[u8]>,
     value: Option<Box<[u8]>>,
+    revision: u64,
 }
 
 impl Stored {
@@ -189,6 +190,12 @@ impl Table {
     pub fn value_of(&self, key: &[u8]) -> Option<&[u8]> {
         self.get(self.index_of(key)?)?.value
     }
+
+    /// The value and monotonic revision of the entry at `index`.
+    pub(crate) fn value_and_revision(&self, index: usize) -> Option<(Option<&[u8]>, u64)> {
+        let stored = self.entries.get(index)?;
+        Some((stored.value.as_deref(), stored.revision))
+    }
 }
 
 /// The string tables of one match, by creation order (the id an update names) and by name.
@@ -198,6 +205,7 @@ pub struct StringTables {
     limits: Limits,
     stored_bytes: usize,
     generation: u64,
+    revision: u64,
 }
 
 impl Default for StringTables {
@@ -215,6 +223,7 @@ impl StringTables {
             limits,
             stored_bytes: 0,
             generation: 0,
+            revision: 0,
         }
     }
 
@@ -544,6 +553,7 @@ fn snapshot_error(error: MessageError) -> StringTableError {
 struct Store<'a> {
     table: &'a mut Table,
     stored_bytes: &'a mut usize,
+    revision: &'a mut u64,
     limits: &'a Limits,
 }
 
@@ -552,8 +562,14 @@ impl<'a> Store<'a> {
         Self {
             table: &mut tables.tables[id],
             stored_bytes: &mut tables.stored_bytes,
+            revision: &mut tables.revision,
             limits: &tables.limits,
         }
+    }
+
+    fn next_revision(&mut self) -> u64 {
+        *self.revision = self.revision.wrapping_add(1);
+        *self.revision
     }
 
     /// Checks that the entry `index` has `key` when a key is sent.
@@ -570,13 +586,13 @@ impl<'a> Store<'a> {
     }
 
     fn charge(&mut self, released: usize, added: usize) -> Result<(), Fault> {
-        let total = (*self.stored_bytes - released).saturating_add(added);
-        if total > self.limits.max_string_tables_bytes {
-            return Err(Fault::StringTableLimit {
+        let total = (*self.stored_bytes - released)
+            .checked_add(added)
+            .filter(|&total| total <= self.limits.max_string_tables_bytes)
+            .ok_or(Fault::StringTableLimit {
                 what: "bytes in all string tables",
                 limit: self.limits.max_string_tables_bytes as u64,
-            });
-        }
+            })?;
         *self.stored_bytes = total;
         Ok(())
     }
@@ -586,7 +602,10 @@ impl<'a> Store<'a> {
         let stored = &self.table.entries[index];
         let (released, added) = (length(&stored.value), length(&value));
         self.charge(released, added)?;
-        self.table.entries[index].value = value;
+        let revision = self.next_revision();
+        let entry = &mut self.table.entries[index];
+        entry.value = value;
+        entry.revision = revision;
         Ok(())
     }
 
@@ -597,7 +616,10 @@ impl<'a> Store<'a> {
             .map_or(0, |value| value.len());
         let added = value.map_or(0, <[u8]>::len);
         self.charge(released, added)?;
-        self.table.entries[index].value = value.map(Into::into);
+        let revision = self.next_revision();
+        let entry = &mut self.table.entries[index];
+        entry.value = value.map(Into::into);
+        entry.revision = revision;
         Ok(())
     }
 
@@ -610,12 +632,18 @@ impl<'a> Store<'a> {
             });
         }
         let cost = ENTRY_OVERHEAD_BYTES
-            .saturating_add(key.len())
-            .saturating_add(value.as_ref().map_or(0, |v| v.len()));
+            .checked_add(key.len())
+            .and_then(|n| n.checked_add(value.as_ref().map_or(0, |v| v.len())))
+            .ok_or(Fault::StringTableLimit {
+                what: "bytes in all string tables",
+                limit: self.limits.max_string_tables_bytes as u64,
+            })?;
         self.charge(0, cost)?;
+        let revision = self.next_revision();
         let stored = Stored {
             key: key.into(),
             value,
+            revision,
         };
         self.table
             .first_index_of
@@ -634,12 +662,18 @@ impl<'a> Store<'a> {
             });
         }
         let cost = ENTRY_OVERHEAD_BYTES
-            .saturating_add(key.len())
-            .saturating_add(value.map_or(0, <[u8]>::len));
+            .checked_add(key.len())
+            .and_then(|n| n.checked_add(value.map_or(0, <[u8]>::len)))
+            .ok_or(Fault::StringTableLimit {
+                what: "bytes in all string tables",
+                limit: self.limits.max_string_tables_bytes as u64,
+            })?;
         self.charge(0, cost)?;
+        let revision = self.next_revision();
         let stored = Stored {
             key: key.into(),
             value: value.map(Into::into),
+            revision,
         };
         self.table
             .first_index_of

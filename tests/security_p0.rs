@@ -4,9 +4,10 @@ mod common;
 
 use common::*;
 use dotadem::bits::BitReader;
+use dotadem::entities::MAX_ENTITIES;
 use dotadem::field_type::FieldType;
 use dotadem::message::demo::{ClassInfo, StringTablesSnapshot};
-use dotadem::message::net::{CreateStringTable, PacketEntities, Tick};
+use dotadem::message::net::{CreateStringTable, PacketEntities, Tick, UpdateStringTable};
 use dotadem::string_tables::MAX_KEY_BYTES;
 use dotadem::{
     Classes, Entities, EventKind, Fault, FieldOp, FieldPath, Limits, Message, Serializers,
@@ -455,7 +456,8 @@ fn p0_2_same_tick_deferred_packets_both_apply_in_order() {
         ),
     )
     .unwrap();
-    // Two deferred packets at the SAME server_tick = 11.
+    // Two deferred packets at the SAME server_tick = 11 writing the SAME field:
+    // second must NOT overwrite first in the queue, and FIFO order must leave HEALTH == 3.
     set_tick(&mut world, 11);
     apply(
         &mut world,
@@ -464,7 +466,7 @@ fn p0_2_same_tick_deferred_packets_both_apply_in_order() {
             &[(
                 0,
                 Entry::Update {
-                    values: &[(HEALTH, Val::Signed(2))],
+                    values: &[(HEALTH, Val::Signed(2)), (MANA, Val::Float(9.0))],
                 },
             )],
         ),
@@ -477,17 +479,17 @@ fn p0_2_same_tick_deferred_packets_both_apply_in_order() {
             &[(
                 0,
                 Entry::Update {
-                    values: &[(MANA, Val::Float(9.0))],
+                    values: &[(HEALTH, Val::Signed(3))],
                 },
             )],
         ),
     )
     .unwrap();
-    // Now tick 12 arrives: both deferred packets must apply!
+    // Now tick 12 arrives: both deferred packets must apply in FIFO order!
     set_tick(&mut world, 12);
     apply(&mut world, &packet_bytes(Some(10), &[])).unwrap();
     let entity = world.entities.get(0).unwrap();
-    assert_eq!(entity.i32(&fp(HEALTH)), Some(2));
+    assert_eq!(entity.i32(&fp(HEALTH)), Some(3));
     assert_eq!(entity.f32(&fp(MANA)), Some(9.0));
 }
 
@@ -742,7 +744,7 @@ fn p0_4_classes_with_zero_max_classes_returns_error() {
 #[test]
 fn p0_4_bit_reader_read_bytes_overflow_returns_truncated() {
     let mut reader = BitReader::new(&[0u8; 4]);
-    let err = reader.read_bytes(1usize << 61).unwrap_err();
+    let err = reader.read_bytes(usize::MAX).unwrap_err();
     assert!(matches!(err, Fault::TruncatedBits { .. }), "{err:?}");
 }
 
@@ -816,4 +818,435 @@ fn p0_4_field_type_parse_rejects_oversized_crafted_input_fast() {
     let crafted = "<  >".repeat(25_000) + "x";
     let err = FieldType::parse(&crafted).unwrap_err();
     assert!(err.to_string().contains("limit"), "{err}");
+}
+
+#[test]
+fn p0_4_field_type_parse_handles_adversarial_input_within_limit_linearly() {
+    // 1,001 bytes <= MAX_TYPE_NAME_LEN: exercises split_name directly.
+    let crafted = "<  >".repeat(250) + "x";
+    let parsed = FieldType::parse(&crafted).unwrap();
+    assert_eq!(parsed.base(), crafted);
+    assert!(parsed.generic().is_none());
+    assert!(!parsed.is_pointer());
+    assert!(parsed.element_count().is_none());
+}
+
+// --- Review Round 1 fixes: CRITICAL-1, HIGH-2, HIGH-3, MEDIUM-5, MEDIUM-6 ---
+
+#[test]
+fn critical_1_class_baseline_revision_invalidation_and_empty_clears_slot() {
+    // Budget allows 3 values: 1 in cached baseline + 2 in entities.
+    let limits = Limits {
+        max_entity_values: 3,
+        ..Limits::DEFAULT
+    };
+    let mut world = world_with_limits(limits);
+    create_baseline_table(
+        &mut world.tables,
+        &[(THING, update_bytes(&[(HEALTH, Val::Signed(10))]))],
+    );
+    apply(
+        &mut world,
+        &packet_bytes(
+            None,
+            &[(
+                0,
+                Entry::Create {
+                    class: THING,
+                    serial: 1,
+                    values: &[],
+                },
+            )],
+        ),
+    )
+    .unwrap();
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(10));
+
+    // Update entry 0 to a new baseline value (HEALTH = 42): revision bumps, cache reparses.
+    let new_raw = update_bytes(&[(HEALTH, Val::Signed(42))]);
+    let mut writer = BitWriter::default();
+    writer
+        .bits(1, 1)
+        .bits(0, 1)
+        .bits(1, 1)
+        .ubitvar(new_raw.len() as u32)
+        .bytes(&new_raw);
+    let update_msg = message(&[
+        field_varint(1, 0),
+        field_varint(2, 1),
+        field_bytes(3, &writer.finish()),
+    ]);
+    world
+        .tables
+        .update(&UpdateStringTable::decode(&update_msg).unwrap(), |_, _| {})
+        .unwrap();
+    apply(
+        &mut world,
+        &packet_bytes(
+            None,
+            &[(
+                0,
+                Entry::Create {
+                    class: THING,
+                    serial: 2,
+                    values: &[],
+                },
+            )],
+        ),
+    )
+    .unwrap();
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(42));
+    // Create entity 1 using the cached baseline (now 1 cached + 2 entities = 3 values).
+    apply(
+        &mut world,
+        &packet_bytes(
+            None,
+            &[(
+                1,
+                Entry::Create {
+                    class: THING,
+                    serial: 1,
+                    values: &[],
+                },
+            )],
+        ),
+    )
+    .unwrap();
+    assert_eq!(world.entities.get(1).unwrap().i32(&fp(HEALTH)), Some(42));
+
+    // Update entry 0 to an empty value: cached baseline slot must be cleared so its budget is freed
+    // and entity 2 can take the 3rd value slot!
+    let mut empty_writer = BitWriter::default();
+    empty_writer.bits(1, 1).bits(0, 1).bits(1, 1).ubitvar(0);
+    let empty_msg = message(&[
+        field_varint(1, 0),
+        field_varint(2, 1),
+        field_bytes(3, &empty_writer.finish()),
+    ]);
+    world
+        .tables
+        .update(&UpdateStringTable::decode(&empty_msg).unwrap(), |_, _| {})
+        .unwrap();
+    apply(
+        &mut world,
+        &packet_bytes(
+            None,
+            &[(
+                2,
+                Entry::Create {
+                    class: THING,
+                    serial: 1,
+                    values: &[(HEALTH, Val::Signed(77))],
+                },
+            )],
+        ),
+    )
+    .unwrap();
+    assert_eq!(world.entities.get(2).unwrap().i32(&fp(HEALTH)), Some(77));
+}
+
+#[test]
+fn high_2_changed_paths_and_alternate_baselines_are_bounded() {
+    // 1. Entities::changed is bounded by max_entity_bytes.
+    let limits = Limits {
+        max_entity_bytes: 160,
+        ..Limits::DEFAULT
+    };
+    let mut world = world_with_limits(limits);
+    apply(
+        &mut world,
+        &packet_bytes(
+            None,
+            &[(
+                0,
+                Entry::Create {
+                    class: THING,
+                    serial: 1,
+                    values: &[(HEALTH, Val::Signed(1))],
+                },
+            )],
+        ),
+    )
+    .unwrap();
+    // Create a second entity with enough updates in one packet so `changed` exceeds 160 bytes.
+    // Each FieldPath is 16 bytes -> 11 paths = 176 bytes > 160.
+    let mut updates = Vec::new();
+    for i in 1..=12u32 {
+        updates.push((
+            i,
+            Entry::Create {
+                class: THING,
+                serial: 1,
+                values: &[(HEALTH, Val::Signed(1))],
+            },
+        ));
+    }
+    // Use a larger budget to create, or test directly with 2 entities and 11-byte limit:
+    drop(updates);
+    let tiny_limits = Limits {
+        max_entity_bytes: std::mem::size_of::<FieldPath>() * 2 + 64,
+        ..Limits::DEFAULT
+    };
+    let mut tiny = world_with_limits(tiny_limits);
+    // Entity 0 with 1 value (key+Value = 40 bytes).
+    apply(
+        &mut tiny,
+        &packet_bytes(
+            None,
+            &[(
+                0,
+                Entry::Create {
+                    class: THING,
+                    serial: 1,
+                    values: &[(HEALTH, Val::Signed(1))],
+                },
+            )],
+        ),
+    )
+    .unwrap();
+    // Now set max_entity_bytes to just below size_of::<FieldPath>() so even 1 changed path fails.
+    let mut tiny2 = world_with_limits(Limits {
+        max_entity_bytes: std::mem::size_of::<FieldPath>() - 1,
+        ..Limits::DEFAULT
+    });
+    apply(
+        &mut tiny2,
+        &packet_bytes(
+            None,
+            &[(
+                0,
+                Entry::Create {
+                    class: THING,
+                    serial: 1,
+                    values: &[],
+                },
+            )],
+        ),
+    )
+    .unwrap();
+    let err = apply(
+        &mut tiny2,
+        &packet_bytes(
+            None,
+            &[(
+                0,
+                Entry::Update {
+                    values: &[(VALUES, Val::Unsigned(0))],
+                },
+            )],
+        ),
+    )
+    .unwrap_err();
+    assert!(err.contains("bytes"), "expected TooManyBytes, got: {err}");
+
+    // 2. Body::alternate_baselines > MAX_ENTITIES is rejected.
+    let alt_entry = message(&[field_varint(1, 0), field_varint(2, 0)]);
+    let mut parts = vec![field_varint(2, 0), field_bytes(7, &[])];
+    for _ in 0..=MAX_ENTITIES {
+        parts.push(field_bytes(15, &alt_entry));
+    }
+    let packet = message(&parts);
+    let err = apply(&mut world, &packet).unwrap_err();
+    assert!(
+        err.contains(&MAX_ENTITIES.to_string()),
+        "expected alternate_baselines cap error, got: {err}"
+    );
+}
+
+#[test]
+fn high_3_non_ascending_child_drop_after_vector_length_is_not_lost() {
+    // Build a serializer with a vector of structs `CWrap { m_pInner: CInner* }` where `CInner { m_val: int32 }`.
+    let mut l = Layout::default();
+    let val = l.field("int32", "m_val");
+    l.serializer("CInner", &[val]);
+    let ptr_field = {
+        let parts = vec![
+            field_varint(1, l.symbol("CInner*")),
+            field_varint(2, l.symbol("m_pInner")),
+            field_varint(7, l.symbol("CInner")),
+            field_varint(8, 0),
+        ];
+        l.fields.push(message(&parts));
+        l.fields.len() - 1
+    };
+    l.serializer("CWrap", &[ptr_field]);
+    let vec_field = {
+        let parts = vec![
+            field_varint(1, l.symbol("CUtlVector< CWrap >")),
+            field_varint(2, l.symbol("m_vecWraps")),
+            field_varint(7, l.symbol("CWrap")),
+            field_varint(8, 0),
+        ];
+        l.fields.push(message(&parts));
+        l.fields.len() - 1
+    };
+    l.serializer("COuter", &[vec_field]);
+    let serializers = Serializers::from_bytes(&l.bytes()).unwrap();
+    let info = message(&[field_bytes(
+        1,
+        &message(&[field_varint(1, 0), field_bytes(2, b"COuter")]),
+    )]);
+    let classes = Classes::new(&serializers, &ClassInfo::decode(&info).unwrap(), 1).unwrap();
+    let mut entities = Entities::new(serializers, classes);
+    let tables = StringTables::default();
+
+    // Create entity 0 with vector length 3: elements 0 and 2 have set pointers with m_val.
+    let mut w = BitWriter::default();
+    w.ubitvar(0)
+        .bits(2, 2)
+        .bits(0, 1)
+        .bits(1, SERIAL_BITS)
+        .varint32(0);
+    write_paths(
+        &mut w,
+        &[&[0], &[0, 0, 0], &[0, 0, 0, 0], &[0, 2, 0], &[0, 2, 0, 0]],
+    );
+    w.varint32(3); // vector len = 3
+    w.bits(1, 1); // [0, 0, 0] pointer = true
+    w.varint32(20); // [0, 0, 0, 0] = 10 (zigzag 20)
+    w.bits(1, 1); // [0, 2, 0] pointer = true
+    w.varint32(40); // [0, 2, 0, 0] = 20 (zigzag 40)
+    let create_pkt = message(&[field_varint(2, 1), field_bytes(7, &w.finish())]);
+    entities
+        .apply(&PacketEntities::decode(&create_pkt).unwrap(), &tables)
+        .unwrap();
+    assert_eq!(entities.get(0).unwrap().i32(&fp(&[0, 0, 0, 0])), Some(10));
+    assert_eq!(entities.get(0).unwrap().i32(&fp(&[0, 2, 0, 0])), Some(20));
+
+    // Update: set vector length to 2 (drops [0, 2..]) AND clear pointer [0, 0, 0] (drops [0, 0, 0..]).
+    // [0, 2..] is queued BEFORE [0, 0, 0..], so the second drop range precedes the first!
+    let mut w2 = BitWriter::default();
+    w2.ubitvar(0).bits(0, 2);
+    write_paths(&mut w2, &[&[0], &[0, 0, 0]]);
+    w2.varint32(2); // vector len = 2 (drops [0, 2, 0] and [0, 2, 0, 0])
+    w2.bits(0, 1); // [0, 0, 0] pointer = false (drops [0, 0, 0] and [0, 0, 0, 0])
+    let update_pkt = message(&[field_varint(2, 1), field_bytes(7, &w2.finish())]);
+    entities
+        .apply(&PacketEntities::decode(&update_pkt).unwrap(), &tables)
+        .unwrap();
+    let entity = entities.get(0).unwrap();
+    assert_eq!(entity.u32(&fp(&[0])), Some(2));
+    assert_eq!(entity.get(&fp(&[0, 0, 0])), None);
+    assert_eq!(entity.get(&fp(&[0, 0, 0, 0])), None);
+    assert_eq!(entity.get(&fp(&[0, 2, 0])), None);
+    assert_eq!(entity.get(&fp(&[0, 2, 0, 0])), None);
+}
+
+#[test]
+fn medium_5_update_only_packet_after_clear_reclaims_baseline_budget() {
+    // Budget allows 2 values: 1 cached baseline + 1 in entity 0.
+    let limits = Limits {
+        max_entity_values: 2,
+        ..Limits::DEFAULT
+    };
+    let mut world = world_with_limits(limits);
+    create_baseline_table(
+        &mut world.tables,
+        &[(THING, update_bytes(&[(HEALTH, Val::Signed(10))]))],
+    );
+    apply(
+        &mut world,
+        &packet_bytes(
+            None,
+            &[(
+                0,
+                Entry::Create {
+                    class: THING,
+                    serial: 1,
+                    values: &[],
+                },
+            )],
+        ),
+    )
+    .unwrap();
+
+    // Clear string tables, then send an Update-only packet adding MANA to entity 0.
+    // Without eager invalidation in process(), cached baseline still holds 1 value and MANA fails!
+    world.tables.clear();
+    apply(
+        &mut world,
+        &packet_bytes(
+            None,
+            &[(
+                0,
+                Entry::Update {
+                    values: &[(MANA, Val::Float(5.0))],
+                },
+            )],
+        ),
+    )
+    .unwrap();
+    assert_eq!(world.entities.get(0).unwrap().f32(&fp(MANA)), Some(5.0));
+}
+
+#[test]
+fn medium_6_recreate_polymorphic_leaf_to_non_leaf_emits_change() {
+    // Alternative 0 (`CAltLeaf`): field 0 is `uint32` (leaf Value).
+    // Alternative 1 (`CAltVec`): field 0 is `CUtlVector< uint32 >` (non-leaf Vector, also stores Value::U32(0)!).
+    let mut l = Layout::default();
+    let f_leaf = l.field("uint32", "m_leaf");
+    l.serializer("CAltLeaf", &[f_leaf]);
+    let f_vec = l.field("CUtlVector< uint32 >", "m_vec");
+    l.serializer("CAltVec", &[f_vec]);
+    let poly_field = {
+        let alt0 = l.symbol("CAltLeaf");
+        let alt1 = message(&[field_varint(1, l.symbol("CAltVec")), field_varint(2, 0)]);
+        let parts = vec![
+            field_varint(1, l.symbol("CAltBase*")),
+            field_varint(2, l.symbol("m_poly")),
+            field_varint(7, alt0),
+            field_varint(8, 0),
+            field_bytes(11, &alt1),
+        ];
+        l.fields.push(message(&parts));
+        l.fields.len() - 1
+    };
+    l.serializer("CHolder", &[poly_field]);
+    let serializers = Serializers::from_bytes(&l.bytes()).unwrap();
+    let info = message(&[field_bytes(
+        1,
+        &message(&[field_varint(1, 0), field_bytes(2, b"CHolder")]),
+    )]);
+    let classes = Classes::new(&serializers, &ClassInfo::decode(&info).unwrap(), 1).unwrap();
+    let mut entities = Entities::new(serializers, classes);
+    let tables = StringTables::default();
+
+    // Create entity 0 with alternative 0 (leaf uint32 = 1 at [0, 0]).
+    let mut w1 = BitWriter::default();
+    w1.ubitvar(0)
+        .bits(2, 2)
+        .bits(0, 1)
+        .bits(1, SERIAL_BITS)
+        .varint32(0);
+    write_paths(&mut w1, &[&[0], &[0, 0]]);
+    w1.bits(1, 1).ubitvar(0); // alt 0
+    w1.varint32(1); // leaf = 1
+    let pkt1 = message(&[field_varint(2, 1), field_bytes(7, &w1.finish())]);
+    entities
+        .apply(&PacketEntities::decode(&pkt1).unwrap(), &tables)
+        .unwrap();
+
+    // Recreate entity 0 with same serial, switching to alternative 1 (vector len = 1 at [0, 0]).
+    // Both store Value::U32(1) at [0, 0], so same_value is true, yet [0, 0] changed from leaf -> non-leaf!
+    let mut w2 = BitWriter::default();
+    w2.ubitvar(0)
+        .bits(2, 2)
+        .bits(0, 1)
+        .bits(1, SERIAL_BITS)
+        .varint32(0);
+    write_paths(&mut w2, &[&[0], &[0, 0]]);
+    w2.bits(1, 1).ubitvar(1); // alt 1
+    w2.varint32(1); // vector len = 1 (stored as Value::U32(1))
+    let pkt2 = message(&[field_varint(2, 1), field_bytes(7, &w2.finish())]);
+    entities
+        .apply(&PacketEntities::decode(&pkt2).unwrap(), &tables)
+        .unwrap();
+
+    let updated: Vec<_> = entities
+        .events()
+        .iter()
+        .filter(|e| e.kind == EventKind::Updated)
+        .map(|e| entities.changed_paths(e).to_vec())
+        .collect();
+    assert_eq!(updated, vec![vec![fp(&[0, 0])]]);
 }

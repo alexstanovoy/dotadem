@@ -137,23 +137,23 @@ impl Budget {
             cur_values >= removed_values,
             "released more values than were reserved"
         );
-        let next_values = (cur_values - removed_values).saturating_add(added_values);
-        if next_values > self.limit_values {
-            return Err(OverBudget::Values {
+        let next_values = (cur_values - removed_values)
+            .checked_add(added_values)
+            .filter(|&next| next <= self.limit_values)
+            .ok_or(OverBudget::Values {
                 limit: self.limit_values,
-            });
-        }
+            })?;
         let cur_bytes = self.used_bytes.load(Ordering::Relaxed);
         debug_assert!(
             cur_bytes >= removed_bytes,
             "released more bytes than were reserved"
         );
-        let next_bytes = (cur_bytes - removed_bytes).saturating_add(added_bytes);
-        if next_bytes > self.limit_bytes {
-            return Err(OverBudget::Bytes {
+        let next_bytes = (cur_bytes - removed_bytes)
+            .checked_add(added_bytes)
+            .filter(|&next| next <= self.limit_bytes)
+            .ok_or(OverBudget::Bytes {
                 limit: self.limit_bytes,
-            });
-        }
+            })?;
         self.used_values.store(next_values, Ordering::Relaxed);
         self.used_bytes.store(next_bytes, Ordering::Relaxed);
         Ok(())
@@ -369,31 +369,31 @@ struct Edits {
 }
 
 impl Edits {
+    /// Inserts `range` into `self.drops`, keeping all ranges sorted and strictly disjoint.
     fn drop(&mut self, mut range: Range<usize>) {
-        // Ranges are collected in ascending order; one that starts inside the last (a subtree
-        // below an already dropped one) only adds what lies after it.
-        if let Some(last) = self.drops.last_mut() {
-            range.start = range.start.max(last.end);
-            if range.start >= range.end {
-                return;
-            }
-            if range.start == last.end {
-                last.end = range.end;
-                return;
-            }
-        } else if range.start >= range.end {
+        if range.start >= range.end {
             return;
         }
-        self.drops.push(range);
+        let first = self
+            .drops
+            .partition_point(|existing| existing.end < range.start);
+        let mut last = first;
+        while last < self.drops.len() && self.drops[last].start <= range.end {
+            range.start = range.start.min(self.drops[last].start);
+            range.end = range.end.max(self.drops[last].end);
+            last += 1;
+        }
+        self.drops.splice(first..last, [range]);
     }
 
-    /// Whether the position is in a dropped range. Positions are asked in ascending order, and
-    /// a later item never falls in an earlier range than the last: a range that ends before the
-    /// subtree of the last drop starts holds only keys below the node that dropped the last.
+    /// Whether `position` falls inside any dropped range.
     fn drops_position(&self, position: usize) -> bool {
+        let index = self
+            .drops
+            .partition_point(|existing| existing.end <= position);
         self.drops
-            .last()
-            .is_some_and(|last| last.contains(&position))
+            .get(index)
+            .is_some_and(|existing| existing.start <= position)
     }
 
     /// Checks the budget first, then applies every overwrite, insert and drop atomically.
@@ -409,14 +409,21 @@ impl Edits {
             .flat_map(|range| state.values[range.clone()].iter())
             .map(value_bytes)
             .sum();
-        let mut added_bytes: usize = self
+        let over_bytes = || OverBudget::Bytes {
+            limit: state.budget.limit_bytes,
+        };
+        let mut added_bytes = self
             .inserts
             .iter()
-            .map(|insert| value_bytes(&insert.value))
-            .sum();
+            .try_fold(0usize, |acc, insert| {
+                acc.checked_add(value_bytes(&insert.value))
+            })
+            .ok_or_else(over_bytes)?;
         for (position, value) in &self.updates {
             removed_bytes += value_bytes(&state.values[*position]);
-            added_bytes += value_bytes(value);
+            added_bytes = added_bytes
+                .checked_add(value_bytes(value))
+                .ok_or_else(over_bytes)?;
         }
         state
             .budget
@@ -499,5 +506,16 @@ mod tests {
         assert!(subtree_end(key) >= deepest);
         assert!(subtree_end(key) < pack(&path(&[3, 8])));
         assert_eq!(subtree_end(deepest), deepest);
+    }
+
+    #[test]
+    fn budget_checked_add_rejects_overflow_at_usize_max() {
+        let budget = Budget::new(usize::MAX, usize::MAX);
+        budget.reserve(1, usize::MAX).unwrap();
+        assert_eq!(
+            budget.reserve(1, 1),
+            Err(OverBudget::Bytes { limit: usize::MAX })
+        );
+        budget.release(1, usize::MAX);
     }
 }

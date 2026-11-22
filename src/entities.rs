@@ -562,12 +562,12 @@ enum Op {
     Delete(Target),
 }
 
-/// The parsed baseline of a class and the bytes it was parsed from.
+/// The parsed baseline of a class, keyed by table generation and entry revision.
 #[derive(Debug)]
 struct ClassBaseline {
     generation: u64,
+    revision: u64,
     class_id: u32,
-    raw: Box<[u8]>,
     state: State,
 }
 
@@ -826,22 +826,28 @@ impl Entities {
                 limit: self.limits.max_deferred_packets,
             }));
         }
-        let bytes = body.entity_data.len().saturating_add(
-            body.alternate_baselines
-                .len()
-                .saturating_mul(std::mem::size_of::<(u32, Option<usize>)>()),
-        );
-        if self.deferred_bytes.saturating_add(bytes) > self.limits.max_deferred_bytes {
-            return Err(EntityError::new(EntityFault::TooManyDeferredBytes {
-                limit: self.limits.max_deferred_bytes,
-            }));
-        }
+        let limit = self.limits.max_deferred_bytes;
+        let alt_bytes = body
+            .alternate_baselines
+            .len()
+            .checked_mul(std::mem::size_of::<(u32, Option<usize>)>())
+            .ok_or_else(|| EntityError::new(EntityFault::TooManyDeferredBytes { limit }))?;
+        let bytes = body
+            .entity_data
+            .len()
+            .checked_add(alt_bytes)
+            .ok_or_else(|| EntityError::new(EntityFault::TooManyDeferredBytes { limit }))?;
+        let next_bytes = self
+            .deferred_bytes
+            .checked_add(bytes)
+            .filter(|&next| next <= limit)
+            .ok_or_else(|| EntityError::new(EntityFault::TooManyDeferredBytes { limit }))?;
         self.deferred.push_back(Deferred {
             tick: self.server_tick,
             body: body.into_owned(),
             bytes,
         });
-        self.deferred_bytes += bytes;
+        self.deferred_bytes = next_bytes;
         Ok(())
     }
 
@@ -869,6 +875,11 @@ impl Entities {
         tables: &StringTables,
         tick: u32,
     ) -> Result<(), EntityError> {
+        let generation = tables.generation();
+        if self.baseline_generation != generation {
+            self.class_baselines.clear();
+            self.baseline_generation = generation;
+        }
         self.ops.clear();
         if let Err(error) = self.read_message(body, tables) {
             // The states the message created are not kept.
@@ -1083,6 +1094,7 @@ impl Entities {
                 &mut self.scratch,
             )
             .map_err(|fault| named(&self.classes, class_id, EntityError::new(fault)))?;
+            self.check_changed_budget(self.scratch.paths.len())?;
             let first = self.changed.len() as u32;
             self.changed.extend_from_slice(&self.scratch.paths);
             self.ops.push(Op::Update {
@@ -1094,6 +1106,22 @@ impl Entities {
         if leave {
             self.ops.push(Op::Leave(target));
         }
+        Ok(())
+    }
+
+    fn check_changed_budget(&self, extra: usize) -> Result<(), EntityError> {
+        let limit = self.limits.max_entity_bytes;
+        let new_len = self
+            .changed
+            .len()
+            .checked_add(extra)
+            .ok_or_else(|| EntityError::new(EntityFault::TooManyBytes { limit }))?;
+        u32::try_from(new_len)
+            .map_err(|_| EntityError::new(EntityFault::TooManyBytes { limit }))?;
+        new_len
+            .checked_mul(std::mem::size_of::<FieldPath>())
+            .filter(|&bytes| bytes <= limit)
+            .ok_or_else(|| EntityError::new(EntityFault::TooManyBytes { limit }))?;
         Ok(())
     }
 
@@ -1126,11 +1154,13 @@ impl Entities {
         let Some(entry) = entry else {
             return Ok(State::new(&self.budget));
         };
-        let raw = table
-            .and_then(|table| table.get(entry))
-            .and_then(|entry| entry.value)
-            .filter(|raw| !raw.is_empty());
-        let Some(raw) = raw else {
+        let Some((Some(raw), revision)) = table
+            .and_then(|table| table.value_and_revision(entry))
+            .filter(|(raw, _)| raw.is_some_and(|bytes| !bytes.is_empty()))
+        else {
+            if let Some(slot) = self.class_baselines.get_mut(entry) {
+                *slot = None;
+            }
             return Ok(State::new(&self.budget));
         };
         if self.class_baselines.len() <= entry {
@@ -1138,7 +1168,9 @@ impl Entities {
         }
         let cached = &self.class_baselines[entry];
         if !cached.as_ref().is_some_and(|cached| {
-            cached.generation == generation && cached.class_id == class_id && *cached.raw == *raw
+            cached.generation == generation
+                && cached.revision == revision
+                && cached.class_id == class_id
         }) {
             self.class_baselines[entry] = None;
             let class = self
@@ -1160,8 +1192,8 @@ impl Entities {
             })?;
             self.class_baselines[entry] = Some(ClassBaseline {
                 generation,
+                revision,
                 class_id,
-                raw: raw.into(),
                 state,
             });
         }
@@ -1209,7 +1241,7 @@ impl Entities {
                         self.event(EventKind::Entered, target, 0..0);
                     }
                     let first = self.changed.len() as u32;
-                    self.diff(target.index, &old);
+                    self.diff(target.index, &old)?;
                     let last = self.changed.len() as u32;
                     if first != last {
                         self.event(EventKind::Updated, target, first..last);
@@ -1287,9 +1319,9 @@ impl Entities {
     /// Appends the values of the entity in slot `index` that differ from `old`, were added, or
     /// were removed from `old`, to the changed paths. Pointers and vector lengths are no values of
     /// their own: what they say is in the values below them.
-    fn diff(&mut self, index: u32, old: &State) {
+    fn diff(&mut self, index: u32, old: &State) -> Result<(), EntityError> {
         let Some(entity) = self.slots[index as usize].as_ref() else {
-            return;
+            return Ok(());
         };
         let class = self
             .classes
@@ -1303,30 +1335,35 @@ impl Entities {
                 .is_ok_and(|field| matches!(field.kind(), crate::serializers::FieldKind::Value(_)))
         };
         let mut previous = old.iter_keys().peekable();
+        let mut emitted = Vec::new();
         for (key, value) in entity.state.iter_keys() {
             while let Some((old_key, _)) = previous.next_if(|&(old_key, _)| old_key < key) {
                 let path = state::unpack(old_key);
                 if is_leaf(old, &path) {
-                    self.changed.push(path);
+                    emitted.push(path);
                 }
             }
-            let unchanged = previous
-                .next_if(|&(old_key, _)| old_key == key)
-                .is_some_and(|(_, old_value)| same_value(old_value, value));
-            if unchanged {
-                continue;
-            }
             let path = state::unpack(key);
-            if is_leaf(&entity.state, &path) {
-                self.changed.push(path);
+            let new_leaf = is_leaf(&entity.state, &path);
+            if let Some((_, old_value)) = previous.next_if(|&(old_key, _)| old_key == key) {
+                let old_leaf = is_leaf(old, &path);
+                if (old_leaf || new_leaf) && (old_leaf != new_leaf || !same_value(old_value, value))
+                {
+                    emitted.push(path);
+                }
+            } else if new_leaf {
+                emitted.push(path);
             }
         }
         for (old_key, _) in previous {
             let path = state::unpack(old_key);
             if is_leaf(old, &path) {
-                self.changed.push(path);
+                emitted.push(path);
             }
         }
+        self.check_changed_budget(emitted.len())?;
+        self.changed.extend(emitted);
+        Ok(())
     }
 }
 
@@ -1406,6 +1443,11 @@ impl<'a> Body<'a> {
         let mut alternate_baselines = Vec::new();
         for alternate in packet.alternate_baselines() {
             let alternate = alternate?;
+            if alternate_baselines.len() >= MAX_ENTITIES {
+                return Err(EntityError::new(EntityFault::TooManyValues {
+                    limit: MAX_ENTITIES,
+                }));
+            }
             let index = alternate.entity_index.unwrap_or(0);
             let index = u32::try_from(index)
                 .ok()

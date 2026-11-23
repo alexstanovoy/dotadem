@@ -11,6 +11,18 @@
 //! Use [`decode_net_message`] or [`decode_message`] to handle all three paths uniformly
 //! under [`Limits`], and [`CombatLogNames`] to resolve the string-table name indices carried by
 //! each entry against `"CombatLogNames"` in [`StringTables`].
+//!
+//! # Packet-internal ordering with `"CombatLogNames"`
+//!
+//! Inside a single Source 2 `DEM_Packet`, combat log messages (`DOTA_UM_CombatLogDataHLTV`,
+//! `DOTA_UM_CombatLogBulkData`, `DOTA_UM_CombatLogData`) frequently precede
+//! `SVC_CreateStringTable` / `SVC_UpdateStringTable` for `"CombatLogNames"`. Resolving name
+//! indices immediately as combat log messages arrive drops the first occurrence of every newly
+//! registered unit, ability, item, or modifier name.
+//!
+//! Buffer each packet's combat log messages in a [`CombatLogBuffer`] while applying all string
+//! table messages in that packet, then resolve [`CombatLogBuffer::entries`] against
+//! [`CombatLogNames::new(&tables)`] once the packet finishes.
 
 use std::fmt;
 
@@ -280,7 +292,7 @@ impl<'a> CombatLogNames<'a> {
 
     /// Resolves an optional string-table index from a [`CombatLogEntry`] field
     /// (`attacker_name`, `target_name`, `inflictor_name`, `damage_source_name`,
-    /// `target_source_name`).
+    /// `target_source_name`, `modifier_purge_ability`, `modifier_purge_npc`, `modifier_ability`).
     ///
     /// Returns `None` if the table has not been created yet, `index` is `None`, the index is out
     /// of range, or the entry key is not valid UTF-8.
@@ -307,5 +319,158 @@ impl<'a> CombatLogNames<'a> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// Reusable per-packet buffer for combat log net messages.
+///
+/// Inside a `DEM_Packet`, `DOTA_UM_CombatLogDataHLTV` (and other combat log messages) can appear
+/// before `SVC_CreateStringTable` / `SVC_UpdateStringTable` updates `"CombatLogNames"`. Push each
+/// packet's combat log messages into this buffer while applying string-table messages, then
+/// iterate [`entries`](Self::entries) against [`CombatLogNames::new`] once the packet finishes and
+/// call [`clear`](Self::clear) before the next packet.
+///
+/// Reuses its backing storage across packets and is bounded by [`Limits::max_net_messages`] and
+/// [`Limits::max_decompressed_bytes`].
+#[derive(Clone, Debug)]
+pub struct CombatLogBuffer {
+    limits: Limits,
+    bytes: Vec<u8>,
+    messages: Vec<(u32, usize, usize)>,
+}
+
+impl CombatLogBuffer {
+    /// Creates an empty buffer enforcing `limits`.
+    #[must_use]
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            bytes: Vec::new(),
+            messages: Vec::new(),
+        }
+    }
+
+    /// Buffers a raw net message `(kind, payload)` if `kind` is a combat log message.
+    ///
+    /// Returns `Ok(true)` if buffered, or `Ok(false)` if `kind` is not a combat log message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CombatLogError::Limit`] if buffering would exceed [`Limits::max_net_messages`]
+    /// or [`Limits::max_decompressed_bytes`].
+    pub fn push_net_message(&mut self, kind: u32, payload: &[u8]) -> Result<bool, CombatLogError> {
+        if !is_combat_log_kind(kind) {
+            return Ok(false);
+        }
+        if self.messages.len() >= self.limits.max_net_messages {
+            return Err(CombatLogError::Limit {
+                what: "buffered combat log messages",
+                limit: self.limits.max_net_messages,
+            });
+        }
+        self.bytes
+            .len()
+            .checked_add(payload.len())
+            .filter(|&total| total <= self.limits.max_decompressed_bytes)
+            .ok_or(CombatLogError::Limit {
+                what: "buffered combat log bytes",
+                limit: self.limits.max_decompressed_bytes,
+            })?;
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(payload);
+        self.messages.push((kind, start, self.bytes.len()));
+        Ok(true)
+    }
+
+    /// Buffers `message` if it is a combat log net message.
+    ///
+    /// Returns `Ok(true)` if buffered, or `Ok(false)` otherwise.
+    ///
+    /// # Errors
+    ///
+    /// As [`push_net_message`](Self::push_net_message).
+    pub fn push_message(&mut self, message: &NetMessage<'_>) -> Result<bool, CombatLogError> {
+        self.push_net_message(message.kind, &message.payload)
+    }
+
+    /// Decodes all buffered combat log entries in arrival order across all three delivery paths.
+    #[must_use]
+    pub fn entries(&self) -> BufferedCombatLogEntries<'_> {
+        BufferedCombatLogEntries {
+            buffer: self,
+            index: 0,
+            current: None,
+            failed: false,
+        }
+    }
+
+    /// Empties the buffer while retaining its allocated capacity for the next packet.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.messages.clear();
+    }
+
+    /// Number of buffered combat log net messages.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.messages.len()
+    }
+
+    /// Whether the buffer currently holds no messages.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    /// Total payload bytes currently stored in the buffer.
+    #[must_use]
+    pub fn buffered_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+impl Default for CombatLogBuffer {
+    fn default() -> Self {
+        Self::new(Limits::DEFAULT)
+    }
+}
+
+/// Iterator over all [`CombatLogEntry`] values stored in a [`CombatLogBuffer`].
+#[derive(Clone, Debug)]
+pub struct BufferedCombatLogEntries<'a> {
+    buffer: &'a CombatLogBuffer,
+    index: usize,
+    current: Option<CombatLogEntries<'a>>,
+    failed: bool,
+}
+
+impl<'a> Iterator for BufferedCombatLogEntries<'a> {
+    type Item = Result<CombatLogEntry<'a>, CombatLogError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            if let Some(entries) = &mut self.current {
+                if let Some(item) = entries.next() {
+                    if item.is_err() {
+                        self.failed = true;
+                    }
+                    return Some(item);
+                }
+                self.current = None;
+            }
+            let &(kind, start, end) = self.buffer.messages.get(self.index)?;
+            self.index += 1;
+            match decode_net_message(kind, &self.buffer.bytes[start..end], &self.buffer.limits) {
+                Ok(Some(entries)) => self.current = Some(entries),
+                Ok(None) => {}
+                Err(error) => {
+                    self.failed = true;
+                    return Some(Err(error));
+                }
+            }
+        }
     }
 }

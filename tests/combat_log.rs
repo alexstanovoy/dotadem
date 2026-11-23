@@ -6,13 +6,13 @@ mod common;
 
 use common::*;
 use dotadem::combat_log::{
-    self, COMBAT_LOG_NAMES_TABLE, CombatLogError, CombatLogKind, CombatLogNames,
+    self, COMBAT_LOG_NAMES_TABLE, CombatLogBuffer, CombatLogError, CombatLogKind, CombatLogNames,
 };
 use dotadem::game_events::{GameEventError, GameEventValue};
-use dotadem::kinds::{combat_log as cl, dota_user_messages};
+use dotadem::kinds::{combat_log as cl, dota_user_messages, svc_messages};
 use dotadem::message::dota::{CombatLogBulkData, CombatLogEntry};
 use dotadem::message::net::{GameEvent, GameEventList};
-use dotadem::{GameEvents, Limits, StringTables};
+use dotadem::{Demo, DemoMessage, GameEvents, Limits, StringTables};
 
 fn build_combat_log_names_table(entries: &[&[u8]]) -> StringTables {
     // Create the "CombatLogNames" table first, then populate it via a DEM_StringTables snapshot.
@@ -626,4 +626,201 @@ fn combat_log_entry_roundtrips_all_82_fields() {
     assert_eq!(e.tracked_stat_id, Some(80));
     assert_eq!(e.modifier_purged_duration, Some(81.5));
     assert_eq!(e.heal_from_regen, Some(true));
+}
+
+fn encode_string_table_keys(entries: &[(u32, &str)]) -> Vec<u8> {
+    let mut writer = BitWriter::default();
+    let mut previous: i64 = -1;
+    for &(index, key) in entries {
+        let delta = i64::from(index) - previous;
+        if delta == 1 {
+            writer.bits(1, 1);
+        } else {
+            writer.bits(0, 1).varint32((delta - 2) as u32);
+        }
+        writer
+            .bits(1, 1) // has key
+            .bits(0, 1) // fresh key (no history reuse)
+            .bytes(key.as_bytes())
+            .bits(0, 8) // null terminator
+            .bits(0, 1); // no value
+        previous = i64::from(index);
+    }
+    writer.finish()
+}
+
+#[test]
+fn combat_log_buffer_resolves_names_updated_later_in_same_packet() {
+    // Packet 1 creates "CombatLogNames" with only entry 0 ("npc_dota_hero_earthshaker").
+    let create_data = encode_string_table_keys(&[(0, "npc_dota_hero_earthshaker")]);
+    let create_msg = message(&[
+        text(1, COMBAT_LOG_NAMES_TABLE),
+        field_varint(2, 1),
+        field_bytes(7, &create_data),
+    ]);
+    let packet1 = packet_payload(&[(svc_messages::CREATE_STRING_TABLE, &create_msg)]);
+
+    // Packet 2 mirrors real Source 2 replay ordering: DOTA_UM_CombatLogDataHLTV and
+    // DOTA_UM_CombatLogBulkData appear BEFORE SVC_UpdateStringTable adds entries 1..=3.
+    let hltv_entry = message(&[
+        field_varint(1, cl::ABILITY as i64 as u64),
+        field_varint(4, 0), // attacker_name = earthshaker (already present)
+        field_varint(2, 1), // target_name = lion (added later in this packet)
+        field_varint(6, 2), // inflictor_name = earthshaker_fissure (added later in this packet)
+        field_varint(20, 1),
+    ]);
+    let bulk_entry = message(&[
+        field_varint(1, cl::DAMAGE as i64 as u64),
+        field_varint(4, 1), // attacker_name = lion (added later in this packet)
+        field_varint(6, 3), // inflictor_name = lion_impale (added later in this packet)
+        field_varint(13, 80),
+    ]);
+    let bulk_msg = field_bytes(1, &bulk_entry);
+    let update_data = encode_string_table_keys(&[
+        (1, "npc_dota_hero_lion"),
+        (2, "earthshaker_fissure"),
+        (3, "lion_impale"),
+    ]);
+    let update_msg = message(&[
+        field_varint(1, 0), // table_id = 0 ("CombatLogNames")
+        field_varint(2, 3), // num_changed_entries = 3
+        field_bytes(3, &update_data),
+    ]);
+    let packet2 = packet_payload(&[
+        (dota_user_messages::COMBAT_LOG_DATA_HLTV, &hltv_entry),
+        (dota_user_messages::COMBAT_LOG_BULK_DATA, &bulk_msg),
+        (svc_messages::UPDATE_STRING_TABLE, &update_msg),
+    ]);
+
+    let demo_bytes = demo(&[frame(PACKET, 100, &packet1), frame(PACKET, 200, &packet2)]);
+    let demo = Demo::parse(&demo_bytes).unwrap();
+
+    // First verify naive immediate resolution drops the newly introduced names in packet 2.
+    let mut naive_tables = StringTables::default();
+    let mut naive_inflictors = Vec::new();
+    for frame in demo.frames() {
+        let frame = frame.unwrap();
+        let DemoMessage::Packet(packet) = frame.decode().unwrap() else {
+            continue;
+        };
+        for msg in packet.messages() {
+            let msg = msg.unwrap();
+            if let Some(entries) = combat_log::decode_message(&msg, &Limits::DEFAULT).unwrap() {
+                let names = CombatLogNames::new(&naive_tables);
+                for entry in entries {
+                    let entry = entry.unwrap();
+                    naive_inflictors.push(names.get(entry.inflictor_name).map(str::to_owned));
+                }
+                continue;
+            }
+            naive_tables
+                .apply_message(&msg.decode().unwrap(), |_, _| {})
+                .unwrap();
+        }
+    }
+    assert_eq!(naive_inflictors, vec![None, None]);
+
+    // Now resolve with per-packet CombatLogBuffer after all string-table updates in the packet.
+    let mut tables = StringTables::default();
+    let mut pending = CombatLogBuffer::default();
+    let mut resolved = Vec::new();
+    for frame in demo.frames() {
+        let frame = frame.unwrap();
+        let DemoMessage::Packet(packet) = frame.decode().unwrap() else {
+            continue;
+        };
+        pending.clear();
+        for msg in packet.messages() {
+            let msg = msg.unwrap();
+            if pending.push_message(&msg).unwrap() {
+                continue;
+            }
+            tables
+                .apply_message(&msg.decode().unwrap(), |_, _| {})
+                .unwrap();
+        }
+        let names = CombatLogNames::new(&tables);
+        for entry in pending.entries() {
+            let entry = entry.unwrap();
+            resolved.push((
+                entry.kind.unwrap().short_name().unwrap(),
+                names.get(entry.attacker_name).map(str::to_owned),
+                names.get(entry.target_name).map(str::to_owned),
+                names.get(entry.inflictor_name).map(str::to_owned),
+            ));
+        }
+    }
+    assert_eq!(
+        resolved,
+        vec![
+            (
+                "ABILITY",
+                Some("npc_dota_hero_earthshaker".to_owned()),
+                Some("npc_dota_hero_lion".to_owned()),
+                Some("earthshaker_fissure".to_owned()),
+            ),
+            (
+                "DAMAGE",
+                Some("npc_dota_hero_lion".to_owned()),
+                None,
+                Some("lion_impale".to_owned()),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn combat_log_buffer_enforces_limits_and_clears_cleanly() {
+    let tight = Limits {
+        max_net_messages: 2,
+        max_decompressed_bytes: 16,
+        ..Limits::DEFAULT
+    };
+    let mut buffer = CombatLogBuffer::new(tight);
+    let small = field_varint(1, cl::DAMAGE as i64 as u64);
+
+    // Non-combat-log messages are ignored and do not consume budget.
+    assert!(
+        !buffer
+            .push_net_message(dota_user_messages::CHAT_EVENT, &[0u8; 64])
+            .unwrap()
+    );
+    assert!(buffer.is_empty());
+
+    assert!(
+        buffer
+            .push_net_message(dota_user_messages::COMBAT_LOG_DATA_HLTV, &small)
+            .unwrap()
+    );
+    assert!(
+        buffer
+            .push_net_message(dota_user_messages::COMBAT_LOG_DATA, &small)
+            .unwrap()
+    );
+    assert_eq!(buffer.len(), 2);
+    assert_eq!(buffer.buffered_bytes(), small.len() * 2);
+
+    // Message count limit enforced.
+    assert_eq!(
+        buffer.push_net_message(dota_user_messages::COMBAT_LOG_DATA_HLTV, &small),
+        Err(CombatLogError::Limit {
+            what: "buffered combat log messages",
+            limit: 2,
+        })
+    );
+
+    // Clearing resets count and bytes so the buffer can be reused.
+    buffer.clear();
+    assert!(buffer.is_empty());
+    assert_eq!(buffer.buffered_bytes(), 0);
+
+    // Byte budget limit enforced.
+    assert_eq!(
+        buffer.push_net_message(dota_user_messages::COMBAT_LOG_DATA_HLTV, &[0u8; 17]),
+        Err(CombatLogError::Limit {
+            what: "buffered combat log bytes",
+            limit: 16,
+        })
+    );
+    assert!(buffer.is_empty());
 }

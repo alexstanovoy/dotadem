@@ -72,14 +72,14 @@ use std::fmt::{Display, Write as _};
 use std::io::Write as _;
 
 use dotadem::bits::BitReader;
-use dotadem::combat_log::{self, CombatLogNames};
+use dotadem::combat_log::{self, CombatLogBuffer, CombatLogEntry, CombatLogNames};
 use dotadem::game_events::GameEventValue;
 use dotadem::message::net;
 use dotadem::serializers::{Field, FieldKind, SerializerId, Serializers};
 use dotadem::string_tables::Table;
 use dotadem::{
     Classes, Decoder, Demo, DemoMessage, FieldOp, GameEvents, Limits, Message, MessageError,
-    StringTables, TickClock, Value, packet_messages,
+    PacketMessages, StringTables, TickClock, Value, packet_messages,
 };
 
 /// `bytes` in quotes, with `\xNN` for every byte outside printable ASCII and for `"` and `\`.
@@ -683,13 +683,285 @@ fn decoder_stage(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CombatLogFormat {
+    Compact,
+    Full,
+    Jsonl,
+}
+
+fn quote_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => write!(out, "\\u{:04x}", c as u32).unwrap(),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+trait CombatLogSink {
+    fn opt<T: Display>(&mut self, key: &str, value: Option<T>);
+    fn f32(&mut self, key: &str, value: Option<f32>);
+    fn name(&mut self, key: &str, index: Option<u32>, names: &CombatLogNames<'_>);
+    fn assists(&mut self, players: &[i32]);
+}
+
+struct KvLine(String);
+
+impl KvLine {
+    fn new(tick: i64, kind: &str) -> Self {
+        let mut s = String::with_capacity(256);
+        write!(s, "{tick} {kind}").unwrap();
+        Self(s)
+    }
+
+    fn finish(self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        writeln!(out, "{}", self.0)
+    }
+}
+
+impl CombatLogSink for KvLine {
+    fn opt<T: Display>(&mut self, key: &str, value: Option<T>) {
+        if let Some(value) = value {
+            write!(self.0, " {key}={value}").unwrap();
+        }
+    }
+
+    fn f32(&mut self, key: &str, value: Option<f32>) {
+        if let Some(value) = value {
+            write!(self.0, " {key}={value:.3}").unwrap();
+        }
+    }
+
+    fn name(&mut self, key: &str, index: Option<u32>, names: &CombatLogNames<'_>) {
+        let Some(index) = index else {
+            return;
+        };
+        if let Some(name) = names.get_index(index) {
+            write!(self.0, " {key}={}", quote(name.as_bytes())).unwrap();
+        } else {
+            write!(self.0, " {key}=#{index}").unwrap();
+        }
+    }
+
+    fn assists(&mut self, players: &[i32]) {
+        if players.is_empty() {
+            return;
+        }
+        self.0.push_str(" assist_players=[");
+        for (i, player) in players.iter().enumerate() {
+            if i > 0 {
+                self.0.push(',');
+            }
+            write!(self.0, "{player}").unwrap();
+        }
+        self.0.push(']');
+    }
+}
+
+struct JsonLine(String);
+
+impl JsonLine {
+    fn new(tick: i64, kind: &str) -> Self {
+        let mut s = String::with_capacity(256);
+        write!(s, "{{\"tick\":{tick},\"kind\":{}", quote_json(kind)).unwrap();
+        Self(s)
+    }
+
+    fn finish(mut self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.0.push('}');
+        writeln!(out, "{}", self.0)
+    }
+}
+
+impl CombatLogSink for JsonLine {
+    fn opt<T: Display>(&mut self, key: &str, value: Option<T>) {
+        if let Some(value) = value {
+            write!(self.0, ",\"{key}\":{value}").unwrap();
+        }
+    }
+
+    fn f32(&mut self, key: &str, value: Option<f32>) {
+        if let Some(value) = value {
+            if value.is_finite() {
+                write!(self.0, ",\"{key}\":{value}").unwrap();
+            } else {
+                write!(self.0, ",\"{key}\":null").unwrap();
+            }
+        }
+    }
+
+    fn name(&mut self, key: &str, index: Option<u32>, names: &CombatLogNames<'_>) {
+        let Some(index) = index else {
+            return;
+        };
+        if let Some(name) = names.get_index(index) {
+            write!(self.0, ",\"{key}\":{}", quote_json(name)).unwrap();
+        } else {
+            write!(self.0, ",\"{key}_index\":{index}").unwrap();
+        }
+    }
+
+    fn assists(&mut self, players: &[i32]) {
+        if players.is_empty() {
+            return;
+        }
+        self.0.push_str(",\"assist_players\":[");
+        for (i, player) in players.iter().enumerate() {
+            if i > 0 {
+                self.0.push(',');
+            }
+            write!(self.0, "{player}").unwrap();
+        }
+        self.0.push(']');
+    }
+}
+
+fn write_combat_log_compact(
+    out: &mut impl std::io::Write,
+    tick: i64,
+    kind: &str,
+    entry: &CombatLogEntry<'_>,
+    names: &CombatLogNames<'_>,
+) -> std::io::Result<()> {
+    let mut line = KvLine::new(tick, kind);
+    line.f32("time", entry.timestamp);
+    if let Some(attacker) = names.get(entry.attacker_name) {
+        write!(line.0, " attacker={}", quote(attacker.as_bytes())).unwrap();
+    }
+    if let Some(target) = names.get(entry.target_name) {
+        write!(line.0, " target={}", quote(target.as_bytes())).unwrap();
+    }
+    if let Some(inflictor) = names.get(entry.inflictor_name) {
+        write!(line.0, " inflictor={}", quote(inflictor.as_bytes())).unwrap();
+    }
+    line.opt("value", entry.value);
+    line.opt("health", entry.health);
+    line.opt("stack_count", entry.stack_count);
+    line.finish(out)
+}
+
+fn write_combat_log_fields(
+    sink: &mut impl CombatLogSink,
+    entry: &CombatLogEntry<'_>,
+    names: &CombatLogNames<'_>,
+    limits: &Limits,
+) -> Result<(), Box<dyn std::error::Error>> {
+    sink.f32("time", entry.timestamp);
+    sink.f32("timestamp_raw", entry.timestamp_raw);
+    sink.name("attacker", entry.attacker_name, names);
+    sink.name("target", entry.target_name, names);
+    sink.name("inflictor", entry.inflictor_name, names);
+    sink.name("damage_source", entry.damage_source_name, names);
+    sink.name("target_source", entry.target_source_name, names);
+    sink.opt("value", entry.value);
+    sink.opt("health", entry.health);
+    sink.opt("damage_type", entry.damage_type);
+    sink.opt("damage_category", entry.damage_category);
+    sink.opt("ability_level", entry.ability_level);
+    sink.opt("stack_count", entry.stack_count);
+    sink.f32("modifier_duration", entry.modifier_duration);
+    sink.f32("modifier_elapsed_duration", entry.modifier_elapsed_duration);
+    sink.f32("modifier_purged_duration", entry.modifier_purged_duration);
+    sink.opt("modifier_purged", entry.modifier_purged);
+    sink.name(
+        "modifier_purge_ability",
+        entry.modifier_purge_ability,
+        names,
+    );
+    sink.name("modifier_purge_npc", entry.modifier_purge_npc, names);
+    sink.name("modifier_ability", entry.modifier_ability, names);
+    sink.f32("stun_duration", entry.stun_duration);
+    sink.f32("slow_duration", entry.slow_duration);
+    sink.opt("attacker_has_scepter", entry.attacker_has_scepter);
+    sink.opt("is_attacker_hero", entry.is_attacker_hero);
+    sink.opt("is_target_hero", entry.is_target_hero);
+    sink.opt("is_attacker_illusion", entry.is_attacker_illusion);
+    sink.opt("is_target_illusion", entry.is_target_illusion);
+    sink.opt("is_target_building", entry.is_target_building);
+    sink.opt("target_is_self", entry.target_is_self);
+    sink.opt("is_visible_radiant", entry.is_visible_radiant);
+    sink.opt("is_visible_dire", entry.is_visible_dire);
+    sink.opt("is_ability_toggle_on", entry.is_ability_toggle_on);
+    sink.opt("is_ability_toggle_off", entry.is_ability_toggle_off);
+    sink.opt("is_ultimate_ability", entry.is_ultimate_ability);
+    sink.opt("attacker_team", entry.attacker_team);
+    sink.opt("target_team", entry.target_team);
+    sink.opt("attacker_hero_level", entry.attacker_hero_level);
+    sink.opt("target_hero_level", entry.target_hero_level);
+    sink.f32("location_x", entry.location_x);
+    sink.f32("location_y", entry.location_y);
+    sink.opt("event_location", entry.event_location);
+    sink.opt("gold_reason", entry.gold_reason);
+    sink.opt("xp_reason", entry.xp_reason);
+    sink.opt("last_hits", entry.last_hits);
+    sink.opt("obs_wards_placed", entry.obs_wards_placed);
+    sink.opt("xpm", entry.xpm);
+    sink.opt("gpm", entry.gpm);
+    sink.opt("networth", entry.networth);
+    sink.opt("building_type", entry.building_type);
+    sink.opt("neutral_camp_type", entry.neutral_camp_type);
+    sink.opt("neutral_camp_team", entry.neutral_camp_team);
+    sink.opt("rune_type", entry.rune_type);
+    sink.opt("is_heal_save", entry.is_heal_save);
+    sink.opt("heal_from_lifesteal", entry.heal_from_lifesteal);
+    sink.opt("heal_from_regen", entry.heal_from_regen);
+    sink.f32("regenerated_health", entry.regenerated_health);
+    sink.opt("hidden_modifier", entry.hidden_modifier);
+    sink.opt("modifier_hidden", entry.modifier_hidden);
+    sink.opt("invisibility_modifier", entry.invisibility_modifier);
+    sink.opt("silence_modifier", entry.silence_modifier);
+    sink.opt("root_modifier", entry.root_modifier);
+    sink.opt("aura_modifier", entry.aura_modifier);
+    sink.opt("armor_debuff_modifier", entry.armor_debuff_modifier);
+    sink.opt(
+        "no_physical_damage_modifier",
+        entry.no_physical_damage_modifier,
+    );
+    sink.opt(
+        "motion_controller_modifier",
+        entry.motion_controller_modifier,
+    );
+    sink.opt("spell_evaded", entry.spell_evaded);
+    sink.opt("spell_generated_attack", entry.spell_generated_attack);
+    sink.opt("long_range_kill", entry.long_range_kill);
+    sink.opt("total_unit_death_count", entry.total_unit_death_count);
+    sink.opt(
+        "inflictor_is_stolen_ability",
+        entry.inflictor_is_stolen_ability,
+    );
+    sink.opt("kill_eater_event", entry.kill_eater_event);
+    sink.opt("unit_status_label", entry.unit_status_label);
+    sink.opt("at_night_time", entry.at_night_time);
+    sink.opt("will_reincarnate", entry.will_reincarnate);
+    sink.opt("uses_charges", entry.uses_charges);
+    sink.opt("tracked_stat_id", entry.tracked_stat_id);
+    sink.opt("assist_player0", entry.assist_player0);
+    sink.opt("assist_player1", entry.assist_player1);
+    sink.opt("assist_player2", entry.assist_player2);
+    sink.opt("assist_player3", entry.assist_player3);
+    sink.assists(&combat_log::assist_players(entry, limits)?);
+    Ok(())
+}
+
 fn combat_log_stage(
     demo: &Demo<'_>,
     out: &mut impl std::io::Write,
+    format: CombatLogFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut clock = TickClock::new();
-    let mut tables = StringTables::default();
     let limits = Limits::DEFAULT;
+    let mut clock = TickClock::new();
+    let mut tables = StringTables::new(limits);
+    let mut pending = CombatLogBuffer::new(limits);
 
     for frame in demo.frames() {
         let frame = frame?;
@@ -699,40 +971,41 @@ fn combat_log_stage(
         let DemoMessage::Packet(packet) = frame_message else {
             continue;
         };
-        for message in packet.messages() {
+        pending.clear();
+        for message in PacketMessages::of_bit_stream(packet.data.unwrap_or_default(), limits) {
             let message = message?;
-            if let Some(entries) = combat_log::decode_message(&message, &limits)? {
-                let names = CombatLogNames::new(&tables);
-                for entry in entries {
-                    let entry = entry?;
-                    let kind = entry
-                        .kind
-                        .map_or_else(|| "NONE".to_owned(), |k| k.to_string());
-                    write!(out, "{tick} {kind}")?;
-                    if let Some(timestamp) = entry.timestamp {
-                        write!(out, " time={timestamp:.3}")?;
-                    }
-                    if let Some(attacker) = names.get(entry.attacker_name) {
-                        write!(out, " attacker={}", quote(attacker.as_bytes()))?;
-                    }
-                    if let Some(target) = names.get(entry.target_name) {
-                        write!(out, " target={}", quote(target.as_bytes()))?;
-                    }
-                    if let Some(inflictor) = names.get(entry.inflictor_name) {
-                        write!(out, " inflictor={}", quote(inflictor.as_bytes()))?;
-                    }
-                    if let Some(value) = entry.value {
-                        write!(out, " value={value}")?;
-                    }
-                    if let Some(health) = entry.health {
-                        write!(out, " health={health}")?;
-                    }
-                    writeln!(out)?;
-                }
+            if pending.push_message(&message)? {
                 continue;
             }
             let decoded = message.decode()?;
             tables.apply_message(&decoded, |_, _| {})?;
+        }
+        if pending.is_empty() {
+            continue;
+        }
+        // Resolve after all SVC_CreateStringTable / SVC_UpdateStringTable messages in the packet
+        // have been applied so first-occurrence CombatLogNames entries are present.
+        let names = CombatLogNames::new(&tables);
+        for entry in pending.entries() {
+            let entry = entry?;
+            let kind = entry
+                .kind
+                .map_or_else(|| "NONE".to_owned(), |k| k.to_string());
+            match format {
+                CombatLogFormat::Compact => {
+                    write_combat_log_compact(out, tick, &kind, &entry, &names)?
+                }
+                CombatLogFormat::Full => {
+                    let mut line = KvLine::new(tick, &kind);
+                    write_combat_log_fields(&mut line, &entry, &names, &limits)?;
+                    line.finish(out)?;
+                }
+                CombatLogFormat::Jsonl => {
+                    let mut line = JsonLine::new(tick, &kind);
+                    write_combat_log_fields(&mut line, &entry, &names, &limits)?;
+                    line.finish(out)?;
+                }
+            }
         }
     }
     Ok(())
@@ -787,9 +1060,35 @@ fn game_events_stage(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    const USAGE: &str = "usage: dump messages|stringtables|serializers|decoders|entities|entityprops|combatlog|gameevents [--full|--jsonl] <file.dem>";
     let mut args = std::env::args().skip(1);
-    let (Some(stage), Some(path), None) = (args.next(), args.next(), args.next()) else {
-        return Err("usage: dump messages|stringtables|serializers|decoders|entities|entityprops|combatlog|gameevents <file.dem>".into());
+    let Some(stage) = args.next() else {
+        return Err(USAGE.into());
+    };
+    let mut format: Option<CombatLogFormat> = None;
+    let mut path = None;
+    for arg in args {
+        match arg.as_str() {
+            "--full" if stage == "combatlog" => {
+                if matches!(format, Some(CombatLogFormat::Jsonl)) {
+                    return Err("cannot combine --full and --jsonl".into());
+                }
+                format = Some(CombatLogFormat::Full);
+            }
+            "--jsonl" if stage == "combatlog" => {
+                if matches!(format, Some(CombatLogFormat::Full)) {
+                    return Err("cannot combine --full and --jsonl".into());
+                }
+                format = Some(CombatLogFormat::Jsonl);
+            }
+            flag if flag.starts_with("--") => return Err(USAGE.into()),
+            _ if path.is_none() => path = Some(arg),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let format = format.unwrap_or(CombatLogFormat::Compact);
+    let Some(path) = path else {
+        return Err(USAGE.into());
     };
     let bytes = std::fs::read(&path)?;
     let demo = Demo::parse(&bytes)?;
@@ -801,7 +1100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "decoders" => decoder_stage(&demo, &mut out)?,
         "entities" => entities::run(&demo, &mut out, entities::Stage::Events)?,
         "entityprops" => entities::run(&demo, &mut out, entities::Stage::Properties)?,
-        "combatlog" => combat_log_stage(&demo, &mut out)?,
+        "combatlog" => combat_log_stage(&demo, &mut out, format)?,
         "gameevents" => game_events_stage(&demo, &mut out)?,
         _ => {
             return Err(format!(

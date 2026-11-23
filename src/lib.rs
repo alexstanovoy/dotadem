@@ -30,8 +30,8 @@ pub mod string_tables;
 pub mod ticks;
 
 pub use combat_log::{
-    CombatLogBulkData, CombatLogEntries, CombatLogEntry, CombatLogError, CombatLogKind,
-    CombatLogNames,
+    BufferedCombatLogEntries, CombatLogBuffer, CombatLogBulkData, CombatLogEntries, CombatLogEntry,
+    CombatLogError, CombatLogKind, CombatLogNames,
 };
 pub use decoder::{Decoder, Value, decode_field};
 pub use demo::{Demo, Frame, FrameKind, Frames, HEADER_BYTES, Header, MAGIC, NO_TICK};

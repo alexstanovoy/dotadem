@@ -21,13 +21,11 @@ fn build_combat_log_names_table(entries: &[&[u8]]) -> StringTables {
     let mut tables = StringTables::default();
     tables.create(&create, |_, _| {}).unwrap();
 
-    let items: Vec<Vec<u8>> = entries.iter().map(|key| field_bytes(1, key)).collect();
-    let mut table_parts = vec![text(1, COMBAT_LOG_NAMES_TABLE)];
-    for item in &items {
-        table_parts.push(field_bytes(2, item));
-    }
-    let table_bytes = message(&table_parts);
-    let snapshot_bytes = field_bytes(1, &table_bytes);
+    let items: Vec<Vec<u8>> = entries
+        .iter()
+        .map(|key| snapshot_item_bytes(key, None))
+        .collect();
+    let snapshot_bytes = string_table_snapshot(&[(COMBAT_LOG_NAMES_TABLE, items)]);
     let snapshot = dotadem::message::demo::StringTablesSnapshot::decode(&snapshot_bytes).unwrap();
     tables.apply_snapshot(&snapshot, |_, _| {}).unwrap();
     tables
@@ -681,11 +679,7 @@ fn combat_log_buffer_resolves_names_updated_later_in_same_packet() {
         (2, "earthshaker_fissure"),
         (3, "lion_impale"),
     ]);
-    let update_msg = message(&[
-        field_varint(1, 0), // table_id = 0 ("CombatLogNames")
-        field_varint(2, 3), // num_changed_entries = 3
-        field_bytes(3, &update_data),
-    ]);
+    let update_msg = update_string_table_msg(0, 3, &update_data);
     let packet2 = packet_payload(&[
         (dota_user_messages::COMBAT_LOG_DATA_HLTV, &hltv_entry),
         (dota_user_messages::COMBAT_LOG_BULK_DATA, &bulk_msg),
@@ -823,4 +817,23 @@ fn combat_log_buffer_enforces_limits_and_clears_cleanly() {
         })
     );
     assert!(buffer.is_empty());
+}
+
+#[test]
+fn modifier_stack_event_decodes_stack_count_and_duration_alongside_zero_value() {
+    let entry_bytes = message(&[
+        field_varint(1, cl::MODIFIER_STACK_EVENT as i64 as u64),
+        field_varint(2, 0),                    // target_name
+        field_varint(6, 1),                    // inflictor_name
+        field_varint(13, 0),                   // value = 0 on wire
+        field_fixed32(15, 240.5f32.to_bits()), // timestamp
+        field_fixed32(25, 12.0f32.to_bits()),  // modifier_duration
+        field_varint(35, 9),                   // stack_count
+    ]);
+    let entry = CombatLogEntry::decode(&entry_bytes).unwrap();
+    assert_eq!(entry.kind, Some(CombatLogKind(cl::MODIFIER_STACK_EVENT)));
+    assert_eq!(entry.kind.unwrap().to_string(), "MODIFIER_STACK_EVENT");
+    assert_eq!(entry.value, Some(0));
+    assert_eq!(entry.stack_count, Some(9));
+    assert_eq!(entry.modifier_duration, Some(12.0));
 }

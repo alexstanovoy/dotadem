@@ -711,48 +711,44 @@ fn a_truncated_message_is_a_protobuf_error() {
 
 #[test]
 fn a_symbol_index_past_the_symbols_is_an_error() {
-    let mut message = Builder::default();
-    message.serializer("CFoo", vec![value("int32", "m_i")]);
+    let mut builder = Builder::default();
+    builder.serializer("CFoo", vec![value("int32", "m_i")]);
     // Field 0's type symbol, rewritten to symbol 99.
-    message.fields[0] = message_of(&[field_varint(1, 99), field_varint(2, 1)]);
+    builder.fields[0] = message(&[field_varint(1, 99), field_varint(2, 1)]);
     assert_eq!(
-        message.error().to_string(),
+        builder.error().to_string(),
         "field 0 has var_type_sym 99, but the message has only 3 symbols"
     );
 }
 
-fn message_of(parts: &[Vec<u8>]) -> Vec<u8> {
-    message(parts)
-}
-
 #[test]
 fn a_negative_symbol_index_is_an_error() {
-    let mut message = Builder::default();
-    message.serializer("CFoo", vec![value("int32", "m_i")]);
-    message.fields[0] = message_of(&[field_varint(1, (-1i64) as u64), field_varint(2, 1)]);
+    let mut builder = Builder::default();
+    builder.serializer("CFoo", vec![value("int32", "m_i")]);
+    builder.fields[0] = message(&[field_varint(1, (-1i64) as u64), field_varint(2, 1)]);
     assert_eq!(
-        message.error().to_string(),
+        builder.error().to_string(),
         "field 0 has var_type_sym -1, but the message has only 3 symbols"
     );
 }
 
 #[test]
 fn a_serializer_naming_a_field_the_message_does_not_have_is_an_error() {
-    let mut message = Builder::default();
-    let field = message.field(value("int32", "m_i"));
-    message.listing("CFoo", 2, &[field, 5]);
+    let mut builder = Builder::default();
+    let field = builder.field(value("int32", "m_i"));
+    builder.listing("CFoo", 2, &[field, 5]);
     assert_eq!(
-        message.error().to_string(),
+        builder.error().to_string(),
         "serializer CFoo/2 lists field 5 at position 1, but the message has only 1 fields"
     );
 }
 
 #[test]
 fn a_serializer_with_a_symbol_past_the_symbols_is_an_error() {
-    let mut message = Builder::default();
-    message.serializers.push(message_of(&[field_varint(1, 7)]));
+    let mut builder = Builder::default();
+    builder.serializers.push(message(&[field_varint(1, 7)]));
     assert_eq!(
-        message.error().to_string(),
+        builder.error().to_string(),
         "serializer 0 has serializer_name_sym 7, but the message has only 0 symbols"
     );
 }

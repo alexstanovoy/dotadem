@@ -3,9 +3,9 @@
 #![allow(dead_code)]
 
 use dotadem::message::demo::ClassInfo;
-use dotadem::message::net::CreateStringTable;
+use dotadem::message::net::{CreateStringTable, PacketEntities, Tick};
 use dotadem::serializers::{SerializerError, Serializers};
-use dotadem::{Classes, FieldOp, StringTables};
+use dotadem::{Classes, Entities, EventKind, FieldOp, FieldPath, Limits, Message, StringTables};
 
 /// A protobuf varint.
 pub fn varint(mut value: u64) -> Vec<u8> {
@@ -615,4 +615,212 @@ pub fn create_baseline_table(
     tables
         .create(&CreateStringTable::decode(&bytes).unwrap(), |_, _| {})
         .unwrap();
+}
+
+/// Builds a `FieldPath` from slice components.
+pub fn fp(components: &[u16]) -> FieldPath {
+    FieldPath::new(components).unwrap()
+}
+
+impl<'a> EntityEntry<'a> {
+    pub fn create(class: u32, serial: u32, values: &'a [(&'a [u16], Val<'a>)]) -> Self {
+        Self::Create {
+            class,
+            serial,
+            values,
+        }
+    }
+
+    pub fn update(values: &'a [(&'a [u16], Val<'a>)]) -> Self {
+        Self::Update {
+            visibility: 0b10,
+            values,
+        }
+    }
+
+    pub fn update_vis(visibility: u32, values: &'a [(&'a [u16], Val<'a>)]) -> Self {
+        Self::Update { visibility, values }
+    }
+}
+
+/// Configurable synthetic `CSVCMsg_PacketEntities` builder.
+#[derive(Clone)]
+pub struct PacketBuilder {
+    pub delta_from: Option<i32>,
+    pub update_baseline: bool,
+    pub baseline: i32,
+    pub pvs_bits: bool,
+    pub updated_entries: Option<i32>,
+    pub alternate_baselines: Vec<(i32, i32)>,
+    pub id_bits: u32,
+    pub spawn_group: u32,
+}
+
+impl PacketBuilder {
+    pub fn new(id_bits: u32, spawn_group: u32) -> Self {
+        Self {
+            delta_from: None,
+            update_baseline: false,
+            baseline: 0,
+            pvs_bits: false,
+            updated_entries: None,
+            alternate_baselines: Vec::new(),
+            id_bits,
+            spawn_group,
+        }
+    }
+
+    pub fn delta(id_bits: u32, spawn_group: u32, from: i32) -> Self {
+        Self {
+            delta_from: Some(from),
+            ..Self::new(id_bits, spawn_group)
+        }
+    }
+
+    pub fn bytes(&self, entries: &[(u32, EntityEntry<'_>)], deletions: &[u32]) -> Vec<u8> {
+        let data = encode_entity_data(
+            entries,
+            deletions,
+            self.id_bits,
+            self.spawn_group,
+            self.pvs_bits,
+        );
+        self.bytes_of(entries.len() as i32, data)
+    }
+
+    pub fn bytes_of(&self, updated: i32, data: Vec<u8>) -> Vec<u8> {
+        let mut fields = vec![
+            field_varint(2, self.updated_entries.unwrap_or(updated) as i64 as u64),
+            field_varint(3, u64::from(self.delta_from.is_some())),
+            field_varint(4, u64::from(self.update_baseline)),
+            field_varint(5, self.baseline as i64 as u64),
+        ];
+        if let Some(from) = self.delta_from {
+            fields.push(field_varint(6, from as i64 as u64));
+        }
+        fields.push(field_bytes(7, &data));
+        if self.pvs_bits {
+            fields.push(field_varint(16, 1));
+        }
+        for &(entity, baseline) in &self.alternate_baselines {
+            fields.push(field_bytes(
+                15,
+                &message(&[
+                    field_varint(1, entity as i64 as u64),
+                    field_varint(2, baseline as i64 as u64),
+                ]),
+            ));
+        }
+        message(&fields)
+    }
+}
+
+/// Combined `StringTables` + `Entities` test harness.
+pub struct EntityWorld {
+    pub tables: StringTables,
+    pub entities: Entities,
+    pub id_bits: u32,
+    pub spawn_group: u32,
+}
+
+impl EntityWorld {
+    pub fn new(
+        serializers: Serializers,
+        classes: Classes,
+        limits: Limits,
+        spawn_group: u32,
+    ) -> Self {
+        let id_bits = classes.id_bits();
+        Self {
+            tables: StringTables::new(limits),
+            entities: Entities::with_limits(serializers, classes, limits),
+            id_bits,
+            spawn_group,
+        }
+    }
+
+    pub fn packet(&self) -> PacketBuilder {
+        PacketBuilder::new(self.id_bits, self.spawn_group)
+    }
+
+    pub fn delta_packet(&self, from: i32) -> PacketBuilder {
+        PacketBuilder::delta(self.id_bits, self.spawn_group, from)
+    }
+
+    pub fn set_tick(&mut self, tick: u32) {
+        let bytes = field_varint(1, u64::from(tick));
+        let msg = Message::Tick(Tick::decode(&bytes).unwrap());
+        assert!(self.entities.apply_message(&msg, &self.tables).unwrap());
+    }
+
+    pub fn apply(&mut self, packet: &[u8]) -> Result<(), String> {
+        let msg = Message::PacketEntities(PacketEntities::decode(packet).unwrap());
+        self.entities
+            .apply_message(&msg, &self.tables)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn apply_entries(
+        &mut self,
+        delta_from: Option<i32>,
+        entries: &[(u32, EntityEntry<'_>)],
+    ) -> Result<(), String> {
+        let mut pkt = self.packet();
+        pkt.delta_from = delta_from;
+        self.apply(&pkt.bytes(entries, &[]))
+    }
+
+    pub fn events(&self) -> Vec<(EventKind, u32, u32)> {
+        self.entities
+            .events()
+            .iter()
+            .map(|event| (event.kind, event.index, event.serial))
+            .collect()
+    }
+
+    pub fn changed(&self) -> Vec<Vec<FieldPath>> {
+        self.entities
+            .events()
+            .iter()
+            .filter(|event| event.kind == EventKind::Updated)
+            .map(|event| self.entities.changed_paths(event).to_vec())
+            .collect()
+    }
+}
+
+/// Encodes a `CSVCMsg_UpdateStringTable` protobuf message.
+pub fn update_string_table_msg(id: u64, count: u64, data: &[u8]) -> Vec<u8> {
+    message(&[
+        field_varint(1, id),
+        field_varint(2, count),
+        field_bytes(3, data),
+    ])
+}
+
+/// Encodes one `CDemoStringTables.items_t` entry (field 2 of `table_t`).
+pub fn snapshot_item_bytes(key: &[u8], data: Option<&[u8]>) -> Vec<u8> {
+    let mut fields = vec![field_bytes(1, key)];
+    if let Some(data) = data {
+        fields.push(field_bytes(2, data));
+    }
+    field_bytes(2, &message(&fields))
+}
+
+/// Encodes one `CDemoStringTables.items_t` entry with a UTF-8 key.
+pub fn snapshot_item(key: &str, data: Option<&[u8]>) -> Vec<u8> {
+    snapshot_item_bytes(key.as_bytes(), data)
+}
+
+/// Encodes a `CDemoStringTables` snapshot message.
+pub fn string_table_snapshot(tables: &[(&str, Vec<Vec<u8>>)]) -> Vec<u8> {
+    let encoded: Vec<_> = tables
+        .iter()
+        .map(|(name, items)| {
+            let mut parts = vec![text(1, name)];
+            parts.extend(items.iter().cloned());
+            field_bytes(1, &message(&parts))
+        })
+        .collect();
+    message(&encoded)
 }

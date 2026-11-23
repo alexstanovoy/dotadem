@@ -847,6 +847,7 @@ fn write_combat_log_compact(
     line.opt("value", entry.value);
     line.opt("health", entry.health);
     line.opt("stack_count", entry.stack_count);
+    line.f32("modifier_duration", entry.modifier_duration);
     line.finish(out)
 }
 
@@ -1111,4 +1112,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dotadem::combat_log::CombatLogKind;
+    use dotadem::kinds::combat_log as cl;
+
+    #[test]
+    fn modifier_stack_event_prints_stack_count_and_duration_in_all_formats() {
+        let mut entry = CombatLogEntry::decode(&[]).unwrap();
+        entry.kind = Some(CombatLogKind(cl::MODIFIER_STACK_EVENT));
+        entry.timestamp = Some(120.25);
+        entry.value = Some(0);
+        entry.stack_count = Some(7);
+        entry.modifier_duration = Some(15.0);
+
+        let tables = StringTables::default();
+        let names = CombatLogNames::new(&tables);
+        let kind = entry.kind.unwrap().to_string();
+        assert_eq!(kind, "MODIFIER_STACK_EVENT");
+
+        let mut compact = Vec::new();
+        write_combat_log_compact(&mut compact, 3600, &kind, &entry, &names).unwrap();
+        let compact = String::from_utf8(compact).unwrap();
+        assert_eq!(
+            compact,
+            "3600 MODIFIER_STACK_EVENT time=120.250 value=0 stack_count=7 modifier_duration=15.000\n"
+        );
+
+        let mut full = Vec::new();
+        let mut kv = KvLine::new(3600, &kind);
+        write_combat_log_fields(&mut kv, &entry, &names, &Limits::DEFAULT).unwrap();
+        kv.finish(&mut full).unwrap();
+        let full = String::from_utf8(full).unwrap();
+        assert!(full.contains("stack_count=7"), "{full}");
+        assert!(full.contains("modifier_duration=15.000"), "{full}");
+
+        let mut jsonl = Vec::new();
+        let mut jl = JsonLine::new(3600, &kind);
+        write_combat_log_fields(&mut jl, &entry, &names, &Limits::DEFAULT).unwrap();
+        jl.finish(&mut jsonl).unwrap();
+        let jsonl = String::from_utf8(jsonl).unwrap();
+        assert!(jsonl.contains("\"stack_count\":7"), "{jsonl}");
+        assert!(jsonl.contains("\"modifier_duration\":15"), "{jsonl}");
+    }
 }

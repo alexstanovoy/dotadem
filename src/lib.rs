@@ -34,7 +34,7 @@ pub use combat_log::{
     CombatLogError, CombatLogKind, CombatLogNames,
 };
 pub use decoder::{Decoder, Value, decode_field};
-pub use demo::{Demo, Frame, FrameKind, Frames, HEADER_BYTES, Header, MAGIC, NO_TICK};
+pub use demo::{Demo, DemoReader, Frame, FrameKind, Frames, HEADER_BYTES, Header, MAGIC, NO_TICK};
 pub use entities::{Entities, Entity, EntityError, EntityFault, Event, EventKind, Handle};
 pub use error::{Error, Fault, Result};
 pub use field_ops::FieldOp;

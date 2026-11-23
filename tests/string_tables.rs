@@ -126,11 +126,7 @@ fn create_message(name: &str, count: u64, data: &[u8], packing: Packing) -> Vec<
 }
 
 fn update_message(id: u64, count: u64, data: &[u8]) -> Vec<u8> {
-    message(&[
-        field_varint(1, id),
-        field_varint(2, count),
-        field_bytes(3, data),
-    ])
+    update_string_table_msg(id, count, data)
 }
 
 fn create(
@@ -840,24 +836,6 @@ fn the_bytes_all_tables_store_are_limited_and_a_failed_table_gives_its_bytes_bac
 
 // --- snapshots ---
 
-fn snapshot_item(key: &str, data: Option<&[u8]>) -> Vec<u8> {
-    let mut fields = vec![text(1, key)];
-    if let Some(data) = data {
-        fields.push(field_bytes(2, data));
-    }
-    field_bytes(2, &message(&fields))
-}
-
-fn snapshot(tables: &[(&str, Vec<Vec<u8>>)]) -> Vec<u8> {
-    let tables: Vec<_> = tables
-        .iter()
-        .map(|(name, items)| {
-            field_bytes(1, &message(&[vec![text(1, name)], items.clone()].concat()))
-        })
-        .collect();
-    message(&tables)
-}
-
 fn apply(tables: &mut StringTables, bytes: &[u8]) -> Result<Vec<(String, usize)>, String> {
     let mut seen = Vec::new();
     let snapshot = StringTablesSnapshot::decode(bytes).unwrap();
@@ -872,7 +850,7 @@ fn apply(tables: &mut StringTables, bytes: &[u8]) -> Result<Vec<(String, usize)>
 #[test]
 fn a_snapshot_replaces_values_it_has_appends_entries_and_reports_every_entry() {
     let mut tables = with_entries();
-    let bytes = snapshot(&[(
+    let bytes = string_table_snapshot(&[(
         "t",
         vec![
             snapshot_item("a", Some(b"A")),
@@ -899,7 +877,8 @@ fn a_snapshot_replaces_values_it_has_appends_entries_and_reports_every_entry() {
 #[test]
 fn a_snapshot_skips_tables_that_do_not_exist() {
     let mut tables = with_entries();
-    let bytes = snapshot(&[("elsewhere", vec![snapshot_item("a", None)]), ("t", vec![])]);
+    let bytes =
+        string_table_snapshot(&[("elsewhere", vec![snapshot_item("a", None)]), ("t", vec![])]);
     assert_eq!(
         apply(&mut tables, &bytes),
         Err(
@@ -911,7 +890,7 @@ fn a_snapshot_skips_tables_that_do_not_exist() {
 #[test]
 fn a_snapshot_with_a_different_key_for_an_entry_is_an_error() {
     let mut tables = with_entries();
-    let bytes = snapshot(&[(
+    let bytes = string_table_snapshot(&[(
         "t",
         vec![snapshot_item("a", None), snapshot_item("x", None)],
     )]);

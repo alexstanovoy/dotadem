@@ -310,6 +310,14 @@ pub enum Fault {
         /// The number in the end tag.
         field: u32,
     },
+    /// Reading from the underlying stream failed with an I/O error.
+    #[error("I/O error ({kind:?}): {message}")]
+    Io {
+        /// The kind of I/O error.
+        kind: std::io::ErrorKind,
+        /// The error message from the underlying reader.
+        message: String,
+    },
 }
 
 /// Everything that can go wrong reading a demo. Every input is an untrusted file, so a malformed

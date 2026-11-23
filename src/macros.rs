@@ -120,12 +120,8 @@ macro_rules! messages {
                         $($( $mfield: None, )+)?
                     };
                     let mut fields = $crate::protobuf::Fields::new(message);
-                    loop {
-                        let offset = fields.offset();
-                        let Some(next) = fields.next() else {
-                            return Ok(decoded);
-                        };
-                        let field = next.map_err(|fault| {
+                    while let Some(next) = fields.next_with_offset() {
+                        let (offset, field) = next.map_err(|(offset, fault)| {
                             $crate::message::MessageError::new($proto, offset, fault)
                         })?;
                         #[allow(unused_variables)]
@@ -156,6 +152,7 @@ macro_rules! messages {
                             _ => {}
                         }
                     }
+                    Ok(decoded)
                 }
 
                 $($(

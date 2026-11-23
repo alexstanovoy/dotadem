@@ -1,7 +1,7 @@
 //! Reading one entity update: the list of field paths, then the value of each.
 
 use super::EntityFault;
-use super::state::{Item, State, Write, pack};
+use super::state::{Item, PreparedEdits, State, Write, pack};
 use crate::bits::BitReader;
 use crate::decoder::{Decoder, Value};
 use crate::field_path::{FieldPath, MAX_DEPTH, MAX_INDEX, read_field_paths};
@@ -28,19 +28,14 @@ fn vector_limit(depth: usize) -> u32 {
     }
 }
 
-/// Reads an update of an entity of the class laid out by `root` and applies it to `state`: all
-/// its paths first, then the value of each, as the game writes them. `state` is unchanged when
-/// reading fails.
-///
-/// The paths of an update ascend strictly, as the game writes them; that keeps applying an
-/// update a single pass over the state.
-pub(super) fn read_update(
+/// Decodes an update of an entity of `root` and stages it against `state` without mutating `state`.
+pub(super) fn stage_update(
     serializers: &Serializers,
     root: SerializerId,
     reader: &mut BitReader<'_>,
-    state: &mut State,
+    state: &State,
     scratch: &mut Scratch,
-) -> Result<(), EntityFault> {
+) -> Result<PreparedEdits, EntityFault> {
     let Scratch {
         paths,
         items,
@@ -123,5 +118,23 @@ pub(super) fn read_update(
             write,
         });
     }
-    state.apply(items).map_err(Into::into)
+    state.prepare_apply(items).map_err(Into::into)
+}
+
+/// Reads an update of an entity of the class laid out by `root` and applies it to `state`: all
+/// its paths first, then the value of each, as the game writes them. `state` is unchanged when
+/// reading fails.
+///
+/// The paths of an update ascend strictly, as the game writes them; that keeps applying an
+/// update a single pass over the state.
+pub(super) fn read_update(
+    serializers: &Serializers,
+    root: SerializerId,
+    reader: &mut BitReader<'_>,
+    state: &mut State,
+    scratch: &mut Scratch,
+) -> Result<(), EntityFault> {
+    let edits = stage_update(serializers, root, reader, state, scratch)?;
+    edits.commit(state);
+    Ok(())
 }

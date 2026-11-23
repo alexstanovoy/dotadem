@@ -6,11 +6,9 @@
 mod common;
 
 use common::*;
-use dotadem::message::demo::ClassInfo;
-use dotadem::message::net::{CreateStringTable, PacketEntities, Tick, UpdateStringTable};
+use dotadem::message::net::{PacketEntities, Tick, UpdateStringTable};
 use dotadem::{
-    Classes, Entities, EventKind, FieldOp, FieldPath, Handle, Limits, Message, Serializers,
-    StringTables,
+    Classes, Entities, EventKind, FieldPath, Handle, Limits, Message, Serializers, StringTables,
 };
 
 // --- the layout ---
@@ -30,229 +28,38 @@ const DEATHS: &[u16] = &[4, 1];
 const ARRAY: &[u16] = &[5];
 const OWNER: &[u16] = &[6];
 
-#[derive(Default)]
-struct Layout {
-    symbols: Vec<&'static str>,
-    fields: Vec<Vec<u8>>,
-    serializers: Vec<Vec<u8>>,
-}
-
-impl Layout {
-    fn symbol(&mut self, text: &'static str) -> u64 {
-        let index = self.symbols.iter().position(|&known| known == text);
-        index.unwrap_or_else(|| {
-            self.symbols.push(text);
-            self.symbols.len() - 1
-        }) as u64
-    }
-
-    fn field(
-        &mut self,
-        var_type: &'static str,
-        name: &'static str,
-        serializer: Option<&'static str>,
-    ) -> usize {
-        let mut parts = vec![
-            field_varint(1, self.symbol(var_type)),
-            field_varint(2, self.symbol(name)),
-        ];
-        if let Some(serializer) = serializer {
-            parts.push(field_varint(7, self.symbol(serializer)));
-            parts.push(field_varint(8, 0));
-        }
-        self.fields.push(message(&parts));
-        self.fields.len() - 1
-    }
-
-    fn serializer(&mut self, name: &'static str, fields: &[usize]) {
-        let mut parts = vec![field_varint(1, self.symbol(name)), field_varint(2, 0)];
-        parts.extend(fields.iter().map(|&index| field_varint(3, index as u64)));
-        self.serializers.push(message(&parts));
-    }
-
-    fn bytes(&self) -> Vec<u8> {
-        let mut parts = Vec::new();
-        parts.extend(self.serializers.iter().map(|bytes| field_bytes(1, bytes)));
-        parts.extend(
-            self.symbols
-                .iter()
-                .map(|text| field_bytes(2, text.as_bytes())),
-        );
-        parts.extend(self.fields.iter().map(|bytes| field_bytes(3, bytes)));
-        message(&parts)
-    }
-}
-
 /// `CStats` (kills, deaths) and `CThing`: health, mana, name, a vector of numbers, a pointer to
 /// `CStats`, an array of three bytes and a handle.
 fn layout() -> (Serializers, Classes) {
-    let mut layout = Layout::default();
-    let kills = layout.field("int32", "m_iKills", None);
-    let deaths = layout.field("int32", "m_iDeaths", None);
-    layout.serializer("CStats", &[kills, deaths]);
-    let fields = [
-        layout.field("int32", "m_iHealth", None),
-        layout.field("float32", "m_flMana", None),
-        layout.field("CUtlString", "m_szName", None),
-        layout.field("CUtlVector< uint32 >", "m_vecValues", None),
-        layout.field("CStats*", "m_pStats", Some("CStats")),
-        layout.field("uint8[3]", "m_arr", None),
-        layout.field("CHandle< CThing >", "m_hOwner", None),
-    ];
-    layout.serializer("CThing", &fields);
-    let serializers = Serializers::from_bytes(&layout.bytes()).expect("the layout is valid");
-    let info = message(&[
-        field_bytes(
-            1,
-            &message(&[field_varint(1, 0), field_bytes(2, b"CThing")]),
-        ),
-        field_bytes(
-            1,
-            &message(&[field_varint(1, 1), field_bytes(2, b"CStats")]),
-        ),
-    ]);
-    let classes = Classes::new(&serializers, &ClassInfo::decode(&info).unwrap(), 2).unwrap();
+    let mut b = SerializerBuilder::default();
+    b.serializer(
+        "CStats",
+        vec![value("int32", "m_iKills"), value("int32", "m_iDeaths")],
+    );
+    b.serializer(
+        "CThing",
+        vec![
+            value("int32", "m_iHealth"),
+            value("float32", "m_flMana"),
+            value("CUtlString", "m_szName"),
+            value("CUtlVector< uint32 >", "m_vecValues"),
+            naming("CStats*", "m_pStats", "CStats"),
+            value("uint8[3]", "m_arr"),
+            value("CHandle< CThing >", "m_hOwner"),
+        ],
+    );
+    let serializers = b.build();
+    let classes = classes_for(&serializers, &[(0, "CThing"), (1, "CStats")]);
     assert_eq!(classes.id_bits(), ID_BITS);
     (serializers, classes)
 }
 
 // --- bit streams ---
 
-/// What a path holds in a stream.
-#[derive(Clone, Copy)]
-enum Val {
-    Signed(i32),
-    Unsigned(u32),
-    Float(f32),
-    Text(&'static str),
-    Flag(bool),
-    /// A polymorphic pointer: the alternative it points to.
-    Alt(Option<u32>),
-}
-
+use EntityEntry as Entry;
 use Val::*;
 
-fn count(writer: &mut BitWriter, value: u32) {
-    let widths = [2, 4, 10, 17, 31];
-    let class = widths
-        .iter()
-        .position(|&width| u64::from(value) < 1 << width)
-        .expect("a count fits 31 bits");
-    for _ in 0..class {
-        writer.bits(0, 1);
-    }
-    if class < 4 {
-        writer.bits(1, 1);
-    }
-    writer.bits(value, widths[class]);
-}
-
-fn op(writer: &mut BitWriter, op: FieldOp) {
-    let (code, length) = op.code();
-    for bit in 0..length {
-        writer.bits(((code >> bit) & 1) as u32, 1);
-    }
-}
-
-/// The list of ascending paths, as the game encodes it: each path comes from the one before it
-/// by one op, which keeps, drops or adds levels and moves them (so a path below another needs
-/// the other in the list too, as the game lists the vectors and pointers).
-fn write_paths(writer: &mut BitWriter, paths: &[&[u16]]) {
-    let mut previous: Vec<i64> = vec![-1];
-    for path in paths {
-        let path: Vec<i64> = path.iter().map(|&component| i64::from(component)).collect();
-        let zigzag = |delta: i64| ((delta << 1) ^ (delta >> 63)) as u32;
-        if path.len() <= previous.len() {
-            op(writer, FieldOp::PopNAndNonTopographical);
-            count(writer, (previous.len() - path.len()) as u32);
-            for level in 0..path.len() {
-                let delta = path[level] - previous[level];
-                if delta == 0 {
-                    writer.bits(0, 1);
-                } else {
-                    writer.bits(1, 1).varint32(zigzag(delta));
-                }
-            }
-        } else {
-            op(writer, FieldOp::PushNAndNonTopographical);
-            for level in 0..previous.len() {
-                // The op adds one to every delta it reads.
-                let delta = path[level] - previous[level];
-                if delta == 0 {
-                    writer.bits(0, 1);
-                } else {
-                    writer.bits(1, 1).varint32(zigzag(delta - 1));
-                }
-            }
-            writer.ubitvar((path.len() - previous.len()) as u32);
-            for &component in &path[previous.len()..] {
-                count(writer, component as u32);
-            }
-        }
-        previous = path;
-    }
-    op(writer, FieldOp::FieldPathEncodeFinish);
-}
-
-fn write_value(writer: &mut BitWriter, value: Val) {
-    match value {
-        Signed(number) => {
-            writer.varint32(((number << 1) ^ (number >> 31)) as u32);
-        }
-        Unsigned(number) => {
-            writer.varint32(number);
-        }
-        Float(number) => {
-            writer.bits(number.to_bits(), 32);
-        }
-        Text(text) => {
-            writer.bytes(text.as_bytes()).bits(0, 8);
-        }
-        Flag(set) => {
-            writer.bits(u32::from(set), 1);
-        }
-        Alt(None) => {
-            writer.bits(0, 1);
-        }
-        Alt(Some(alternative)) => {
-            writer.bits(1, 1).ubitvar(alternative);
-        }
-    }
-}
-
-/// An update: its paths, then the value of each.
-fn write_update(writer: &mut BitWriter, entries: &[(&[u16], Val)]) {
-    let paths: Vec<&[u16]> = entries.iter().map(|&(path, _)| path).collect();
-    write_paths(writer, &paths);
-    for &(_, value) in entries {
-        write_value(writer, value);
-    }
-}
-
-fn update_bytes(entries: &[(&[u16], Val)]) -> Vec<u8> {
-    let mut writer = BitWriter::default();
-    write_update(&mut writer, entries);
-    writer.finish()
-}
-
-/// What a packet does with the entity at an index.
-#[derive(Clone, Copy)]
-enum Entry<'a> {
-    Create {
-        class: u32,
-        serial: u32,
-        values: &'a [(&'a [u16], Val)],
-    },
-    /// An update; the visibility bits come first when the packet has them.
-    Update {
-        visibility: u32,
-        values: &'a [(&'a [u16], Val)],
-    },
-    Leave,
-    Delete,
-}
-
-fn update<'a>(values: &'a [(&'a [u16], Val)]) -> Entry<'a> {
+fn update<'a>(values: &'a [(&'a [u16], Val<'a>)]) -> Entry<'a> {
     Entry::Update {
         visibility: 0b10,
         values,
@@ -261,50 +68,7 @@ fn update<'a>(values: &'a [(&'a [u16], Val)]) -> Entry<'a> {
 
 /// The packet's entity data. `deletions` are the indices of the list that follows a delta.
 fn entity_data(entries: &[(u32, Entry<'_>)], deletions: &[u32], pvs_bits: bool) -> Vec<u8> {
-    let mut writer = BitWriter::default();
-    let mut previous: i64 = -1;
-    for &(index, entry) in entries {
-        writer.ubitvar((i64::from(index) - previous - 1) as u32);
-        previous = i64::from(index);
-        match entry {
-            Entry::Create {
-                class,
-                serial,
-                values,
-            } => {
-                writer
-                    .bits(2, 2)
-                    .bits(class, ID_BITS)
-                    .bits(serial, SERIAL_BITS)
-                    .varint32(7);
-                write_update(&mut writer, values);
-            }
-            Entry::Update { visibility, values } => {
-                writer.bits(0, 2);
-                if pvs_bits {
-                    writer.bits(visibility, 2);
-                }
-                if !pvs_bits || visibility & 1 == 0 {
-                    write_update(&mut writer, values);
-                }
-            }
-            Entry::Leave => {
-                writer.bits(1, 2);
-            }
-            Entry::Delete => {
-                writer.bits(3, 2);
-            }
-        }
-    }
-    if !deletions.is_empty() {
-        writer.ubitvar(deletions.len() as u32);
-        let mut previous: i64 = -1;
-        for &index in deletions {
-            writer.ubitvar((i64::from(index) - previous) as u32);
-            previous = i64::from(index);
-        }
-    }
-    writer.finish()
+    encode_entity_data(entries, deletions, ID_BITS, 7, pvs_bits)
 }
 
 /// How a packet entities message is varied.
@@ -379,21 +143,7 @@ fn world() -> World {
 }
 
 fn baseline_table(world: &mut World, entries: &[(u32, Vec<u8>)]) {
-    let mut writer = BitWriter::default();
-    for (class, value) in entries {
-        writer.bits(1, 1).bits(1, 1).bits(0, 1);
-        writer.bytes(class.to_string().as_bytes()).bits(0, 8);
-        writer.bits(1, 1).bits(value.len() as u32, 17).bytes(value);
-    }
-    let bytes = message(&[
-        field_bytes(1, b"instancebaseline"),
-        field_varint(2, entries.len() as u64),
-        field_bytes(7, &writer.finish()),
-    ]);
-    world
-        .tables
-        .create(&CreateStringTable::decode(&bytes).unwrap(), |_, _| {})
-        .unwrap();
+    create_baseline_table(&mut world.tables, entries, false);
 }
 
 /// Replaces the baseline of the entry at `index` (the table's only one has a key of one digit).
@@ -1105,7 +855,7 @@ fn a_stream_that_ends_inside_a_value_is_an_error() {
         .bits(THING, ID_BITS)
         .bits(1, SERIAL_BITS)
         .varint32(0);
-    write_paths(&mut writer, &[HEALTH, MANA]);
+    writer.write_paths(&[HEALTH, MANA]);
     write_value(&mut writer, Signed(1));
     writer.bits(0, 3);
     let packet = Packet::default().bytes_of(1, writer.finish());
@@ -1240,36 +990,18 @@ fn a_baseline_that_does_not_parse_is_an_error_of_the_entity_that_uses_it() {
 
 /// `CHolder` with a pointer to `CA` or `CB`, which have a field each.
 fn polymorphic() -> World {
-    let mut layout = Layout::default();
-    let a = layout.field("int32", "m_iA", None);
-    layout.serializer("CA", &[a]);
-    let b = layout.field("float32", "m_flB", None);
-    layout.serializer("CB", &[b]);
-    // The pointer lists its alternatives as nested messages of its field description.
-    let kind = layout.symbol("CBase*");
-    let name = layout.symbol("m_pBase");
-    let (alt_a, alt_b) = (layout.symbol("CA"), layout.symbol("CB"));
-    // The serializer of the field is the first alternative, these are the others.
-    let alternatives: Vec<Vec<u8>> = [alt_b]
-        .iter()
-        .map(|&symbol| field_bytes(11, &message(&[field_varint(1, symbol), field_varint(2, 0)])))
-        .collect();
-    let mut parts = vec![
-        field_varint(1, kind),
-        field_varint(2, name),
-        field_varint(7, alt_a),
-        field_varint(8, 0),
-    ];
-    parts.extend(alternatives);
-    layout.fields.push(message(&parts));
-    let pointer = layout.fields.len() - 1;
-    layout.serializer("CHolder", &[pointer]);
-    let serializers = Serializers::from_bytes(&layout.bytes()).expect("the layout is valid");
-    let info = message(&[field_bytes(
-        1,
-        &message(&[field_varint(1, 0), field_bytes(2, b"CHolder")]),
-    )]);
-    let classes = Classes::new(&serializers, &ClassInfo::decode(&info).unwrap(), 1).unwrap();
+    let mut b = SerializerBuilder::default();
+    b.serializer("CA", vec![value("int32", "m_iA")]);
+    b.serializer("CB", vec![value("float32", "m_flB")]);
+    b.serializer(
+        "CHolder",
+        vec![Spec {
+            alternatives: vec![("CB", 0)],
+            ..naming("CBase*", "m_pBase", "CA")
+        }],
+    );
+    let serializers = b.build();
+    let classes = classes_for(&serializers, &[(0, "CHolder")]);
     let mut world = World {
         tables: StringTables::default(),
         entities: Entities::new(serializers, classes),

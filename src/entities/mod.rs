@@ -43,14 +43,24 @@
 //! # Ok(()) }
 //! ```
 //!
-//! After an error a message may be half applied: the state is to be dropped, not read on.
+//! Applying a packet entities message is atomic: when reading a message fails, the entities,
+//! baselines, and deferred queue are left as they were before it.
 
+mod baselines;
+mod diff;
 mod fields;
+mod scheduler;
 mod state;
 
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
+
+use baselines::ClassBaseline;
+use diff::pointer_of;
+use fields::{Scratch, read_update, stage_update};
+use scheduler::{Body, Deferred};
+use state::{Budget, PreparedEdits, State};
 
 use crate::bits::BitReader;
 use crate::decoder::Value;
@@ -59,10 +69,8 @@ use crate::field_path::FieldPath;
 use crate::limits::Limits;
 use crate::message::net::PacketEntities;
 use crate::message::{Message, MessageError};
-use crate::serializers::{Class, Classes, Field, PathError, Serializers};
+use crate::serializers::{Class, Classes, Field, PathError, SerializerId, Serializers};
 use crate::string_tables::StringTables;
-use fields::{Scratch, read_update};
-use state::{Budget, State};
 
 /// The bits of an entity index.
 pub const INDEX_BITS: u32 = 14;
@@ -78,6 +86,9 @@ const UPDATE: u32 = 0;
 const LEAVE: u32 = 1;
 const CREATE: u32 = 2;
 const DELETE: u32 = 3;
+
+/// How many bits must be left after the entries for the list of deletions to follow them.
+const DELETIONS_MIN_BITS: u64 = 12;
 
 /// A reference to an entity from another: its index and serial number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -132,6 +143,8 @@ pub struct Entity {
     class_id: u32,
     spawn_group_handle: u32,
     active: bool,
+    /// `(tables_generation, entry_index)` when the server assigned an alternate baseline entry.
+    alternate_baseline: Option<(u64, usize)>,
     state: State,
 }
 
@@ -506,27 +519,6 @@ impl From<state::OverBudget> for EntityFault {
     }
 }
 
-/// A message held back until the update it is a delta from has been read.
-#[derive(Debug)]
-struct Deferred {
-    tick: u32,
-    body: Body<'static>,
-    bytes: usize,
-}
-
-/// What `apply` reads of a packet entities message.
-#[derive(Debug)]
-struct Body<'a> {
-    is_delta: bool,
-    update_baseline: bool,
-    baseline: usize,
-    updated_entries: u32,
-    has_pvs_vis_bits: bool,
-    entity_data: std::borrow::Cow<'a, [u8]>,
-    alternate_baselines: Vec<(u32, Option<usize>)>,
-    delta_from: Option<u32>,
-}
-
 /// An entity as a queued change refers to it. A change to a slot that holds another entity by
 /// the time it is applied is left out.
 #[derive(Clone, Copy, Debug)]
@@ -537,7 +529,7 @@ struct Target {
 }
 
 /// What reading a message decided; applying it comes after the whole message is read, so that
-/// every decision was taken on the entities as the message found them.
+/// every decision was taken on the entities as the message found them and committing is infallible.
 #[derive(Debug)]
 enum Op {
     SwitchBaselines {
@@ -546,29 +538,26 @@ enum Op {
     Create {
         target: Target,
         spawn_group_handle: u32,
+        alternate_baseline: Option<(u64, usize)>,
         state: State,
+        baseline_copy: Option<Arc<State>>,
     },
     Recreate {
         target: Target,
+        alternate_baseline: Option<(u64, usize)>,
         state: State,
+        baseline_copy: Option<Arc<State>>,
+        changed: Range<u32>,
     },
     Update {
         target: Target,
+        edits: PreparedEdits,
         changed: Range<u32>,
         silent: bool,
     },
     Enter(Target),
     Leave(Target),
     Delete(Target),
-}
-
-/// The parsed baseline of a class, keyed by table generation and entry revision.
-#[derive(Debug)]
-struct ClassBaseline {
-    generation: u64,
-    revision: u64,
-    class_id: u32,
-    state: State,
 }
 
 /// The entities of a match.
@@ -579,8 +568,6 @@ pub struct Entities {
     limits: Limits,
     budget: Budget,
     slots: Vec<Option<Entity>>,
-    /// Per entity, the baseline entry the server told it to use instead of its class's.
-    alternate_baselines: Vec<Option<usize>>,
     /// Per entity, the two sets of baselines the server keeps (the states entities were created
     /// in), shared between the sets when the server copies one to the other.
     entity_baselines: Vec<[Option<Arc<State>>; 2]>,
@@ -614,7 +601,6 @@ impl Entities {
             budget: Budget::new(limits.max_entity_values, limits.max_entity_bytes),
             limits,
             slots: std::iter::repeat_with(|| None).take(MAX_ENTITIES).collect(),
-            alternate_baselines: vec![None; MAX_ENTITIES],
             entity_baselines: std::iter::repeat_with(|| [None, None])
                 .take(MAX_ENTITIES)
                 .collect(),
@@ -673,6 +659,13 @@ impl Entities {
         self.classes.get(entity.class_id)
     }
 
+    fn class_serializer(&self, class_id: u32) -> Result<SerializerId, PathError> {
+        self.classes
+            .get(class_id)
+            .map(Class::serializer)
+            .ok_or(PathError::UnknownClass { class_id })
+    }
+
     /// The path of the field with a dotted name in the entities of a class, see
     /// [`Serializers::path_of`]. Resolve it once per class and read many entities with it.
     /// A name that goes below a polymorphic pointer cannot be resolved this way: see
@@ -682,11 +675,8 @@ impl Entities {
     ///
     /// When the class does not exist or the name leads to no field.
     pub fn path(&self, class_id: u32, name: &str) -> Result<FieldPath, PathError> {
-        let class = self
-            .classes
-            .get(class_id)
-            .ok_or(PathError::UnknownClass { class_id })?;
-        self.serializers.path_of(class.serializer(), name, |_| None)
+        self.serializers
+            .path_of(self.class_serializer(class_id)?, name, |_| None)
     }
 
     /// As [`path`](Self::path) for one entity, which tells which alternative its polymorphic
@@ -696,14 +686,8 @@ impl Entities {
     ///
     /// When the name leads to no field.
     pub fn path_in(&self, entity: &Entity, name: &str) -> Result<FieldPath, PathError> {
-        let class = self
-            .classes
-            .get(entity.class_id)
-            .ok_or(PathError::UnknownClass {
-                class_id: entity.class_id,
-            })?;
         self.serializers
-            .path_of(class.serializer(), name, |pointer| {
+            .path_of(self.class_serializer(entity.class_id)?, name, |pointer| {
                 pointer_of(entity, pointer)
             })
     }
@@ -714,14 +698,8 @@ impl Entities {
     ///
     /// When the path leads to no field.
     pub fn name_in(&self, entity: &Entity, path: &FieldPath) -> Result<String, PathError> {
-        let class = self
-            .classes
-            .get(entity.class_id)
-            .ok_or(PathError::UnknownClass {
-                class_id: entity.class_id,
-            })?;
         self.serializers
-            .name_of(class.serializer(), path, |pointer| {
+            .name_of(self.class_serializer(entity.class_id)?, path, |pointer| {
                 pointer_of(entity, pointer)
             })
     }
@@ -732,14 +710,8 @@ impl Entities {
     ///
     /// When the path leads to no field.
     pub fn field_in(&self, entity: &Entity, path: &FieldPath) -> Result<&Field, PathError> {
-        let class = self
-            .classes
-            .get(entity.class_id)
-            .ok_or(PathError::UnknownClass {
-                class_id: entity.class_id,
-            })?;
         self.serializers
-            .resolve(class.serializer(), path, |pointer| {
+            .resolve(self.class_serializer(entity.class_id)?, path, |pointer| {
                 pointer_of(entity, pointer)
             })
     }
@@ -797,8 +769,6 @@ impl Entities {
         packet: &PacketEntities<'_>,
         tables: &StringTables,
     ) -> Result<(), EntityError> {
-        self.events.clear();
-        self.changed.clear();
         let body = Body::read(packet)?;
         if body.is_delta {
             if body.delta_from == Some(self.server_tick) {
@@ -809,88 +779,51 @@ impl Entities {
             if let Some(delta_from) = body.delta_from
                 && self.entities_tick.unwrap_or(0) < delta_from
             {
-                return self.defer(body);
+                self.defer(body)?;
+                self.events.clear();
+                self.changed.clear();
+                return Ok(());
             }
-        } else {
-            self.deferred.clear();
-            self.deferred_bytes = 0;
         }
         let tick = self.server_tick;
-        self.process(&body, tables, tick)?;
+        self.process(&body, tables, tick, true)?;
+        if !body.is_delta {
+            self.deferred.clear();
+            self.deferred_bytes = 0;
+            return Ok(());
+        }
         self.drain_deferred(tables)
     }
 
-    fn defer(&mut self, body: Body<'_>) -> Result<(), EntityError> {
-        if self.deferred.len() >= self.limits.max_deferred_packets {
-            return Err(EntityError::new(EntityFault::TooManyDeferred {
-                limit: self.limits.max_deferred_packets,
-            }));
-        }
-        let limit = self.limits.max_deferred_bytes;
-        let alt_bytes = body
-            .alternate_baselines
-            .len()
-            .checked_mul(std::mem::size_of::<(u32, Option<usize>)>())
-            .ok_or_else(|| EntityError::new(EntityFault::TooManyDeferredBytes { limit }))?;
-        let bytes = body
-            .entity_data
-            .len()
-            .checked_add(alt_bytes)
-            .ok_or_else(|| EntityError::new(EntityFault::TooManyDeferredBytes { limit }))?;
-        let next_bytes = self
-            .deferred_bytes
-            .checked_add(bytes)
-            .filter(|&next| next <= limit)
-            .ok_or_else(|| EntityError::new(EntityFault::TooManyDeferredBytes { limit }))?;
-        self.deferred.push_back(Deferred {
-            tick: self.server_tick,
-            body: body.into_owned(),
-            bytes,
-        });
-        self.deferred_bytes = next_bytes;
-        Ok(())
-    }
-
-    fn drain_deferred(&mut self, tables: &StringTables) -> Result<(), EntityError> {
-        loop {
-            let current = self.entities_tick.unwrap_or(0);
-            let Some(position) = self
-                .deferred
-                .iter()
-                .position(|deferred| deferred.body.delta_from.is_none_or(|from| from <= current))
-            else {
-                return Ok(());
-            };
-            if let Some(deferred) = self.deferred.remove(position) {
-                self.deferred_bytes -= deferred.bytes;
-                self.process(&deferred.body, tables, deferred.tick)?;
-            }
-        }
-    }
-
-    /// Reads and applies one message as of `tick`.
+    /// Reads and applies one message as of `tick`. On error, live entity state and events are
+    /// unchanged.
     fn process(
         &mut self,
         body: &Body<'_>,
         tables: &StringTables,
         tick: u32,
+        clear_events: bool,
     ) -> Result<(), EntityError> {
-        let generation = tables.generation();
-        if self.baseline_generation != generation {
-            self.class_baselines.clear();
-            self.baseline_generation = generation;
-        }
+        let generation = self.invalidate_baselines(tables);
         self.ops.clear();
-        if let Err(error) = self.read_message(body, tables) {
-            // The states the message created are not kept.
+        let changed_base = if clear_events { 0 } else { self.changed.len() };
+        let mut staged_changed = Vec::new();
+        if let Err(error) =
+            self.read_message(body, tables, generation, changed_base, &mut staged_changed)
+        {
+            // Dropping `self.ops` releases every staged budget reservation automatically.
             self.ops.clear();
             return Err(error);
         }
+        if clear_events {
+            self.events.clear();
+            self.changed.clear();
+        }
+        self.changed.extend(staged_changed);
         let mut ops = std::mem::take(&mut self.ops);
-        let result = self.run(&mut ops, body);
+        self.run(&mut ops, body, generation);
         ops.clear();
         self.ops = ops;
-        result?;
         self.entities_tick = Some(if body.is_delta {
             self.entities_tick.map_or(tick, |prev| prev.max(tick))
         } else {
@@ -899,22 +832,34 @@ impl Entities {
         Ok(())
     }
 
-    fn read_message(&mut self, body: &Body<'_>, tables: &StringTables) -> Result<(), EntityError> {
+    fn read_message(
+        &mut self,
+        body: &Body<'_>,
+        tables: &StringTables,
+        generation: u64,
+        changed_base: usize,
+        staged_changed: &mut Vec<FieldPath>,
+    ) -> Result<(), EntityError> {
         if body.update_baseline {
             self.ops.push(Op::SwitchBaselines {
                 from: body.baseline,
             });
-        }
-        for &(index, entry) in &body.alternate_baselines {
-            self.alternate_baselines[index as usize] = entry;
         }
         let mut reader = BitReader::new(&body.entity_data);
         let mut index: i64 = -1;
         // Indices ascend, so there are at most `MAX_ENTITIES` entries.
         for _ in 0..body.updated_entries {
             let start = reader.position();
-            self.read_entry(body, tables, &mut reader, &mut index)
-                .map_err(|error| error.at_bit(start))?;
+            self.read_entry(
+                body,
+                tables,
+                generation,
+                changed_base,
+                staged_changed,
+                &mut reader,
+                &mut index,
+            )
+            .map_err(|error| error.at_bit(start))?;
         }
         if body.is_delta && reader.bits_left() > DELETIONS_MIN_BITS {
             self.read_deletions(&mut reader)?;
@@ -923,10 +868,14 @@ impl Entities {
     }
 
     /// Reads the entry of the next entity and decides what to do with it.
+    #[allow(clippy::too_many_arguments)]
     fn read_entry(
         &mut self,
         body: &Body<'_>,
         tables: &StringTables,
+        generation: u64,
+        changed_base: usize,
+        staged_changed: &mut Vec<FieldPath>,
         reader: &mut BitReader<'_>,
         index: &mut i64,
     ) -> Result<(), EntityError> {
@@ -939,8 +888,16 @@ impl Entities {
             .read_bits(2)
             .map_err(|fault| EntityError::bits(fault).at(slot))?;
         match kind {
-            CREATE => self.read_create(body, tables, reader, slot),
-            UPDATE => self.read_update(body, reader, slot),
+            CREATE => self.read_create(
+                body,
+                tables,
+                generation,
+                changed_base,
+                staged_changed,
+                reader,
+                slot,
+            ),
+            UPDATE => self.read_update(body, changed_base, staged_changed, reader, slot),
             LEAVE => {
                 if let Some(target) = self.target(slot) {
                     self.ops.push(Op::Leave(target));
@@ -995,10 +952,14 @@ impl Entities {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_create(
         &mut self,
         body: &Body<'_>,
         tables: &StringTables,
+        generation: u64,
+        changed_base: usize,
+        staged_changed: &mut Vec<FieldPath>,
         reader: &mut BitReader<'_>,
         index: u32,
     ) -> Result<(), EntityError> {
@@ -1027,8 +988,20 @@ impl Entities {
             self.ops.push(Op::Leave(old));
             self.ops.push(Op::Delete(old));
         }
+        // Only a surviving entity (Recreate) inherits its previous alternate baseline, and only
+        // within the same StringTables generation.
+        let alternate_entry = match body.alternate_baseline_for(index) {
+            Some(entry) => entry,
+            None if same => self.slots[index as usize]
+                .as_ref()
+                .and_then(|entity| entity.alternate_baseline)
+                .filter(|&(gen_id, _)| gen_id == generation)
+                .map(|(_, entry)| entry),
+            None => None,
+        };
+        let alternate_baseline = alternate_entry.map(|entry| (generation, entry));
         let mut state = self
-            .baseline(class_id, index, body, tables)
+            .baseline(class_id, index, alternate_entry, body, tables)
             .map_err(|error| named(&self.classes, class_id, error))?;
         read_update(
             &self.serializers,
@@ -1038,25 +1011,48 @@ impl Entities {
             &mut self.scratch,
         )
         .map_err(|fault| named(&self.classes, class_id, EntityError::new(fault)))?;
-        self.ops.push(if same {
-            Op::Recreate { target, state }
+        let baseline_copy = if body.update_baseline {
+            Some(Arc::new(state.try_clone().map_err(|over| {
+                named(&self.classes, class_id, EntityError::new(over.into()))
+            })?))
         } else {
-            Op::Create {
+            None
+        };
+        if same {
+            let old = &self.slots[index as usize]
+                .as_ref()
+                .expect("recreated entity exists")
+                .state;
+            let diff = self.diff_states(class_id, old, &state);
+            let changed = self.stage_changed(changed_base, staged_changed, &diff)?;
+            self.ops.push(Op::Recreate {
+                target,
+                alternate_baseline,
+                state,
+                baseline_copy,
+                changed,
+            });
+        } else {
+            self.ops.push(Op::Create {
                 target,
                 spawn_group_handle,
+                alternate_baseline,
                 state,
-            }
-        });
+                baseline_copy,
+            });
+        }
         Ok(())
     }
 
     fn read_update(
         &mut self,
         body: &Body<'_>,
+        changed_base: usize,
+        staged_changed: &mut Vec<FieldPath>,
         reader: &mut BitReader<'_>,
         index: u32,
     ) -> Result<(), EntityError> {
-        let Some(entity) = self.slots[index as usize].as_mut() else {
+        let Some(entity) = self.slots[index as usize].as_ref() else {
             return Err(EntityError::new(EntityFault::MissingEntity));
         };
         let class_id = entity.class_id;
@@ -1086,20 +1082,19 @@ impl Entities {
             self.ops.push(Op::Enter(target));
         }
         if has_data {
-            read_update(
+            let edits = stage_update(
                 &self.serializers,
                 serializer,
                 reader,
-                &mut entity.state,
+                &entity.state,
                 &mut self.scratch,
             )
             .map_err(|fault| named(&self.classes, class_id, EntityError::new(fault)))?;
-            self.check_changed_budget(self.scratch.paths.len())?;
-            let first = self.changed.len() as u32;
-            self.changed.extend_from_slice(&self.scratch.paths);
+            let changed = self.stage_changed(changed_base, staged_changed, &self.scratch.paths)?;
             self.ops.push(Op::Update {
                 target,
-                changed: first..self.changed.len() as u32,
+                edits,
+                changed,
                 silent,
             });
         }
@@ -1109,102 +1104,30 @@ impl Entities {
         Ok(())
     }
 
-    fn check_changed_budget(&self, extra: usize) -> Result<(), EntityError> {
+    fn stage_changed(
+        &self,
+        changed_base: usize,
+        staged_changed: &mut Vec<FieldPath>,
+        extra: &[FieldPath],
+    ) -> Result<Range<u32>, EntityError> {
         let limit = self.limits.max_entity_bytes;
-        let new_len = self
-            .changed
-            .len()
-            .checked_add(extra)
+        let start = changed_base
+            .checked_add(staged_changed.len())
             .ok_or_else(|| EntityError::new(EntityFault::TooManyBytes { limit }))?;
-        u32::try_from(new_len)
+        let end = start
+            .checked_add(extra.len())
+            .ok_or_else(|| EntityError::new(EntityFault::TooManyBytes { limit }))?;
+        let end_u32 = u32::try_from(end)
             .map_err(|_| EntityError::new(EntityFault::TooManyBytes { limit }))?;
-        new_len
-            .checked_mul(std::mem::size_of::<FieldPath>())
+        end.checked_mul(std::mem::size_of::<FieldPath>())
             .filter(|&bytes| bytes <= limit)
             .ok_or_else(|| EntityError::new(EntityFault::TooManyBytes { limit }))?;
-        Ok(())
+        staged_changed.extend_from_slice(extra);
+        Ok(start as u32..end_u32)
     }
 
-    /// The values a new entity of class `class_id` in slot `index` starts from.
-    fn baseline(
-        &mut self,
-        class_id: u32,
-        index: u32,
-        body: &Body<'_>,
-        tables: &StringTables,
-    ) -> Result<State, EntityError> {
-        let generation = tables.generation();
-        if self.baseline_generation != generation {
-            self.class_baselines.clear();
-            self.baseline_generation = generation;
-        }
-        let over = |over: state::OverBudget| EntityError::new(over.into());
-        let alternate = self.alternate_baselines[index as usize];
-        if body.is_delta
-            && alternate.is_none()
-            && let Some(kept) = &self.entity_baselines[index as usize][body.baseline]
-        {
-            return kept.try_clone().map_err(over);
-        }
-        let table = tables.by_name(BASELINE_TABLE);
-        let entry = alternate.or_else(|| {
-            let mut digits = [0u8; 10];
-            table?.index_of(decimal(class_id, &mut digits))
-        });
-        let Some(entry) = entry else {
-            return Ok(State::new(&self.budget));
-        };
-        let Some((Some(raw), revision)) = table
-            .and_then(|table| table.value_and_revision(entry))
-            .filter(|(raw, _)| raw.is_some_and(|bytes| !bytes.is_empty()))
-        else {
-            if let Some(slot) = self.class_baselines.get_mut(entry) {
-                *slot = None;
-            }
-            return Ok(State::new(&self.budget));
-        };
-        if self.class_baselines.len() <= entry {
-            self.class_baselines.resize_with(entry + 1, || None);
-        }
-        let cached = &self.class_baselines[entry];
-        if !cached.as_ref().is_some_and(|cached| {
-            cached.generation == generation
-                && cached.revision == revision
-                && cached.class_id == class_id
-        }) {
-            self.class_baselines[entry] = None;
-            let class = self
-                .classes
-                .get(class_id)
-                .expect("the class was looked up by the caller");
-            let mut state = State::new(&self.budget);
-            read_update(
-                &self.serializers,
-                class.serializer(),
-                &mut BitReader::new(raw),
-                &mut state,
-                &mut self.scratch,
-            )
-            .map_err(|fault| {
-                let mut error = EntityError::new(fault);
-                error.in_baseline = true;
-                error
-            })?;
-            self.class_baselines[entry] = Some(ClassBaseline {
-                generation,
-                revision,
-                class_id,
-                state,
-            });
-        }
-        let cached = self.class_baselines[entry]
-            .as_ref()
-            .expect("the baseline was parsed above");
-        cached.state.try_clone().map_err(over)
-    }
-
-    /// Applies what reading the message decided.
-    fn run(&mut self, ops: &mut Vec<Op>, body: &Body<'_>) -> Result<(), EntityError> {
+    /// Commits what reading the message decided; infallible so live state is never half-mutated.
+    fn run(&mut self, ops: &mut Vec<Op>, body: &Body<'_>, generation: u64) {
         for op in ops.drain(..) {
             match op {
                 Op::SwitchBaselines { from } => {
@@ -1215,7 +1138,9 @@ impl Entities {
                 Op::Create {
                     target,
                     spawn_group_handle,
+                    alternate_baseline,
                     state,
+                    baseline_copy,
                 } => {
                     let entity = Entity {
                         index: target.index,
@@ -1223,37 +1148,52 @@ impl Entities {
                         class_id: target.class_id,
                         spawn_group_handle,
                         active: true,
+                        alternate_baseline,
                         state,
                     };
                     self.slots[target.index as usize] = Some(entity);
                     self.event(EventKind::Created, target, 0..0);
                     self.event(EventKind::Entered, target, 0..0);
-                    self.keep_baseline(target.index, body)?;
+                    if let Some(copy) = baseline_copy {
+                        self.entity_baselines[target.index as usize][1 - body.baseline] =
+                            Some(copy);
+                    }
                 }
-                Op::Recreate { target, state } => {
+                Op::Recreate {
+                    target,
+                    alternate_baseline,
+                    state,
+                    baseline_copy,
+                    changed,
+                } => {
                     let Some(entity) = self.matching(target) else {
                         continue;
                     };
                     let was_active = std::mem::replace(&mut entity.active, true);
-                    let old = std::mem::replace(&mut entity.state, state);
-                    self.keep_baseline(target.index, body)?;
+                    entity.alternate_baseline = alternate_baseline;
+                    entity.state = state;
+                    if let Some(copy) = baseline_copy {
+                        self.entity_baselines[target.index as usize][1 - body.baseline] =
+                            Some(copy);
+                    }
                     if !was_active {
                         self.event(EventKind::Entered, target, 0..0);
                     }
-                    let first = self.changed.len() as u32;
-                    self.diff(target.index, &old)?;
-                    let last = self.changed.len() as u32;
-                    if first != last {
-                        self.event(EventKind::Updated, target, first..last);
+                    if !changed.is_empty() {
+                        self.event(EventKind::Updated, target, changed);
                     }
                 }
                 Op::Update {
                     target,
+                    edits,
                     changed,
                     silent,
                 } => {
-                    if !silent && self.matching(target).is_some() {
-                        self.event(EventKind::Updated, target, changed);
+                    if let Some(entity) = self.matching(target) {
+                        edits.commit(&mut entity.state);
+                        if !silent {
+                            self.event(EventKind::Updated, target, changed);
+                        }
                     }
                 }
                 Op::Enter(target) => {
@@ -1274,13 +1214,18 @@ impl Entities {
                     if self.matching(target).is_some() {
                         self.slots[target.index as usize] = None;
                         self.entity_baselines[target.index as usize] = [None, None];
-                        self.alternate_baselines[target.index as usize] = None;
                         self.event(EventKind::Deleted, target, 0..0);
                     }
                 }
             }
         }
-        Ok(())
+        // Apply packet-level alternate baselines to surviving entities (e.g., update-only or
+        // empty packets assigning an alternate baseline for a future Recreate).
+        for &(index, entry) in &body.alternate_baselines {
+            if let Some(entity) = self.slots[index as usize].as_mut() {
+                entity.alternate_baseline = entry.map(|entry| (generation, entry));
+            }
+        }
     }
 
     /// The entity of a queued change, if the slot still holds it.
@@ -1299,72 +1244,6 @@ impl Entities {
             changed: (changed.start, changed.end),
         });
     }
-
-    /// When the message says to keep baselines, keeps the state the entity was created in.
-    fn keep_baseline(&mut self, index: u32, body: &Body<'_>) -> Result<(), EntityError> {
-        if !body.update_baseline {
-            return Ok(());
-        }
-        let entity = self.slots[index as usize]
-            .as_ref()
-            .expect("the entity was just stored");
-        let copy = entity
-            .state
-            .try_clone()
-            .map_err(|over| EntityError::new(over.into()))?;
-        self.entity_baselines[index as usize][1 - body.baseline] = Some(Arc::new(copy));
-        Ok(())
-    }
-
-    /// Appends the values of the entity in slot `index` that differ from `old`, were added, or
-    /// were removed from `old`, to the changed paths. Pointers and vector lengths are no values of
-    /// their own: what they say is in the values below them.
-    fn diff(&mut self, index: u32, old: &State) -> Result<(), EntityError> {
-        let Some(entity) = self.slots[index as usize].as_ref() else {
-            return Ok(());
-        };
-        let class = self
-            .classes
-            .get(entity.class_id)
-            .expect("an entity's class exists");
-        let is_leaf = |state: &State, path: &FieldPath| {
-            self.serializers
-                .resolve(class.serializer(), path, |pointer| {
-                    pointer_of_state(state, pointer)
-                })
-                .is_ok_and(|field| matches!(field.kind(), crate::serializers::FieldKind::Value(_)))
-        };
-        let mut previous = old.iter_keys().peekable();
-        let mut emitted = Vec::new();
-        for (key, value) in entity.state.iter_keys() {
-            while let Some((old_key, _)) = previous.next_if(|&(old_key, _)| old_key < key) {
-                let path = state::unpack(old_key);
-                if is_leaf(old, &path) {
-                    emitted.push(path);
-                }
-            }
-            let path = state::unpack(key);
-            let new_leaf = is_leaf(&entity.state, &path);
-            if let Some((_, old_value)) = previous.next_if(|&(old_key, _)| old_key == key) {
-                let old_leaf = is_leaf(old, &path);
-                if (old_leaf || new_leaf) && (old_leaf != new_leaf || !same_value(old_value, value))
-                {
-                    emitted.push(path);
-                }
-            } else if new_leaf {
-                emitted.push(path);
-            }
-        }
-        for (old_key, _) in previous {
-            let path = state::unpack(old_key);
-            if is_leaf(old, &path) {
-                emitted.push(path);
-            }
-        }
-        self.check_changed_budget(emitted.len())?;
-        self.changed.extend(emitted);
-        Ok(())
-    }
 }
 
 /// `error`, with the name of the class `class_id` says.
@@ -1378,112 +1257,4 @@ fn unknown_class(classes: &Classes, class_id: u32) -> EntityError {
         class_id,
         classes: classes.len(),
     })
-}
-
-/// How many bits must be left after the entries for the list of deletions to follow them.
-const DELETIONS_MIN_BITS: u64 = 12;
-
-fn pointer_of(entity: &Entity, pointer: &FieldPath) -> Option<u32> {
-    pointer_of_state(&entity.state, pointer)
-}
-
-fn pointer_of_state(state: &State, pointer: &FieldPath) -> Option<u32> {
-    match state.get(pointer) {
-        Some(Value::Pointer(alternative)) => *alternative,
-        _ => None,
-    }
-}
-
-/// Whether two values are the same bit for bit (all NaNs are one value, as when comparing the
-/// bits a float is stored in).
-fn same_value(a: &Value, b: &Value) -> bool {
-    fn bits(number: f32) -> u32 {
-        if number.is_nan() {
-            0x7fc0_0000
-        } else {
-            number.to_bits()
-        }
-    }
-    fn all_bits(numbers: &[f32]) -> impl Iterator<Item = u32> + '_ {
-        numbers.iter().map(|&number| bits(number))
-    }
-    match (a, b) {
-        (Value::F32(a), Value::F32(b)) => bits(*a) == bits(*b),
-        (Value::Vector2(a), Value::Vector2(b)) => all_bits(a).eq(all_bits(b)),
-        (Value::Vector3(a), Value::Vector3(b)) => all_bits(a).eq(all_bits(b)),
-        (Value::Vector4(a), Value::Vector4(b)) => all_bits(a).eq(all_bits(b)),
-        _ => a == b,
-    }
-}
-
-/// The decimal digits of a number, in `buffer`.
-fn decimal(mut number: u32, buffer: &mut [u8; 10]) -> &[u8] {
-    let mut start = buffer.len();
-    loop {
-        start -= 1;
-        buffer[start] = b'0' + (number % 10) as u8;
-        number /= 10;
-        if number == 0 {
-            return &buffer[start..];
-        }
-    }
-}
-
-impl<'a> Body<'a> {
-    fn read(packet: &PacketEntities<'a>) -> Result<Self, EntityError> {
-        let negative = |what, value: i32| EntityError::new(EntityFault::Negative { what, value });
-        let updated_entries = packet.updated_entries.unwrap_or(0);
-        let updated_entries = u32::try_from(updated_entries)
-            .map_err(|_| negative("updated_entries", updated_entries))?;
-        let baseline = packet.baseline.unwrap_or(0);
-        let baseline = usize::try_from(baseline)
-            .ok()
-            .filter(|&baseline| baseline < 2)
-            .ok_or_else(|| EntityError::new(EntityFault::Baseline { baseline }))?;
-        let mut alternate_baselines = Vec::new();
-        for alternate in packet.alternate_baselines() {
-            let alternate = alternate?;
-            if alternate_baselines.len() >= MAX_ENTITIES {
-                return Err(EntityError::new(EntityFault::TooManyValues {
-                    limit: MAX_ENTITIES,
-                }));
-            }
-            let index = alternate.entity_index.unwrap_or(0);
-            let index = u32::try_from(index)
-                .ok()
-                .filter(|&index| (index as usize) < MAX_ENTITIES)
-                .ok_or_else(|| {
-                    EntityError::new(EntityFault::EntityIndex {
-                        index: i64::from(index),
-                    })
-                })?;
-            let entry = usize::try_from(alternate.baseline_index.unwrap_or(0)).ok();
-            alternate_baselines.push((index, entry));
-        }
-        Ok(Self {
-            is_delta: packet.legacy_is_delta.unwrap_or(false),
-            update_baseline: packet.update_baseline.unwrap_or(false),
-            baseline,
-            updated_entries,
-            has_pvs_vis_bits: packet.has_pvs_vis_bits_deprecated.unwrap_or(0) != 0,
-            entity_data: std::borrow::Cow::Borrowed(packet.entity_data.unwrap_or_default()),
-            alternate_baselines,
-            delta_from: packet
-                .delta_from
-                .map_or(Some(0), |value| u32::try_from(value).ok()),
-        })
-    }
-
-    fn into_owned(self) -> Body<'static> {
-        Body {
-            entity_data: std::borrow::Cow::Owned(self.entity_data.into_owned()),
-            is_delta: self.is_delta,
-            update_baseline: self.update_baseline,
-            baseline: self.baseline,
-            updated_entries: self.updated_entries,
-            has_pvs_vis_bits: self.has_pvs_vis_bits,
-            alternate_baselines: self.alternate_baselines,
-            delta_from: self.delta_from,
-        }
-    }
 }

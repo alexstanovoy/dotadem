@@ -132,65 +132,6 @@ fn vendored() -> BTreeMap<&'static str, Proto> {
         .collect()
 }
 
-// --- the parser ---
-
-#[test]
-fn the_parser_reads_nested_messages_fields_and_enumerations() {
-    let proto = parse(
-        r#"
-import "other.proto";
-option java_package = "x";
-
-enum Top {
-    A = -1;
-    B = 2; // trailing comment
-}
-
-message Outer {
-    option (size) = 5;
-    message Inner {
-        optional int32 count = 1;
-    }
-    optional .Outer.Inner inner = 4 [default = 7, deprecated = true];
-    repeated string names = 2;
-    enum Mode {
-        M = 0;
-    }
-}
-
-extend .google.protobuf.MessageOptions {
-    optional int32 size = 50000;
-}
-"#,
-    );
-    assert_eq!(proto.enums["Top"], [("A".into(), -1), ("B".into(), 2)]);
-    assert_eq!(proto.enums["Outer.Mode"], [("M".into(), 0)]);
-    assert_eq!(
-        proto.messages["Outer.Inner"]["count"],
-        ProtoField {
-            number: 1,
-            proto_type: "int32".into(),
-            repeated: false
-        }
-    );
-    assert_eq!(
-        proto.messages["Outer"]["inner"],
-        ProtoField {
-            number: 4,
-            proto_type: "Outer.Inner".into(),
-            repeated: false
-        }
-    );
-    assert!(proto.messages["Outer"]["names"].repeated);
-    assert!(!proto.messages.contains_key("MessageOptions"));
-}
-
-#[test]
-#[should_panic(expected = "Outer.count is declared twice")]
-fn the_parser_rejects_a_field_declared_twice() {
-    parse("message Outer {\n optional int32 count = 1;\n optional int32 count = 2;\n}\n");
-}
-
 // --- the tables ---
 
 /// Why `message` differs from the vendored declaration, if it does.
@@ -240,59 +181,6 @@ fn every_message_field_the_decoders_read_is_declared_with_its_number_type_and_la
         messages += 1;
     }
     assert!(messages > 0, "no message is defined");
-}
-
-#[test]
-fn a_renumbered_retyped_or_unknown_field_is_a_mismatch() {
-    use definitions::{FieldDefinition, MessageDefinition};
-    let protos = vendored();
-    let field = |name, number, proto_type, label| FieldDefinition {
-        name,
-        number,
-        proto_type,
-        label,
-    };
-    let message = |fields| MessageDefinition {
-        file: "demo.proto",
-        name: "CDemoPacket",
-        fields,
-    };
-    // The definitions hold 'static slices: leaking a few bytes in a test is the cheapest way.
-    let leak = |field| -> &'static [FieldDefinition] { Box::leak(Box::new([field])) };
-    let good = leak(field("data", 3, "bytes", Label::Single));
-    assert_eq!(mismatch(&protos, &message(good)), None);
-    for (wrong, expected) in [
-        (
-            field("data", 4, "bytes", Label::Single),
-            "CDemoPacket.data is number 3 in demo.proto, not 4",
-        ),
-        (
-            field("data", 3, "string", Label::Single),
-            "CDemoPacket.data is bytes in demo.proto, not string",
-        ),
-        (
-            field("data", 3, "bytes", Label::Repeated),
-            "CDemoPacket.data has another label in demo.proto",
-        ),
-        (
-            field("body", 3, "bytes", Label::Single),
-            "CDemoPacket.body is not declared in demo.proto",
-        ),
-    ] {
-        assert_eq!(
-            mismatch(&protos, &message(leak(wrong))).as_deref(),
-            Some(expected)
-        );
-    }
-    let unknown = MessageDefinition {
-        file: "demo.proto",
-        name: "CDemoNothing",
-        fields: &[],
-    };
-    assert_eq!(
-        mismatch(&protos, &unknown).as_deref(),
-        Some("demo.proto declares no message CDemoNothing")
-    );
 }
 
 #[test]

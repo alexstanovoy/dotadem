@@ -8,10 +8,6 @@ use dotadem::kinds::{base_game_events, demo_commands, net_messages, svc_messages
 use dotadem::message::{Decode, demo, net};
 use dotadem::{Demo, DemoMessage, FrameKind, Message};
 
-fn text(number: u32, value: &str) -> Vec<u8> {
-    field_bytes(number, value.as_bytes())
-}
-
 // --- scalars ---
 
 #[test]

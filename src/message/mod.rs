@@ -165,10 +165,13 @@ impl<'a> Occurrences<'a> {
     /// The next value of the field and the offset it starts at.
     fn next(&mut self) -> Option<Result<(usize, Value<'a>), MessageError>> {
         loop {
-            let offset = self.fields.offset();
-            match self.fields.next()? {
-                Err(fault) => return Some(Err(MessageError::new(self.message, offset, fault))),
-                Ok(field) if field.number == self.number => return Some(Ok((offset, field.value))),
+            match self.fields.next_with_offset()? {
+                Err((offset, fault)) => {
+                    return Some(Err(MessageError::new(self.message, offset, fault)));
+                }
+                Ok((offset, field)) if field.number == self.number => {
+                    return Some(Ok((offset, field.value)));
+                }
                 Ok(_) => {}
             }
         }

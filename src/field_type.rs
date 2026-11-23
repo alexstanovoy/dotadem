@@ -71,56 +71,24 @@ fn split_name(name: &str) -> (&str, Tail<'_>) {
     });
 
     // Case B: `[*][[count]]` with no generic arguments.
-    let (plain_start, plain_tail) = if name.ends_with(']') {
-        if let Some(bracket) = name.find('[') {
-            let inside = &name[bracket + 1..name.len() - 1];
-            if bracket > 0 && name.as_bytes()[bracket - 1] == b'*' {
-                (
-                    bracket - 1,
-                    Tail {
-                        generic: None,
-                        pointer: true,
-                        count: Some(inside),
-                    },
-                )
-            } else {
-                (
-                    bracket,
-                    Tail {
-                        generic: None,
-                        pointer: false,
-                        count: Some(inside),
-                    },
-                )
-            }
+    let (plain_start, pointer, count) = if let Some(prefix) = name.strip_suffix(']')
+        && let Some(bracket) = prefix.find('[')
+    {
+        let inside = &prefix[bracket + 1..];
+        if bracket > 0 && name.as_bytes()[bracket - 1] == b'*' {
+            (bracket - 1, true, Some(inside))
         } else {
-            (
-                name.len(),
-                Tail {
-                    generic: None,
-                    pointer: false,
-                    count: None,
-                },
-            )
+            (bracket, false, Some(inside))
         }
     } else if name.ends_with('*') {
-        (
-            name.len() - 1,
-            Tail {
-                generic: None,
-                pointer: true,
-                count: None,
-            },
-        )
+        (name.len() - 1, true, None)
     } else {
-        (
-            name.len(),
-            Tail {
-                generic: None,
-                pointer: false,
-                count: None,
-            },
-        )
+        (name.len(), false, None)
+    };
+    let plain_tail = Tail {
+        generic: None,
+        pointer,
+        count,
     };
 
     match generic_match {

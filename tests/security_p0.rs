@@ -7,11 +7,10 @@ use dotadem::bits::BitReader;
 use dotadem::entities::MAX_ENTITIES;
 use dotadem::field_type::FieldType;
 use dotadem::message::demo::{ClassInfo, StringTablesSnapshot};
-use dotadem::message::net::{CreateStringTable, PacketEntities, Tick, UpdateStringTable};
+use dotadem::message::net::{PacketEntities, Tick, UpdateStringTable};
 use dotadem::string_tables::MAX_KEY_BYTES;
 use dotadem::{
-    Classes, Entities, EventKind, Fault, FieldOp, FieldPath, Limits, Message, Serializers,
-    StringTables,
+    Classes, Entities, EventKind, Fault, FieldPath, Limits, Message, Serializers, StringTables,
 };
 
 const THING: u32 = 0;
@@ -23,164 +22,21 @@ const MANA: &[u16] = &[1];
 const VALUES: &[u16] = &[2];
 const BLOB: &[u16] = &[3];
 
-#[derive(Default)]
-struct Layout {
-    symbols: Vec<&'static str>,
-    fields: Vec<Vec<u8>>,
-    serializers: Vec<Vec<u8>>,
-}
-
-impl Layout {
-    fn symbol(&mut self, text: &'static str) -> u64 {
-        let index = self.symbols.iter().position(|&known| known == text);
-        index.unwrap_or_else(|| {
-            self.symbols.push(text);
-            self.symbols.len() - 1
-        }) as u64
-    }
-
-    fn field(&mut self, var_type: &'static str, name: &'static str) -> usize {
-        let parts = vec![
-            field_varint(1, self.symbol(var_type)),
-            field_varint(2, self.symbol(name)),
-        ];
-        self.fields.push(message(&parts));
-        self.fields.len() - 1
-    }
-
-    fn serializer(&mut self, name: &'static str, fields: &[usize]) {
-        let mut parts = vec![field_varint(1, self.symbol(name)), field_varint(2, 0)];
-        parts.extend(fields.iter().map(|&index| field_varint(3, index as u64)));
-        self.serializers.push(message(&parts));
-    }
-
-    fn bytes(&self) -> Vec<u8> {
-        let mut parts = Vec::new();
-        parts.extend(self.serializers.iter().map(|bytes| field_bytes(1, bytes)));
-        parts.extend(
-            self.symbols
-                .iter()
-                .map(|text| field_bytes(2, text.as_bytes())),
-        );
-        parts.extend(self.fields.iter().map(|bytes| field_bytes(3, bytes)));
-        message(&parts)
-    }
-}
-
 fn layout() -> (Serializers, Classes) {
-    let mut layout = Layout::default();
-    let fields = [
-        layout.field("int32", "m_iHealth"),
-        layout.field("float32", "m_flMana"),
-        layout.field("CUtlVector< uint32 >", "m_vecValues"),
-        layout.field("CUtlBinaryBlock", "m_blob"),
-    ];
-    layout.serializer("CThing", &fields);
-    let serializers = Serializers::from_bytes(&layout.bytes()).unwrap();
-    let info = message(&[field_bytes(
-        1,
-        &message(&[field_varint(1, 0), field_bytes(2, b"CThing")]),
-    )]);
-    let classes = Classes::new(&serializers, &ClassInfo::decode(&info).unwrap(), 1).unwrap();
+    let mut b = SerializerBuilder::default();
+    b.serializer(
+        "CThing",
+        vec![
+            value("int32", "m_iHealth"),
+            value("float32", "m_flMana"),
+            value("CUtlVector< uint32 >", "m_vecValues"),
+            value("CUtlBinaryBlock", "m_blob"),
+        ],
+    );
+    let serializers = b.build();
+    let classes = classes_for(&serializers, &[(0, "CThing")]);
     assert_eq!(classes.id_bits(), ID_BITS);
     (serializers, classes)
-}
-
-#[derive(Clone, Copy)]
-enum Val<'a> {
-    Signed(i32),
-    Unsigned(u32),
-    Float(f32),
-    Blob(&'a [u8]),
-}
-
-fn count(writer: &mut BitWriter, value: u32) {
-    let widths = [2, 4, 10, 17, 31];
-    let class = widths
-        .iter()
-        .position(|&width| u64::from(value) < 1 << width)
-        .unwrap();
-    for _ in 0..class {
-        writer.bits(0, 1);
-    }
-    if class < 4 {
-        writer.bits(1, 1);
-    }
-    writer.bits(value, widths[class]);
-}
-
-fn op(writer: &mut BitWriter, op: FieldOp) {
-    let (code, length) = op.code();
-    for bit in 0..length {
-        writer.bits(((code >> bit) & 1) as u32, 1);
-    }
-}
-
-fn write_paths(writer: &mut BitWriter, paths: &[&[u16]]) {
-    let mut previous: Vec<i64> = vec![-1];
-    for path in paths {
-        let path: Vec<i64> = path.iter().map(|&c| i64::from(c)).collect();
-        let zigzag = |delta: i64| ((delta << 1) ^ (delta >> 63)) as u32;
-        if path.len() <= previous.len() {
-            op(writer, FieldOp::PopNAndNonTopographical);
-            count(writer, (previous.len() - path.len()) as u32);
-            for level in 0..path.len() {
-                let delta = path[level] - previous[level];
-                if delta == 0 {
-                    writer.bits(0, 1);
-                } else {
-                    writer.bits(1, 1).varint32(zigzag(delta));
-                }
-            }
-        } else {
-            op(writer, FieldOp::PushNAndNonTopographical);
-            for level in 0..previous.len() {
-                let delta = path[level] - previous[level];
-                if delta == 0 {
-                    writer.bits(0, 1);
-                } else {
-                    writer.bits(1, 1).varint32(zigzag(delta - 1));
-                }
-            }
-            writer.ubitvar((path.len() - previous.len()) as u32);
-            for &component in &path[previous.len()..] {
-                count(writer, component as u32);
-            }
-        }
-        previous = path;
-    }
-    op(writer, FieldOp::FieldPathEncodeFinish);
-}
-
-fn write_value(writer: &mut BitWriter, value: Val<'_>) {
-    match value {
-        Val::Signed(n) => {
-            writer.varint32(((n << 1) ^ (n >> 31)) as u32);
-        }
-        Val::Unsigned(n) => {
-            writer.varint32(n);
-        }
-        Val::Float(n) => {
-            writer.bits(n.to_bits(), 32);
-        }
-        Val::Blob(bytes) => {
-            writer.varint32(bytes.len() as u32).bytes(bytes);
-        }
-    }
-}
-
-fn write_update(writer: &mut BitWriter, entries: &[(&[u16], Val<'_>)]) {
-    let paths: Vec<&[u16]> = entries.iter().map(|&(p, _)| p).collect();
-    write_paths(writer, &paths);
-    for &(_, val) in entries {
-        write_value(writer, val);
-    }
-}
-
-fn update_bytes(entries: &[(&[u16], Val<'_>)]) -> Vec<u8> {
-    let mut writer = BitWriter::default();
-    write_update(&mut writer, entries);
-    writer.finish()
 }
 
 #[derive(Clone, Copy)]
@@ -196,31 +52,30 @@ enum Entry<'a> {
 }
 
 fn entity_data(entries: &[(u32, Entry<'_>)]) -> Vec<u8> {
-    let mut writer = BitWriter::default();
-    let mut previous: i64 = -1;
-    for &(index, entry) in entries {
-        writer.ubitvar((i64::from(index) - previous - 1) as u32);
-        previous = i64::from(index);
-        match entry {
-            Entry::Create {
-                class,
-                serial,
-                values,
-            } => {
-                writer
-                    .bits(2, 2)
-                    .bits(class, ID_BITS)
-                    .bits(serial, SERIAL_BITS)
-                    .varint32(0);
-                write_update(&mut writer, values);
-            }
-            Entry::Update { values } => {
-                writer.bits(0, 2);
-                write_update(&mut writer, values);
-            }
-        }
-    }
-    writer.finish()
+    let converted: Vec<(u32, EntityEntry<'_>)> = entries
+        .iter()
+        .map(|&(index, entry)| {
+            (
+                index,
+                match entry {
+                    Entry::Create {
+                        class,
+                        serial,
+                        values,
+                    } => EntityEntry::Create {
+                        class,
+                        serial,
+                        values,
+                    },
+                    Entry::Update { values } => EntityEntry::Update {
+                        visibility: 0,
+                        values,
+                    },
+                },
+            )
+        })
+        .collect();
+    encode_entity_data(&converted, &[], ID_BITS, 0, false)
 }
 
 fn packet_bytes(delta_from: Option<i32>, entries: &[(u32, Entry<'_>)]) -> Vec<u8> {
@@ -266,29 +121,8 @@ fn apply(world: &mut World, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn create_baseline_table(tables: &mut StringTables, entries: &[(u32, Vec<u8>)]) {
-    let mut writer = BitWriter::default();
-    for (class_id, value) in entries {
-        let key = class_id.to_string();
-        writer
-            .bits(1, 1)
-            .bits(1, 1)
-            .bits(0, 1)
-            .bytes(key.as_bytes())
-            .bits(0, 8)
-            .bits(1, 1)
-            .ubitvar(value.len() as u32)
-            .bytes(value);
-    }
-    let data = writer.finish();
-    let bytes = message(&[
-        field_bytes(1, b"instancebaseline"),
-        field_varint(2, entries.len() as u64),
-        field_bytes(7, &data),
-        field_varint(10, 1),
-    ]);
-    let create = CreateStringTable::decode(&bytes).unwrap();
-    tables.create(&create, |_, _| {}).unwrap();
+fn create_baseline(tables: &mut StringTables, entries: &[(u32, Vec<u8>)]) {
+    create_baseline_table(tables, entries, true);
 }
 
 fn fp(components: &[u16]) -> FieldPath {
@@ -302,7 +136,7 @@ fn p0_1_blob_baseline_amplification_is_bounded() {
     let mut world = world_with_limits(Limits::DEFAULT);
     // ~1 MiB blob in class baseline (fits MAX_STRING_TABLE_VALUE_BYTES with field-path header).
     let blob = vec![0xABu8; (1 << 20) - 64];
-    create_baseline_table(
+    create_baseline(
         &mut world.tables,
         &[(THING, update_bytes(&[(BLOB, Val::Blob(&blob))]))],
     );
@@ -625,7 +459,7 @@ fn p0_3_clear_all_string_tables_invalidates_cached_baselines() {
         ..Limits::DEFAULT
     };
     let mut world = world_with_limits(limits);
-    create_baseline_table(
+    create_baseline(
         &mut world.tables,
         &[(THING, update_bytes(&[(HEALTH, Val::Signed(10))]))],
     );
@@ -755,7 +589,7 @@ fn p0_4_merge_snapshot_enforces_key_and_value_limits() {
         ..Limits::DEFAULT
     };
     let mut tables = StringTables::new(limits);
-    create_baseline_table(&mut tables, &[]);
+    create_baseline(&mut tables, &[]);
 
     // Oversized key (> MAX_KEY_BYTES)
     let big_key = vec![b'k'; MAX_KEY_BYTES + 1];
@@ -841,7 +675,7 @@ fn critical_1_class_baseline_revision_invalidation_and_empty_clears_slot() {
         ..Limits::DEFAULT
     };
     let mut world = world_with_limits(limits);
-    create_baseline_table(
+    create_baseline(
         &mut world.tables,
         &[(THING, update_bytes(&[(HEALTH, Val::Signed(10))]))],
     );
@@ -947,70 +781,13 @@ fn critical_1_class_baseline_revision_invalidation_and_empty_clears_slot() {
 
 #[test]
 fn high_2_changed_paths_and_alternate_baselines_are_bounded() {
-    // 1. Entities::changed is bounded by max_entity_bytes.
-    let limits = Limits {
-        max_entity_bytes: 160,
-        ..Limits::DEFAULT
-    };
-    let mut world = world_with_limits(limits);
-    apply(
-        &mut world,
-        &packet_bytes(
-            None,
-            &[(
-                0,
-                Entry::Create {
-                    class: THING,
-                    serial: 1,
-                    values: &[(HEALTH, Val::Signed(1))],
-                },
-            )],
-        ),
-    )
-    .unwrap();
-    // Create a second entity with enough updates in one packet so `changed` exceeds 160 bytes.
-    // Each FieldPath is 16 bytes -> 11 paths = 176 bytes > 160.
-    let mut updates = Vec::new();
-    for i in 1..=12u32 {
-        updates.push((
-            i,
-            Entry::Create {
-                class: THING,
-                serial: 1,
-                values: &[(HEALTH, Val::Signed(1))],
-            },
-        ));
-    }
-    // Use a larger budget to create, or test directly with 2 entities and 11-byte limit:
-    drop(updates);
-    let tiny_limits = Limits {
-        max_entity_bytes: std::mem::size_of::<FieldPath>() * 2 + 64,
-        ..Limits::DEFAULT
-    };
-    let mut tiny = world_with_limits(tiny_limits);
-    // Entity 0 with 1 value (key+Value = 40 bytes).
-    apply(
-        &mut tiny,
-        &packet_bytes(
-            None,
-            &[(
-                0,
-                Entry::Create {
-                    class: THING,
-                    serial: 1,
-                    values: &[(HEALTH, Val::Signed(1))],
-                },
-            )],
-        ),
-    )
-    .unwrap();
-    // Now set max_entity_bytes to just below size_of::<FieldPath>() so even 1 changed path fails.
-    let mut tiny2 = world_with_limits(Limits {
+    // 1. Entities::changed is bounded by max_entity_bytes (just below size_of::<FieldPath>()).
+    let mut tiny = world_with_limits(Limits {
         max_entity_bytes: std::mem::size_of::<FieldPath>() - 1,
         ..Limits::DEFAULT
     });
     apply(
-        &mut tiny2,
+        &mut tiny,
         &packet_bytes(
             None,
             &[(
@@ -1025,7 +802,7 @@ fn high_2_changed_paths_and_alternate_baselines_are_bounded() {
     )
     .unwrap();
     let err = apply(
-        &mut tiny2,
+        &mut tiny,
         &packet_bytes(
             None,
             &[(
@@ -1040,6 +817,7 @@ fn high_2_changed_paths_and_alternate_baselines_are_bounded() {
     assert!(err.contains("bytes"), "expected TooManyBytes, got: {err}");
 
     // 2. Body::alternate_baselines > MAX_ENTITIES is rejected.
+    let mut world = world_with_limits(Limits::DEFAULT);
     let alt_entry = message(&[field_varint(1, 0), field_varint(2, 0)]);
     let mut parts = vec![field_varint(2, 0), field_bytes(7, &[])];
     for _ in 0..=MAX_ENTITIES {
@@ -1056,37 +834,15 @@ fn high_2_changed_paths_and_alternate_baselines_are_bounded() {
 #[test]
 fn high_3_non_ascending_child_drop_after_vector_length_is_not_lost() {
     // Build a serializer with a vector of structs `CWrap { m_pInner: CInner* }` where `CInner { m_val: int32 }`.
-    let mut l = Layout::default();
-    let val = l.field("int32", "m_val");
-    l.serializer("CInner", &[val]);
-    let ptr_field = {
-        let parts = vec![
-            field_varint(1, l.symbol("CInner*")),
-            field_varint(2, l.symbol("m_pInner")),
-            field_varint(7, l.symbol("CInner")),
-            field_varint(8, 0),
-        ];
-        l.fields.push(message(&parts));
-        l.fields.len() - 1
-    };
-    l.serializer("CWrap", &[ptr_field]);
-    let vec_field = {
-        let parts = vec![
-            field_varint(1, l.symbol("CUtlVector< CWrap >")),
-            field_varint(2, l.symbol("m_vecWraps")),
-            field_varint(7, l.symbol("CWrap")),
-            field_varint(8, 0),
-        ];
-        l.fields.push(message(&parts));
-        l.fields.len() - 1
-    };
-    l.serializer("COuter", &[vec_field]);
-    let serializers = Serializers::from_bytes(&l.bytes()).unwrap();
-    let info = message(&[field_bytes(
-        1,
-        &message(&[field_varint(1, 0), field_bytes(2, b"COuter")]),
-    )]);
-    let classes = Classes::new(&serializers, &ClassInfo::decode(&info).unwrap(), 1).unwrap();
+    let mut b = SerializerBuilder::default();
+    b.serializer("CInner", vec![value("int32", "m_val")]);
+    b.serializer("CWrap", vec![naming("CInner*", "m_pInner", "CInner")]);
+    b.serializer(
+        "COuter",
+        vec![naming("CUtlVector< CWrap >", "m_vecWraps", "CWrap")],
+    );
+    let serializers = b.build();
+    let classes = classes_for(&serializers, &[(0, "COuter")]);
     let mut entities = Entities::new(serializers, classes);
     let tables = StringTables::default();
 
@@ -1096,16 +852,13 @@ fn high_3_non_ascending_child_drop_after_vector_length_is_not_lost() {
         .bits(2, 2)
         .bits(0, 1)
         .bits(1, SERIAL_BITS)
-        .varint32(0);
-    write_paths(
-        &mut w,
-        &[&[0], &[0, 0, 0], &[0, 0, 0, 0], &[0, 2, 0], &[0, 2, 0, 0]],
-    );
-    w.varint32(3); // vector len = 3
-    w.bits(1, 1); // [0, 0, 0] pointer = true
-    w.varint32(20); // [0, 0, 0, 0] = 10 (zigzag 20)
-    w.bits(1, 1); // [0, 2, 0] pointer = true
-    w.varint32(40); // [0, 2, 0, 0] = 20 (zigzag 40)
+        .varint32(0)
+        .write_paths(&[&[0], &[0, 0, 0], &[0, 0, 0, 0], &[0, 2, 0], &[0, 2, 0, 0]])
+        .varint32(3) // vector len = 3
+        .bits(1, 1) // [0, 0, 0] pointer = true
+        .varint32(20) // [0, 0, 0, 0] = 10 (zigzag 20)
+        .bits(1, 1) // [0, 2, 0] pointer = true
+        .varint32(40); // [0, 2, 0, 0] = 20 (zigzag 40)
     let create_pkt = message(&[field_varint(2, 1), field_bytes(7, &w.finish())]);
     entities
         .apply(&PacketEntities::decode(&create_pkt).unwrap(), &tables)
@@ -1116,10 +869,11 @@ fn high_3_non_ascending_child_drop_after_vector_length_is_not_lost() {
     // Update: set vector length to 2 (drops [0, 2..]) AND clear pointer [0, 0, 0] (drops [0, 0, 0..]).
     // [0, 2..] is queued BEFORE [0, 0, 0..], so the second drop range precedes the first!
     let mut w2 = BitWriter::default();
-    w2.ubitvar(0).bits(0, 2);
-    write_paths(&mut w2, &[&[0], &[0, 0, 0]]);
-    w2.varint32(2); // vector len = 2 (drops [0, 2, 0] and [0, 2, 0, 0])
-    w2.bits(0, 1); // [0, 0, 0] pointer = false (drops [0, 0, 0] and [0, 0, 0, 0])
+    w2.ubitvar(0)
+        .bits(0, 2)
+        .write_paths(&[&[0], &[0, 0, 0]])
+        .varint32(2) // vector len = 2 (drops [0, 2, 0] and [0, 2, 0, 0])
+        .bits(0, 1); // [0, 0, 0] pointer = false (drops [0, 0, 0] and [0, 0, 0, 0])
     let update_pkt = message(&[field_varint(2, 1), field_bytes(7, &w2.finish())]);
     entities
         .apply(&PacketEntities::decode(&update_pkt).unwrap(), &tables)
@@ -1140,7 +894,7 @@ fn medium_5_update_only_packet_after_clear_reclaims_baseline_budget() {
         ..Limits::DEFAULT
     };
     let mut world = world_with_limits(limits);
-    create_baseline_table(
+    create_baseline(
         &mut world.tables,
         &[(THING, update_bytes(&[(HEALTH, Val::Signed(10))]))],
     );
@@ -1183,31 +937,18 @@ fn medium_5_update_only_packet_after_clear_reclaims_baseline_budget() {
 fn medium_6_recreate_polymorphic_leaf_to_non_leaf_emits_change() {
     // Alternative 0 (`CAltLeaf`): field 0 is `uint32` (leaf Value).
     // Alternative 1 (`CAltVec`): field 0 is `CUtlVector< uint32 >` (non-leaf Vector, also stores Value::U32(0)!).
-    let mut l = Layout::default();
-    let f_leaf = l.field("uint32", "m_leaf");
-    l.serializer("CAltLeaf", &[f_leaf]);
-    let f_vec = l.field("CUtlVector< uint32 >", "m_vec");
-    l.serializer("CAltVec", &[f_vec]);
-    let poly_field = {
-        let alt0 = l.symbol("CAltLeaf");
-        let alt1 = message(&[field_varint(1, l.symbol("CAltVec")), field_varint(2, 0)]);
-        let parts = vec![
-            field_varint(1, l.symbol("CAltBase*")),
-            field_varint(2, l.symbol("m_poly")),
-            field_varint(7, alt0),
-            field_varint(8, 0),
-            field_bytes(11, &alt1),
-        ];
-        l.fields.push(message(&parts));
-        l.fields.len() - 1
-    };
-    l.serializer("CHolder", &[poly_field]);
-    let serializers = Serializers::from_bytes(&l.bytes()).unwrap();
-    let info = message(&[field_bytes(
-        1,
-        &message(&[field_varint(1, 0), field_bytes(2, b"CHolder")]),
-    )]);
-    let classes = Classes::new(&serializers, &ClassInfo::decode(&info).unwrap(), 1).unwrap();
+    let mut b = SerializerBuilder::default();
+    b.serializer("CAltLeaf", vec![value("uint32", "m_leaf")]);
+    b.serializer("CAltVec", vec![value("CUtlVector< uint32 >", "m_vec")]);
+    b.serializer(
+        "CHolder",
+        vec![Spec {
+            alternatives: vec![("CAltVec", 0)],
+            ..naming("CAltBase*", "m_poly", "CAltLeaf")
+        }],
+    );
+    let serializers = b.build();
+    let classes = classes_for(&serializers, &[(0, "CHolder")]);
     let mut entities = Entities::new(serializers, classes);
     let tables = StringTables::default();
 
@@ -1217,10 +958,11 @@ fn medium_6_recreate_polymorphic_leaf_to_non_leaf_emits_change() {
         .bits(2, 2)
         .bits(0, 1)
         .bits(1, SERIAL_BITS)
-        .varint32(0);
-    write_paths(&mut w1, &[&[0], &[0, 0]]);
-    w1.bits(1, 1).ubitvar(0); // alt 0
-    w1.varint32(1); // leaf = 1
+        .varint32(0)
+        .write_paths(&[&[0], &[0, 0]])
+        .bits(1, 1)
+        .ubitvar(0) // alt 0
+        .varint32(1); // leaf = 1
     let pkt1 = message(&[field_varint(2, 1), field_bytes(7, &w1.finish())]);
     entities
         .apply(&PacketEntities::decode(&pkt1).unwrap(), &tables)
@@ -1233,10 +975,11 @@ fn medium_6_recreate_polymorphic_leaf_to_non_leaf_emits_change() {
         .bits(2, 2)
         .bits(0, 1)
         .bits(1, SERIAL_BITS)
-        .varint32(0);
-    write_paths(&mut w2, &[&[0], &[0, 0]]);
-    w2.bits(1, 1).ubitvar(1); // alt 1
-    w2.varint32(1); // vector len = 1 (stored as Value::U32(1))
+        .varint32(0)
+        .write_paths(&[&[0], &[0, 0]])
+        .bits(1, 1)
+        .ubitvar(1) // alt 1
+        .varint32(1); // vector len = 1 (stored as Value::U32(1))
     let pkt2 = message(&[field_varint(2, 1), field_bytes(7, &w2.finish())]);
     entities
         .apply(&PacketEntities::decode(&pkt2).unwrap(), &tables)
@@ -1249,4 +992,237 @@ fn medium_6_recreate_polymorphic_leaf_to_non_leaf_emits_change() {
         .map(|e| entities.changed_paths(e).to_vec())
         .collect();
     assert_eq!(updated, vec![vec![fp(&[0, 0])]]);
+}
+
+#[test]
+fn failed_packet_does_not_leak_alternate_baselines() {
+    let mut world = world_with_limits(Limits::DEFAULT);
+    create_baseline(
+        &mut world.tables,
+        &[
+            (THING, update_bytes(&[(HEALTH, Val::Signed(10))])),
+            (99, update_bytes(&[(HEALTH, Val::Signed(999))])),
+        ],
+    );
+    // Packet sets alternate_baseline[0] = entry 1 (HEALTH=999), then fails on truncated entity_data.
+    let alt = message(&[field_varint(1, 0), field_varint(2, 1)]);
+    let bad_pkt = message(&[
+        field_varint(2, 1),
+        field_bytes(7, &[]),
+        field_bytes(15, &alt),
+    ]);
+    assert!(apply(&mut world, &bad_pkt).is_err());
+
+    // A subsequent valid create of entity 0 must still use class baseline (HEALTH=10), not leaked 999.
+    apply(
+        &mut world,
+        &packet_bytes(
+            None,
+            &[(
+                0,
+                Entry::Create {
+                    class: THING,
+                    serial: 1,
+                    values: &[],
+                },
+            )],
+        ),
+    )
+    .unwrap();
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(10));
+}
+
+#[test]
+fn alternate_baseline_lifecycle_across_clear_and_slot_replacement() {
+    let mut world = world_with_limits(Limits::DEFAULT);
+    // Entry 0: class THING (HEALTH=10); Entry 1: alternate (HEALTH=99).
+    create_baseline(
+        &mut world.tables,
+        &[
+            (THING, update_bytes(&[(HEALTH, Val::Signed(10))])),
+            (99, update_bytes(&[(HEALTH, Val::Signed(99))])),
+        ],
+    );
+    let pkt_with_alt = |entries: &[(u32, Entry<'_>)], alt_entry: u64| {
+        let data = entity_data(entries);
+        let alt = message(&[field_varint(1, 0), field_varint(2, alt_entry)]);
+        message(&[
+            field_varint(2, entries.len() as u64),
+            field_bytes(7, &data),
+            field_bytes(15, &alt),
+        ])
+    };
+    let create = |serial| {
+        (
+            0,
+            Entry::Create {
+                class: THING,
+                serial,
+                values: &[],
+            },
+        )
+    };
+
+    // Create entity 0 (serial 1) with alternate baseline entry 1 -> HEALTH=99.
+    apply(&mut world, &pkt_with_alt(&[create(1)], 1)).unwrap();
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(99));
+
+    // (1a) ClearAllStringTables + repopulate with different entry 1 -> Recreate (serial 1)
+    // must NOT reuse stale alternate entry 1 from the old generation; falls back to class (HEALTH=20).
+    world.tables.clear();
+    create_baseline(
+        &mut world.tables,
+        &[
+            (THING, update_bytes(&[(HEALTH, Val::Signed(20))])),
+            (99, update_bytes(&[(HEALTH, Val::Signed(777))])),
+        ],
+    );
+    apply(&mut world, &packet_bytes(None, &[create(1)])).unwrap();
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(20));
+
+    // (1b) Replace occupied slot (serial 2, same==false) WITH alternate entry 1 (HEALTH=777):
+    // Delete(old) must not wipe the new entity's alternate_baseline, so a later Recreate keeps 777.
+    apply(&mut world, &pkt_with_alt(&[create(2)], 1)).unwrap();
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(777));
+    apply(&mut world, &packet_bytes(None, &[create(2)])).unwrap();
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(777));
+
+    // (1c) Replace occupied slot (serial 3, same==false) WITHOUT alternate_baseline:
+    // must NOT inherit the dead entity's alternate_baseline (777); must use class baseline (20).
+    apply(&mut world, &packet_bytes(None, &[create(3)])).unwrap();
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(20));
+}
+
+#[test]
+fn failed_packets_are_transactional_for_updates_baselines_and_deferred() {
+    // (2a) Valid Update on entity 0 + failing entry 1 leaves entity 0 and budget untouched.
+    let mut world = world_with_limits(Limits {
+        max_entity_values: 2,
+        ..Limits::DEFAULT
+    });
+    apply(
+        &mut world,
+        &packet_bytes(
+            None,
+            &[(
+                0,
+                Entry::Create {
+                    class: THING,
+                    serial: 1,
+                    values: &[(HEALTH, Val::Signed(10))],
+                },
+            )],
+        ),
+    )
+    .unwrap();
+    // Update entity 0 (adds MANA=5.0, consuming 2nd value slot) then fail on MissingEntity at slot 1.
+    let err = apply(
+        &mut world,
+        &packet_bytes(
+            None,
+            &[
+                (
+                    0,
+                    Entry::Update {
+                        values: &[(HEALTH, Val::Signed(99)), (MANA, Val::Float(5.0))],
+                    },
+                ),
+                (1, Entry::Update { values: &[] }),
+            ],
+        ),
+    )
+    .unwrap_err();
+    assert!(err.contains("does not exist"), "{err}");
+    let e0 = world.entities.get(0).unwrap();
+    assert_eq!(e0.i32(&fp(HEALTH)), Some(10));
+    assert_eq!(e0.get(&fp(MANA)), None);
+    // Budget reservation from the rolled-back MANA insert was released, so a valid update fits.
+    apply(
+        &mut world,
+        &packet_bytes(
+            None,
+            &[(
+                0,
+                Entry::Update {
+                    values: &[(MANA, Val::Float(2.0))],
+                },
+            )],
+        ),
+    )
+    .unwrap();
+    assert_eq!(world.entities.get(0).unwrap().f32(&fp(MANA)), Some(2.0));
+
+    // (2b) Failing update_baseline clone on entity 1 must not commit entity 0 from the same packet.
+    let mut b_world = world_with_limits(Limits {
+        max_entity_values: 2,
+        ..Limits::DEFAULT
+    });
+    let data = entity_data(&[
+        (
+            0,
+            Entry::Create {
+                class: THING,
+                serial: 1,
+                values: &[(HEALTH, Val::Signed(1))],
+            },
+        ),
+        (
+            1,
+            Entry::Create {
+                class: THING,
+                serial: 1,
+                values: &[(HEALTH, Val::Signed(2))],
+            },
+        ),
+    ]);
+    // update_baseline = true needs 4 values total (2 states + 2 baseline copies) > limit 2.
+    let pkt = message(&[
+        field_varint(2, 2),
+        field_varint(4, 1),
+        field_bytes(7, &data),
+    ]);
+    assert!(apply(&mut b_world, &pkt).is_err());
+    assert!(b_world.entities.get(0).is_none());
+    assert!(b_world.entities.get(1).is_none());
+
+    // (2c) Malformed non-delta packet must NOT clear queued deferred deltas.
+    let mut d_world = world_with_limits(Limits::DEFAULT);
+    set_tick(&mut d_world, 1);
+    apply(
+        &mut d_world,
+        &packet_bytes(
+            None,
+            &[(
+                0,
+                Entry::Create {
+                    class: THING,
+                    serial: 1,
+                    values: &[(HEALTH, Val::Signed(1))],
+                },
+            )],
+        ),
+    )
+    .unwrap();
+    // Defer a delta from tick 5 that sets HEALTH = 42.
+    set_tick(&mut d_world, 6);
+    apply(
+        &mut d_world,
+        &packet_bytes(
+            Some(5),
+            &[(
+                0,
+                Entry::Update {
+                    values: &[(HEALTH, Val::Signed(42))],
+                },
+            )],
+        ),
+    )
+    .unwrap();
+    // Send a malformed non-delta full packet (updated_entries=1, empty entity_data) -> fails.
+    let bad_full = message(&[field_varint(2, 1), field_bytes(7, &[])]);
+    assert!(apply(&mut d_world, &bad_full).is_err());
+    // Now advance entities_tick to 5 via a valid delta -> deferred tick-6 delta must still drain!
+    set_tick(&mut d_world, 5);
+    apply(&mut d_world, &packet_bytes(Some(1), &[])).unwrap();
+    assert_eq!(d_world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(42));
 }

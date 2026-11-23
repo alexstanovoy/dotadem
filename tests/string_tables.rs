@@ -125,10 +125,6 @@ fn create_message(name: &str, count: u64, data: &[u8], packing: Packing) -> Vec<
     message(&fields)
 }
 
-fn text(number: u32, value: &str) -> Vec<u8> {
-    field_bytes(number, value.as_bytes())
-}
-
 fn update_message(id: u64, count: u64, data: &[u8]) -> Vec<u8> {
     message(&[
         field_varint(1, id),

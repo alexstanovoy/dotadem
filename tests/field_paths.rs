@@ -58,27 +58,12 @@ struct Ops(BitWriter);
 
 impl Ops {
     fn op(&mut self, op: FieldOp) -> &mut Self {
-        let (code, length) = op.code();
-        for bit in 0..length {
-            self.0.bits(((code >> bit) & 1) as u32, 1);
-        }
+        self.0.field_op(op);
         self
     }
 
-    /// A count of the compact kind: leading zero flags choose 2, 4, 10, 17 or 31 bits.
     fn count(&mut self, value: u32) -> &mut Self {
-        let widths = [2, 4, 10, 17, 31];
-        let class = widths
-            .iter()
-            .position(|&width| u64::from(value) < 1 << width)
-            .expect("a count fits 31 bits");
-        for _ in 0..class {
-            self.0.bits(0, 1);
-        }
-        if class < 4 {
-            self.0.bits(1, 1);
-        }
-        self.0.bits(value, widths[class]);
+        self.0.path_count(value);
         self
     }
 
@@ -92,9 +77,8 @@ impl Ops {
         self
     }
 
-    /// A zigzag varint.
     fn signed(&mut self, value: i32) -> &mut Self {
-        self.0.varint32(((value << 1) ^ (value >> 31)) as u32);
+        self.0.signed_varint32(value);
         self
     }
 

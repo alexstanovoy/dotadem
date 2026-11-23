@@ -73,6 +73,17 @@ impl<'a> Fields<'a> {
         self.cursor.pos()
     }
 
+    /// The next field paired with its starting byte offset, or the offset and fault on error.
+    pub(crate) fn next_with_offset(
+        &mut self,
+    ) -> Option<Result<(usize, Field<'a>), (usize, Fault)>> {
+        let offset = self.offset();
+        Some(match self.next()? {
+            Ok(field) => Ok((offset, field)),
+            Err(fault) => Err((offset, fault)),
+        })
+    }
+
     fn read(&mut self) -> Result<Option<Field<'a>>, Fault> {
         // A group's fields are skipped, so more than one tag may be read for one field.
         loop {
@@ -177,22 +188,17 @@ impl<'a> Iterator for Fields<'a> {
 pub fn bytes_field(message: &[u8], number: u32) -> Result<Option<&[u8]>, (usize, Fault)> {
     let mut fields = Fields::new(message);
     let mut found = None;
-    loop {
-        let offset = fields.offset();
-        let Some(next) = fields.next() else {
-            return Ok(found);
-        };
-        let field = next.map_err(|fault| (offset, fault))?;
+    while let Some(next) = fields.next_with_offset() {
+        let (offset, field) = next?;
         if field.number != number {
             continue;
         }
         match field.value {
             Value::Bytes(bytes) => found = Some(bytes),
-            Value::Varint(_) => return Err((offset, unexpected(number, VARINT))),
-            Value::Fixed64(_) => return Err((offset, unexpected(number, FIXED64))),
-            Value::Fixed32(_) => return Err((offset, unexpected(number, FIXED32))),
+            other => return Err((offset, unexpected(number, other.wire_type()))),
         }
     }
+    Ok(found)
 }
 
 fn unexpected(field: u32, found: u8) -> Fault {

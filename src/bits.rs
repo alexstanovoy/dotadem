@@ -47,17 +47,9 @@ impl<'a> BitReader<'a> {
             "read_bits reads at most 32 bits, asked for {count}"
         );
         self.check("bits", u64::from(count))?;
-        // `position < data.len() * 8`, or `count == 0` and the loop below may find no byte.
-        let byte = (self.position / 8) as usize;
-        let shift = self.position % 8;
-        let mut word = 0u64;
-        for (index, &next) in self.data.iter().skip(byte).take(5).enumerate() {
-            word |= u64::from(next) << (8 * index);
-        }
-        // 32 bits starting up to 7 bits into a byte span 5 bytes.
-        let value = (word >> shift) & ((1u64 << count) - 1);
+        let value = self.peek_unchecked(count);
         self.position += u64::from(count);
-        Ok(value as u32)
+        Ok(value)
     }
 
     /// Reads one bit.
@@ -81,12 +73,18 @@ impl<'a> BitReader<'a> {
             count <= 32,
             "peek_bits reads at most 32 bits, asked for {count}"
         );
+        self.peek_unchecked(count)
+    }
+
+    /// Reads up to 32 bits starting at `self.position` without advancing; past-end bits are zero.
+    fn peek_unchecked(&self, count: u32) -> u32 {
         let byte = (self.position / 8) as usize;
         let shift = self.position % 8;
         let mut word = 0u64;
         for (index, &next) in self.data.iter().skip(byte).take(5).enumerate() {
             word |= u64::from(next) << (8 * index);
         }
+        // 32 bits starting up to 7 bits into a byte span 5 bytes.
         ((word >> shift) & ((1u64 << count) - 1)) as u32
     }
 

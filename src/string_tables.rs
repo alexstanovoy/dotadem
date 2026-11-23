@@ -497,12 +497,12 @@ impl StringTables {
             if seen < existing {
                 store.check_key(seen, Some(key)).map_err(fail)?;
                 if let Some(data) = item.data {
-                    store.replace_slice(seen, Some(data)).map_err(fail)?;
+                    store.replace(seen, Some(data)).map_err(fail)?;
                 }
             } else {
                 // A new entry of a snapshot always has a value, empty when the item has none.
                 store
-                    .add_slice(key, Some(item.data.unwrap_or_default()))
+                    .add(key, Some(item.data.unwrap_or_default()))
                     .map_err(fail)?;
             }
             seen += 1;
@@ -597,19 +597,7 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
-    fn replace(&mut self, index: usize, value: Option<Box<[u8]>>) -> Result<(), Fault> {
-        let length = |value: &Option<Box<[u8]>>| value.as_ref().map_or(0, |value| value.len());
-        let stored = &self.table.entries[index];
-        let (released, added) = (length(&stored.value), length(&value));
-        self.charge(released, added)?;
-        let revision = self.next_revision();
-        let entry = &mut self.table.entries[index];
-        entry.value = value;
-        entry.revision = revision;
-        Ok(())
-    }
-
-    fn replace_slice(&mut self, index: usize, value: Option<&[u8]>) -> Result<(), Fault> {
+    fn replace(&mut self, index: usize, value: Option<&[u8]>) -> Result<(), Fault> {
         let released = self.table.entries[index]
             .value
             .as_ref()
@@ -623,37 +611,7 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
-    fn add(&mut self, key: &[u8], value: Option<Box<[u8]>>) -> Result<(), Fault> {
-        let index = self.table.entries.len();
-        if index >= self.limits.max_string_table_entries {
-            return Err(Fault::StringTableLimit {
-                what: "entries in a table",
-                limit: self.limits.max_string_table_entries as u64,
-            });
-        }
-        let cost = ENTRY_OVERHEAD_BYTES
-            .checked_add(key.len())
-            .and_then(|n| n.checked_add(value.as_ref().map_or(0, |v| v.len())))
-            .ok_or(Fault::StringTableLimit {
-                what: "bytes in all string tables",
-                limit: self.limits.max_string_tables_bytes as u64,
-            })?;
-        self.charge(0, cost)?;
-        let revision = self.next_revision();
-        let stored = Stored {
-            key: key.into(),
-            value,
-            revision,
-        };
-        self.table
-            .first_index_of
-            .entry(stored.key.clone())
-            .or_insert(index);
-        self.table.entries.push(stored);
-        Ok(())
-    }
-
-    fn add_slice(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), Fault> {
+    fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), Fault> {
         let index = self.table.entries.len();
         if index >= self.limits.max_string_table_entries {
             return Err(Fault::StringTableLimit {
@@ -714,7 +672,8 @@ impl<'d> EntryDecoder<'d> {
             i64::from(self.reader.read_varint32()?) + 2
         };
         let has_key = self.read_key(store.table, entry)?;
-        let value = self.read_value(store)?;
+        let has_value = self.read_value(store)?;
+        let value = has_value.then_some(self.value.as_slice());
         let entries = store.table.entries.len();
         let index = usize::try_from(self.index).unwrap_or(usize::MAX);
         if index < entries {
@@ -769,10 +728,10 @@ impl<'d> EntryDecoder<'d> {
         Ok(true)
     }
 
-    /// Reads the value if the entry has one.
-    fn read_value(&mut self, store: &Store<'_>) -> Result<Option<Box<[u8]>>, Fault> {
+    /// Reads the value into `self.value`; gives whether the entry has one.
+    fn read_value(&mut self, store: &Store<'_>) -> Result<bool, Fault> {
         if self.reader.read_bits(1)? == 0 {
-            return Ok(None);
+            return Ok(false);
         }
         let table = &store.table;
         let mut compressed = false;
@@ -799,8 +758,8 @@ impl<'d> EntryDecoder<'d> {
         self.value.clear();
         self.reader.read_bits_into(bits, &mut self.value)?;
         if compressed {
-            return Ok(Some(snappy::decompress(&self.value, limit)?.into()));
+            self.value = snappy::decompress(&self.value, limit)?;
         }
-        Ok(Some(self.value.as_slice().into()))
+        Ok(true)
     }
 }

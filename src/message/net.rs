@@ -157,12 +157,21 @@ messages! { NET_MESSAGES in "netmessages.proto";
 }
 
 messages! { GAME_EVENTS in "gameevents.proto";
-    /// A game event's description in the list; its keys are not decoded yet.
+    /// A key definition inside a game event descriptor.
+    GameEventDescriptorKey = "CMsgSource1LegacyGameEventList.key_t" {
+        optional {
+            key_type as "type": i32 = 1,
+            name: &'a str = 2,
+        }
+    }
+
+    /// A game event's description in the list.
     GameEventDescriptor = "CMsgSource1LegacyGameEventList.descriptor_t" {
         optional {
             eventid: i32 = 1,
             name: &'a str = 2,
         }
+        messages { keys: GameEventDescriptorKey = 3 }
     }
 
     /// `GE_Source1LegacyGameEventList`: the game events the server sends, by id.
@@ -170,7 +179,21 @@ messages! { GAME_EVENTS in "gameevents.proto";
         messages { descriptors: GameEventDescriptor = 1 }
     }
 
-    /// `GE_Source1LegacyGameEvent`: one game event; its keys are not decoded yet.
+    /// One typed key value inside a game event.
+    GameEventKey = "CMsgSource1LegacyGameEvent.key_t" {
+        optional {
+            key_type as "type": i32 = 1,
+            val_string: &'a str = 2,
+            val_float: f32 = 3,
+            val_long: i32 = 4,
+            val_short: i32 = 5,
+            val_byte: i32 = 6,
+            val_bool: bool = 7,
+            val_uint64: u64 = 8,
+        }
+    }
+
+    /// `GE_Source1LegacyGameEvent`: one game event with its positional key values.
     GameEvent = "CMsgSource1LegacyGameEvent" {
         optional {
             event_name: &'a str = 1,
@@ -178,5 +201,6 @@ messages! { GAME_EVENTS in "gameevents.proto";
             server_tick: i32 = 4,
             passthrough: i32 = 5,
         }
+        messages { keys: GameEventKey = 3 }
     }
 }

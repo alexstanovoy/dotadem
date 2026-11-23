@@ -8,6 +8,7 @@ mod macros;
 
 pub mod bits;
 mod bytes;
+pub mod combat_log;
 pub mod decoder;
 pub mod definitions;
 mod demo;
@@ -16,6 +17,7 @@ mod error;
 pub mod field_ops;
 pub mod field_path;
 pub mod field_type;
+pub mod game_events;
 pub mod kinds;
 pub mod limits;
 pub mod message;
@@ -27,12 +29,20 @@ pub mod snappy;
 pub mod string_tables;
 pub mod ticks;
 
+pub use combat_log::{
+    CombatLogBulkData, CombatLogEntries, CombatLogEntry, CombatLogError, CombatLogKind,
+    CombatLogNames,
+};
 pub use decoder::{Decoder, Value, decode_field};
 pub use demo::{Demo, Frame, FrameKind, Frames, HEADER_BYTES, Header, MAGIC, NO_TICK};
 pub use entities::{Entities, Entity, EntityError, EntityFault, Event, EventKind, Handle};
 pub use error::{Error, Fault, Result};
 pub use field_ops::FieldOp;
 pub use field_path::{FieldPath, read_field_paths};
+pub use game_events::{
+    DecodedGameEvent, Descriptor as GameEventDescriptor, DescriptorKey as GameEventDescriptorKey,
+    GameEventError, GameEventField, GameEventValue, GameEvents,
+};
 pub use limits::Limits;
 pub use message::{DemoMessage, Message, MessageError};
 pub use packet::{NetMessage, PacketMessages, full_packet_messages, packet_messages};

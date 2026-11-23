@@ -3,11 +3,11 @@
 //! input, and a repeated field never yields more elements than the input has bytes.
 #![no_main]
 
-use dotadem::kinds::{base_game_events, net_messages, svc_messages};
+use dotadem::kinds::{base_game_events, dota_user_messages, net_messages, svc_messages};
 use dotadem::{Message, MessageError};
 use libfuzzer_sys::fuzz_target;
 
-const KINDS: [u32; 11] = [
+const KINDS: [u32; 14] = [
     net_messages::TICK,
     svc_messages::SERVER_INFO,
     svc_messages::CLASS_INFO,
@@ -18,7 +18,10 @@ const KINDS: [u32; 11] = [
     svc_messages::USER_MESSAGE,
     base_game_events::SOURCE1_LEGACY_GAME_EVENT_LIST,
     base_game_events::SOURCE1_LEGACY_GAME_EVENT,
-    466,
+    dota_user_messages::COMBAT_LOG_DATA_HLTV,
+    dota_user_messages::COMBAT_LOG_BULK_DATA,
+    dota_user_messages::COMBAT_LOG_DATA,
+    dota_user_messages::CHAT_EVENT,
 ];
 
 fn walk<T>(elements: impl Iterator<Item = Result<T, MessageError>>, bound: usize) -> usize {
@@ -62,7 +65,15 @@ fuzz_target!(|data: &[u8]| {
         }
         Message::UserMessage(user) => inside(user.msg_data, bound),
         Message::GameEventList(list) => {
-            walk(list.descriptors(), bound);
+            for descriptor in list.descriptors() {
+                let Ok(descriptor) = descriptor else {
+                    break;
+                };
+                walk(descriptor.keys(), bound);
+            }
+        }
+        Message::GameEvent(event) => {
+            walk(event.keys(), bound);
         }
         _ => {}
     }

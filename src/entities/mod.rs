@@ -13,7 +13,7 @@
 //! The effects of a message are raised as [`Event`]s, which are read after the message was
 //! applied: [`Entities::events`]. Every event is about the state the message left, as in the
 //! readers that raise them one by one after the message was read. A reader that looks at the
-//! state at the end of a tick reads the entities then ([`Entities::get`]); [`TickClock`] says
+//! state at the end of a tick reads the entities then ([`Entities::get`]); [`TickClock`](crate::TickClock) says
 //! where ticks end.
 //!
 //! ```no_run

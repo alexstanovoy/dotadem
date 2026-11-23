@@ -17,7 +17,9 @@ dependencies besides an error-derive macro, no `unsafe`, fuzzed against hostile 
 | Field paths of an entity update: the 40 ops and their Huffman code | [`read_field_paths`], [`FieldPath`], [`FieldOp`] |
 | Entities: the packets applied in order, each entity's values by path or by dotted name, and the events of every packet | [`Entities`], [`Entity`], [`entities`], [`TickClock`] |
 | Field values: integers and varints, booleans, strings, floats (unscaled, quantized, coordinates), vectors, angles, handles, pointers | [`Decoder`], [`decode_field`], [`Value`] |
-| Message kinds (`EDemoCommands`, `NET_Messages`, `SVC_Messages`, the user-message and game-event enumerations) | [`kinds`] |
+| Dota 2 combat log: `CMsgDOTACombatLogEntry`, `CDOTAUserMsg_CombatLogBulkData`, all delivery paths (`HLTV`, `BulkData`, legacy) and `"CombatLogNames"` string-table resolution | [`combat_log`], [`CombatLogEntry`], [`CombatLogBulkData`], [`CombatLogKind`], [`CombatLogNames`] |
+| Typed Source 2 game events: `GameEventList` descriptor registry and typed key-value lookups for `GameEvent` | [`game_events`], [`GameEvents`], [`DecodedGameEvent`], [`GameEventValue`] |
+| Message kinds (`EDemoCommands`, `NET_Messages`, `SVC_Messages`, `DOTA_COMBATLOG_TYPES`, the user-message and game-event enumerations) | [`kinds`] |
 | Building blocks | [`snappy::decompress`], [`bits::BitReader`], [`protobuf::Fields`] |
 
 A frame's payload and a net message's payload are protobuf messages. The decoders of
@@ -81,8 +83,9 @@ upstream fails by name when the files are updated.
 
 The `dump` example prints what the crate reads from a file, one line per item: the messages
 (`cargo run --release --example dump -- messages match.dem`), the string tables, the entity
-layout (`serializers`), the events of the entities (`entities`) and their values at the end of
-some ticks (`entityprops`); its output formats are described in the example.
+layout (`serializers`), the events of the entities (`entities`), their values at the end of
+some ticks (`entityprops`), the Dota 2 combat log (`combatlog`) and typed game events
+(`gameevents`); its output formats are described in the example.
 
 ## Untrusted input
 

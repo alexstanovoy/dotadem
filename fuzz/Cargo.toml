@@ -95,3 +95,17 @@ path = "fuzz_targets/entities.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "combat_log"
+path = "fuzz_targets/combat_log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "game_events"
+path = "fuzz_targets/game_events.rs"
+test = false
+doc = false
+bench = false

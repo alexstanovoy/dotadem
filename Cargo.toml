@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "BSD-3-Clause"
+repository = "https://github.com/alexstanovoy/dotadem"
 description = "Reads Source 2 demo (replay) files: header, frames, Snappy-compressed payloads, the net messages inside packets, their protobuf messages, string tables, and the entity layout with field paths and field decoders. Bounded, no unsafe, fuzzed."
 readme = "README.md"
 keywords = ["source2", "replay", "demo", "valve", "parser"]

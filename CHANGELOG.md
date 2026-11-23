@@ -42,6 +42,18 @@ All notable changes to this crate are documented here. The format follows
 - `TickClock`: the numbering of ticks of a sequential reader, and which ticks end before a frame.
 - `BitReader::read_truncated_varint32`, `read_truncated_signed_varint32`, `read_truncated_varint64`.
 - The `entities` and `entityprops` stages of the `dump` example.
+- Typed Source 2 game events (`game_events`): completed `GameEventDescriptor` and `GameEvent`
+  key decoders (`key_t` in `gameevents.proto`), added bounded atomic `GameEvents` descriptor
+  registry and `DecodedGameEvent` typed accessors (`str`, `i32`, `f32`, `bool`, `u64`), with
+  `Limits::max_game_event_descriptors`, `max_game_event_keys`, and `max_game_events_bytes`.
+- Dota 2 combat log decoding (`combat_log`): vendored `dota_shared_enums.proto`, added
+  `kinds::combat_log` (`DOTA_COMBATLOG_TYPES`) and `CombatLogKind`, full `CombatLogEntry`
+  (`CMsgDOTACombatLogEntry`) and `CombatLogBulkData` (`CDOTAUserMsg_CombatLogBulkData`) decoders
+  covering `DOTA_UM_CombatLogDataHLTV` (554), `DOTA_UM_CombatLogBulkData` (470), and
+  `DOTA_UM_CombatLogData` (468), `CombatLogNames` string-table resolver, and
+  `Limits::max_combat_log_entries_per_message` / `max_combat_log_assist_players`.
+- The `combatlog` and `gameevents` stages of the `dump` example, plus `combat_log` and
+  `game_events` fuzz targets.
 
 ### Changed
 

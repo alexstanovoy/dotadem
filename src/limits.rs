@@ -52,6 +52,18 @@ pub const MAX_DEFERRED_PACKETS: usize = 20;
 /// Most bytes held by deferred packet entities messages at once.
 pub const MAX_DEFERRED_BYTES: usize = 64 << 20;
 
+/// Most game event descriptors registered in one [`GameEvents`](crate::GameEvents) registry.
+pub const MAX_GAME_EVENT_DESCRIPTORS: usize = 1024;
+/// Most keys one game event descriptor or game event message may carry.
+pub const MAX_GAME_EVENT_KEYS: usize = 64;
+/// Most bytes a [`GameEvents`](crate::GameEvents) registry stores for descriptor and key names.
+pub const MAX_GAME_EVENTS_BYTES: usize = 1 << 20;
+
+/// Most combat log entries one `CDOTAUserMsg_CombatLogBulkData` message may carry.
+pub const MAX_COMBAT_LOG_ENTRIES_PER_MESSAGE: usize = 4096;
+/// Most assist player ids one `CMsgDOTACombatLogEntry` may carry.
+pub const MAX_COMBAT_LOG_ASSIST_PLAYERS: usize = 32;
+
 const _: () = assert!(MAX_PAYLOAD_BYTES <= MAX_FILE_BYTES);
 const _: () = assert!(MAX_DECOMPRESSED_BYTES <= MAX_FILE_BYTES);
 const _: () = assert!(MAX_PAYLOAD_BYTES <= u32::MAX as usize);
@@ -103,6 +115,16 @@ pub struct Limits {
     pub max_deferred_packets: usize,
     /// Most bytes held by deferred packet entities messages at once.
     pub max_deferred_bytes: usize,
+    /// Most game event descriptors registered in one [`GameEvents`](crate::GameEvents) registry.
+    pub max_game_event_descriptors: usize,
+    /// Most keys one game event descriptor or game event message may carry.
+    pub max_game_event_keys: usize,
+    /// Most bytes a [`GameEvents`](crate::GameEvents) registry stores for names and metadata.
+    pub max_game_events_bytes: usize,
+    /// Most combat log entries one `CDOTAUserMsg_CombatLogBulkData` message may carry.
+    pub max_combat_log_entries_per_message: usize,
+    /// Most assist player ids one `CMsgDOTACombatLogEntry` may carry.
+    pub max_combat_log_assist_players: usize,
 }
 
 impl Limits {
@@ -128,6 +150,11 @@ impl Limits {
         max_entity_bytes: MAX_ENTITY_BYTES,
         max_deferred_packets: MAX_DEFERRED_PACKETS,
         max_deferred_bytes: MAX_DEFERRED_BYTES,
+        max_game_event_descriptors: MAX_GAME_EVENT_DESCRIPTORS,
+        max_game_event_keys: MAX_GAME_EVENT_KEYS,
+        max_game_events_bytes: MAX_GAME_EVENTS_BYTES,
+        max_combat_log_entries_per_message: MAX_COMBAT_LOG_ENTRIES_PER_MESSAGE,
+        max_combat_log_assist_players: MAX_COMBAT_LOG_ASSIST_PLAYERS,
     };
 }
 

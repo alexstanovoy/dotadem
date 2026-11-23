@@ -4,7 +4,8 @@
 //! cargo run --release --example dump -- messages match.dem
 //! ```
 //!
-//! Six stages: `messages`, `stringtables`, `serializers`, `decoders`, `entities` and `entityprops`.
+//! Eight stages: `messages`, `stringtables`, `serializers`, `decoders`, `entities`,
+//! `entityprops`, `combatlog` and `gameevents`.
 //!
 //! `messages` prints one line per message, in file order:
 //!
@@ -71,12 +72,14 @@ use std::fmt::{Display, Write as _};
 use std::io::Write as _;
 
 use dotadem::bits::BitReader;
+use dotadem::combat_log::{self, CombatLogNames};
+use dotadem::game_events::GameEventValue;
 use dotadem::message::net;
 use dotadem::serializers::{Field, FieldKind, SerializerId, Serializers};
 use dotadem::string_tables::Table;
 use dotadem::{
-    Classes, Decoder, Demo, DemoMessage, FieldOp, Message, MessageError, StringTables, TickClock,
-    Value, packet_messages,
+    Classes, Decoder, Demo, DemoMessage, FieldOp, GameEvents, Limits, Message, MessageError,
+    StringTables, TickClock, Value, packet_messages,
 };
 
 /// `bytes` in quotes, with `\xNN` for every byte outside printable ASCII and for `"` and `\`.
@@ -680,10 +683,113 @@ fn decoder_stage(
     Ok(())
 }
 
+fn combat_log_stage(
+    demo: &Demo<'_>,
+    out: &mut impl std::io::Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut clock = TickClock::new();
+    let mut tables = StringTables::default();
+    let limits = Limits::DEFAULT;
+
+    for frame in demo.frames() {
+        let frame = frame?;
+        let tick = clock.frame(frame.kind, frame.tick).tick;
+        let frame_message = frame.decode()?;
+        tables.apply_frame(&frame_message, |_, _| {})?;
+        let DemoMessage::Packet(packet) = frame_message else {
+            continue;
+        };
+        for message in packet.messages() {
+            let message = message?;
+            if let Some(entries) = combat_log::decode_message(&message, &limits)? {
+                let names = CombatLogNames::new(&tables);
+                for entry in entries {
+                    let entry = entry?;
+                    let kind = entry
+                        .kind
+                        .map_or_else(|| "NONE".to_owned(), |k| k.to_string());
+                    write!(out, "{tick} {kind}")?;
+                    if let Some(timestamp) = entry.timestamp {
+                        write!(out, " time={timestamp:.3}")?;
+                    }
+                    if let Some(attacker) = names.get(entry.attacker_name) {
+                        write!(out, " attacker={}", quote(attacker.as_bytes()))?;
+                    }
+                    if let Some(target) = names.get(entry.target_name) {
+                        write!(out, " target={}", quote(target.as_bytes()))?;
+                    }
+                    if let Some(inflictor) = names.get(entry.inflictor_name) {
+                        write!(out, " inflictor={}", quote(inflictor.as_bytes()))?;
+                    }
+                    if let Some(value) = entry.value {
+                        write!(out, " value={value}")?;
+                    }
+                    if let Some(health) = entry.health {
+                        write!(out, " health={health}")?;
+                    }
+                    writeln!(out)?;
+                }
+                continue;
+            }
+            let decoded = message.decode()?;
+            tables.apply_message(&decoded, |_, _| {})?;
+        }
+    }
+    Ok(())
+}
+
+fn game_events_stage(
+    demo: &Demo<'_>,
+    out: &mut impl std::io::Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut clock = TickClock::new();
+    let mut events = GameEvents::default();
+
+    for frame in demo.frames() {
+        let frame = frame?;
+        let tick = clock.frame(frame.kind, frame.tick).tick;
+        let DemoMessage::Packet(packet) = frame.decode()? else {
+            continue;
+        };
+        for message in packet.messages() {
+            let message = message?;
+            let decoded = message.decode()?;
+            if events.apply_message(&decoded)? {
+                continue;
+            }
+            let Message::GameEvent(raw) = decoded else {
+                continue;
+            };
+            let event = events.decode(&raw)?;
+            write!(
+                out,
+                "{tick} {} id={}",
+                quote(event.name().as_bytes()),
+                event.event_id()
+            )?;
+            for (name, value) in event.iter() {
+                write!(out, " {name}=")?;
+                match value {
+                    GameEventValue::String(s) => write!(out, "{}", quote(s.as_bytes()))?,
+                    GameEventValue::Float(v) => write!(out, "0x{:08x}", v.to_bits())?,
+                    GameEventValue::Long(v)
+                    | GameEventValue::Short(v)
+                    | GameEventValue::Byte(v) => write!(out, "{v}")?,
+                    GameEventValue::Bool(v) => write!(out, "{v}")?,
+                    GameEventValue::U64(v) => write!(out, "{v}")?,
+                    _ => write!(out, "-")?,
+                }
+            }
+            writeln!(out)?;
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let (Some(stage), Some(path), None) = (args.next(), args.next(), args.next()) else {
-        return Err("usage: dump messages|stringtables|serializers|decoders|entities|entityprops <file.dem>".into());
+        return Err("usage: dump messages|stringtables|serializers|decoders|entities|entityprops|combatlog|gameevents <file.dem>".into());
     };
     let bytes = std::fs::read(&path)?;
     let demo = Demo::parse(&bytes)?;
@@ -695,9 +801,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "decoders" => decoder_stage(&demo, &mut out)?,
         "entities" => entities::run(&demo, &mut out, entities::Stage::Events)?,
         "entityprops" => entities::run(&demo, &mut out, entities::Stage::Properties)?,
+        "combatlog" => combat_log_stage(&demo, &mut out)?,
+        "gameevents" => game_events_stage(&demo, &mut out)?,
         _ => {
             return Err(format!(
-                "unknown stage {stage:?}; known: messages, stringtables, serializers, decoders, entities, entityprops"
+                "unknown stage {stage:?}; known: messages, stringtables, serializers, decoders, entities, entityprops, combatlog, gameevents"
             )
             .into());
         }

@@ -35,6 +35,17 @@ macro_rules! enumerations {
     };
 }
 
+/// Returns the protobuf field name: an explicit literal if given (for Rust keywords like `type`),
+/// otherwise the Rust field identifier.
+macro_rules! proto_field_name {
+    ($field:ident) => {
+        stringify!($field)
+    };
+    ($field:ident, $proto_name:literal) => {
+        $proto_name
+    };
+}
+
 /// Defines a decoder per protobuf message of one `.proto` file, and the constant `$list` that
 /// holds the definitions of them all. A message lists the fields it reads in up to four groups, in this order: `optional`
 /// scalars (`Option` fields, decoded eagerly), `repeated` scalars (an iterator), `message` fields
@@ -44,10 +55,10 @@ macro_rules! messages {
     ($list:ident in $file:literal; $(
         $(#[$meta:meta])*
         $name:ident = $proto:literal {
-            $(optional { $($field:ident : $ty:ty = $number:literal),+ $(,)? })?
-            $(repeated { $($rfield:ident : $rty:ty = $rnumber:literal),+ $(,)? })?
-            $(message { $($mfield:ident : $mty:ident = $mnumber:literal),+ $(,)? })?
-            $(messages { $($sfield:ident : $sty:ident = $snumber:literal),+ $(,)? })?
+            $(optional { $($field:ident $(as $fname:literal)? : $ty:ty = $number:literal),+ $(,)? })?
+            $(repeated { $($rfield:ident $(as $rfname:literal)? : $rty:ty = $rnumber:literal),+ $(,)? })?
+            $(message { $($mfield:ident $(as $mfname:literal)? : $mty:ident = $mnumber:literal),+ $(,)? })?
+            $(messages { $($sfield:ident $(as $sfname:literal)? : $sty:ident = $snumber:literal),+ $(,)? })?
         }
     )+) => {
         $(
@@ -56,7 +67,7 @@ macro_rules! messages {
             pub struct $name<'a> {
                 raw: &'a [u8],
                 $($(
-                    #[doc = concat!("`", stringify!($field), "`.")]
+                    #[doc = concat!("`", proto_field_name!($field $(, $fname)?), "`.")]
                     pub $field: Option<$ty>,
                 )+)?
                 $($( $mfield: Option<&'a [u8]>, )+)?
@@ -71,7 +82,7 @@ macro_rules! messages {
                         fields: &[
                             $($(
                                 $crate::definitions::FieldDefinition {
-                                    name: stringify!($field),
+                                    name: proto_field_name!($field $(, $fname)?),
                                     number: $number,
                                     proto_type: <$ty as $crate::message::FieldValue>::PROTO_TYPE,
                                     label: $crate::definitions::Label::Single,
@@ -79,7 +90,7 @@ macro_rules! messages {
                             )+)?
                             $($(
                                 $crate::definitions::FieldDefinition {
-                                    name: stringify!($rfield),
+                                    name: proto_field_name!($rfield $(, $rfname)?),
                                     number: $rnumber,
                                     proto_type: <$rty as $crate::message::FieldValue>::PROTO_TYPE,
                                     label: $crate::definitions::Label::Repeated,
@@ -87,7 +98,7 @@ macro_rules! messages {
                             )+)?
                             $($(
                                 $crate::definitions::FieldDefinition {
-                                    name: stringify!($mfield),
+                                    name: proto_field_name!($mfield $(, $mfname)?),
                                     number: $mnumber,
                                     proto_type: <$mty as $crate::message::Decode>::NAME,
                                     label: $crate::definitions::Label::Single,
@@ -95,7 +106,7 @@ macro_rules! messages {
                             )+)?
                             $($(
                                 $crate::definitions::FieldDefinition {
-                                    name: stringify!($sfield),
+                                    name: proto_field_name!($sfield $(, $sfname)?),
                                     number: $snumber,
                                     proto_type: <$sty as $crate::message::Decode>::NAME,
                                     label: $crate::definitions::Label::Repeated,

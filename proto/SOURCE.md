@@ -17,7 +17,8 @@ Files (only the ones the crate reads field numbers and enum values from):
 | `networkbasetypes.proto` | `NET_Messages` and `CNETMsg_Tick` |
 | `gameevents.proto` | `EBaseGameEvents` and the game-event messages |
 | `usermessages.proto` | `EBaseUserMessages`, `EBaseEntityMessages` |
-| `dota_usermessages.proto` | `EDotaUserMessages` |
+| `dota_usermessages.proto` | `EDotaUserMessages` and `CDOTAUserMsg_CombatLogBulkData` |
+| `dota_shared_enums.proto` | `DOTA_COMBATLOG_TYPES` and `CMsgDOTACombatLogEntry` |
 
 The crate does not compile these files: its decoders are written by hand, and a test
 (`tests/definitions.rs`) parses this text to check every field number, field type and enum value

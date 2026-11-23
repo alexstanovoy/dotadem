@@ -9,6 +9,7 @@
 //! a fixed number of levels deep by their types, and no decoder allocates.
 
 pub mod demo;
+pub mod dota;
 pub mod net;
 
 use std::marker::PhantomData;

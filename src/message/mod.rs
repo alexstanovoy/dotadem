@@ -507,6 +507,32 @@ pub enum Message<'a> {
     ChatEvent(dota::ChatEvent),
     /// A shared cooldown change.
     SharedCooldown(dota::SharedCooldown<'a>),
+    /// A player's map ping.
+    LocationPing(dota::LocationPing<'a>),
+    /// A line drawn on the map.
+    MapLine(dota::MapLine<'a>),
+    /// A player click sent to spectators.
+    SpectatorPlayerClick(dota::SpectatorPlayerClick),
+    /// A player's alert about an item.
+    ItemAlert(dota::ItemAlert<'a>),
+    /// A chat wheel message.
+    ChatWheel(dota::ChatWheel),
+    /// A player's ping about an ability or item.
+    AbilityPing(dota::AbilityPing),
+    /// An alert about a planned item purchase.
+    WillPurchaseAlert(dota::WillPurchaseAlert),
+    /// An alert about a player's buyback state.
+    BuyBackStateAlert(dota::BuyBackStateAlert),
+    /// An alert about the team's glyph.
+    GlyphAlert(dota::GlyphAlert),
+    /// An item sale.
+    ItemSold(dota::ItemSold),
+    /// An alert about the team's scan.
+    RadarAlert(dota::RadarAlert),
+    /// A neutral item and its enhancement.
+    FoundNeutralItem(dota::FoundNeutralItem),
+    /// A text message sent to a chat channel.
+    ChatMessage(dota::ChatMessage<'a>),
     /// A particle system change.
     ParticleManager(particles::ParticleManager<'a>),
     /// A kind this crate has no decoder for.

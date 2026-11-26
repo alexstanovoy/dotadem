@@ -431,6 +431,32 @@ enumerations! {
         CONSUME_ITEM = "DOTA_UNIT_ORDER_CONSUME_ITEM" = 41,
         SET_ITEM_MARK_FOR_SELL = "DOTA_UNIT_ORDER_SET_ITEM_MARK_FOR_SELL" = 42,
     }
+    /// Sources of Dota 2 location pings.
+    mod ping_sources as PingSource = "EPingSource" in "dota_commonmessages.proto": i32 {
+        DEFAULT = "k_ePingSource_Default" = 0,
+        WARNING = "k_ePingSource_Warning" = 1,
+        WHEEL = "k_ePingSource_Wheel" = 2,
+        SYSTEM = "k_ePingSource_System" = 3,
+    }
+    /// Types of Dota 2 ability pings.
+    mod ability_ping_types as AbilityPingType = "DOTA_ABILITY_PING_TYPE" in "dota_usermessages.proto": i32 {
+        READY = "ABILITY_PING_READY" = 1,
+        MANA = "ABILITY_PING_MANA" = 2,
+        COOLDOWN = "ABILITY_PING_COOLDOWN" = 3,
+        ENEMY = "ABILITY_PING_ENEMY" = 4,
+        UNLEARNED = "ABILITY_PING_UNLEARNED" = 5,
+        IN_BACKPACK = "ABILITY_PING_INBACKPACK" = 6,
+        IN_STASH = "ABILITY_PING_INSTASH" = 7,
+        ON_COURIER = "ABILITY_PING_ONCOURIER" = 8,
+        ALLY = "ABILITY_PING_ALLY" = 9,
+        LEARN_READY = "ABILITY_PING_LEARN_READY" = 10,
+        WILL_LEARN = "ABILITY_PING_WILL_LEARN" = 11,
+        FUTURE_LEARN = "ABILITY_PING_FUTURE_LEARN" = 12,
+        NEUTRAL_OFFER = "ABILITY_PING_NEUTRAL_OFFER" = 13,
+        NEUTRAL_REQUEST = "ABILITY_PING_NEUTRAL_REQUEST" = 14,
+        NEUTRAL_EQUIP = "ABILITY_PING_NEUTRAL_EQUIP" = 15,
+        IN_COURIER_BACKPACK = "ABILITY_PING_INCOURIERBACKPACK" = 16,
+    }
     /// Dota 2 overhead alerts.
     mod overhead_alerts as OverheadAlert = "DOTA_OVERHEAD_ALERT" in "dota_usermessages.proto": i32 {
         GOLD = "OVERHEAD_ALERT_GOLD" = 0,

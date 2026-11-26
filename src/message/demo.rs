@@ -26,7 +26,18 @@ messages! { DEMO in "demo.proto";
         }
     }
 
-    /// What a Dota 2 match was: the part of `CGameInfo` for Dota. The players are skipped.
+    /// A player listed in the Dota 2 match summary.
+    DotaPlayerInfo<'a> = "CGameInfo.CDotaGameInfo.CPlayerInfo" {
+        optional {
+            hero_name: &'a str = 1,
+            player_name: &'a str = 2,
+            is_fake_client: bool = 3,
+            steamid: u64 = 4,
+            game_team: i32 = 5,
+        }
+    }
+
+    /// The summary of a Dota 2 match.
     DotaGameInfo<'a> = "CGameInfo.CDotaGameInfo" {
         optional {
             match_id: u64 = 1,
@@ -35,6 +46,7 @@ messages! { DEMO in "demo.proto";
             leagueid: u32 = 5,
             end_time: u32 = 11,
         }
+        messages { player_info: DotaPlayerInfo = 4 }
     }
 
     /// The game a recording is of.

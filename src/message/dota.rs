@@ -2,10 +2,43 @@
 
 use crate::combat_log::CombatLogKind;
 use crate::kinds::dota_user_messages as kinds;
-pub use crate::kinds::{chat_events::ChatEventType, overhead_alerts::OverheadAlert};
+pub use crate::kinds::{
+    ability_ping_types::AbilityPingType, chat_events::ChatEventType,
+    overhead_alerts::OverheadAlert, ping_sources::PingSource,
+};
 
 use super::net::{Vector, Vector2D};
 use super::{Fixed32, Message, MessageError, Sint32};
+
+messages! { DOTA_COMMON_MESSAGES in "dota_commonmessages.proto";
+    /// Coordinates and navigation directions of a ping waypoint path.
+    PingWaypointPath<'a> = "CDOTAMsg_PingWaypointPath" {
+        optional { x: i32 = 1, y: i32 = 2, grid_nav_directions: &'a [u8] = 3 }
+    }
+
+    /// The location, target, and source of a map ping.
+    LocationPingData<'a> = "CDOTAMsg_LocationPing" {
+        optional {
+            x: i32 = 1,
+            y: i32 = 2,
+            target: i32 = 3,
+            direct_ping: bool = 4,
+            ping_type as "type": u32 = 5,
+            ping_source: PingSource = 6,
+        }
+        message { waypoint_path: PingWaypointPath = 7 }
+    }
+
+    /// The coordinates and item of an item alert.
+    ItemAlertData<'a> = "CDOTAMsg_ItemAlert" {
+        optional { x: i32 = 1, y: i32 = 2, item_ability_id: i32 = 3 }
+    }
+
+    /// A point on a line drawn on the map.
+    MapLineData<'a> = "CDOTAMsg_MapLine" {
+        optional { x: i32 = 1, y: i32 = 2, initial: bool = 3 }
+    }
+}
 
 messages! { DOTA_SHARED_ENUMS in "dota_shared_enums.proto";
     /// `CMsgDOTACombatLogEntry`: one entry of the Dota 2 combat log.
@@ -276,6 +309,107 @@ messages! { DOTA_USER_MESSAGES in "dota_usermessages.proto";
     SharedCooldown<'a> = "CDOTAUserMsg_SharedCooldown" {
         optional { entindex: i32 = 1, name: &'a str = 2, cooldown: f32 = 3, name_index: i32 = 4 }
     }
+
+    /// A player's ping on the map.
+    LocationPing<'a> = "CDOTAUserMsg_LocationPing" {
+        optional { player_id: i32 = 1 }
+        message { location_ping: LocationPingData = 2 }
+    }
+
+    /// A player's map drawing.
+    MapLine<'a> = "CDOTAUserMsg_MapLine" {
+        optional { player_id: i32 = 1 }
+        message { mapline: MapLineData = 2 }
+    }
+
+    /// A player click sent to spectators.
+    SpectatorPlayerClick = "CDOTAUserMsg_SpectatorPlayerClick" {
+        optional { entindex: i32 = 1, order_type: i32 = 2, target_index: i32 = 3 }
+    }
+
+    /// A player's alert about an item.
+    ItemAlert<'a> = "CDOTAUserMsg_ItemAlert" {
+        optional { player_id: i32 = 1 }
+        message { item_alert: ItemAlertData = 2 }
+    }
+
+    /// A message sent through the chat wheel.
+    ChatWheel = "CDOTAUserMsg_ChatWheel" {
+        optional {
+            chat_message_id: u32 = 1,
+            player_id: i32 = 2,
+            account_id: u32 = 3,
+            param_hero_id: i32 = 4,
+            emoticon_id: u32 = 5,
+        }
+    }
+
+    /// A player's ping about an ability or item.
+    AbilityPing = "CDOTAUserMsg_AbilityPing" {
+        optional {
+            player_id: i32 = 1,
+            ability_id: i32 = 2,
+            ping_type as "type": AbilityPingType = 3,
+            cooldown_seconds: u32 = 4,
+            level: u32 = 5,
+            passive: bool = 6,
+            mana_needed: u32 = 7,
+            entity_id: u32 = 8,
+            primary_charges: i32 = 9,
+            secondary_charges: i32 = 10,
+            ctrl_held: bool = 12,
+            reclaim_time: f32 = 13,
+            owner_entity: i32 = 14,
+        }
+    }
+
+    /// An alert about a planned item purchase.
+    WillPurchaseAlert = "CDOTAUserMsg_WillPurchaseAlert" {
+        optional {
+            item_ability_id: i32 = 1,
+            player_id: i32 = 2,
+            gold_remaining: u32 = 3,
+            suggestion_player_id: i32 = 4,
+        }
+    }
+
+    /// An alert about a player's buyback state.
+    BuyBackStateAlert = "CDOTAUserMsg_BuyBackStateAlert" {
+        optional { player_id: i32 = 1 }
+    }
+
+    /// An alert about the team's glyph.
+    GlyphAlert = "CDOTAUserMsg_GlyphAlert" {
+        optional { player_id: i32 = 1, negative: bool = 2 }
+    }
+
+    /// An item sale.
+    ItemSold = "CDOTAUserMsg_ItemSold" {
+        optional { item_ability_id: i32 = 1 }
+    }
+
+    /// An alert about the team's scan.
+    RadarAlert = "CDOTAUserMsg_RadarAlert" {
+        optional { player_id: i32 = 1, negative: bool = 2 }
+    }
+
+    /// A neutral item and its enhancement.
+    FoundNeutralItem = "CDOTAUserMsg_FoundNeutralItem" {
+        optional {
+            player_id: i32 = 1,
+            item_ability_id: i32 = 2,
+            item_tier: u32 = 3,
+            tier_item_count: u32 = 4,
+            enhancement_ability_id: i32 = 5,
+            enhancement_level: i32 = 6,
+            trinket_level: i32 = 7,
+        }
+    }
+
+    /// A text message sent to a chat channel.
+    ChatMessage<'a> = "CDOTAUserMsg_ChatMessage" {
+        optional { source_player_id: i32 = 1, channel_type: u32 = 2, message_text: &'a str = 3 }
+    }
 }
 
 /// A tracking projectile launch.
@@ -350,6 +484,25 @@ pub(super) fn decode_message(kind: u32, payload: &[u8]) -> Result<Message<'_>, M
         kinds::TE_DOTA_BLOOD_IMPACT => Message::BloodImpact(BloodImpact::decode(payload)?),
         kinds::CHAT_EVENT => Message::ChatEvent(ChatEvent::decode(payload)?),
         kinds::SHARED_COOLDOWN => Message::SharedCooldown(SharedCooldown::decode(payload)?),
+        kinds::LOCATION_PING => Message::LocationPing(LocationPing::decode(payload)?),
+        kinds::MAP_LINE => Message::MapLine(MapLine::decode(payload)?),
+        kinds::SPECTATOR_PLAYER_CLICK => {
+            Message::SpectatorPlayerClick(SpectatorPlayerClick::decode(payload)?)
+        }
+        kinds::ITEM_ALERT => Message::ItemAlert(ItemAlert::decode(payload)?),
+        kinds::CHAT_WHEEL => Message::ChatWheel(ChatWheel::decode(payload)?),
+        kinds::ABILITY_PING => Message::AbilityPing(AbilityPing::decode(payload)?),
+        kinds::WILL_PURCHASE_ALERT => {
+            Message::WillPurchaseAlert(WillPurchaseAlert::decode(payload)?)
+        }
+        kinds::BUY_BACK_STATE_ALERT => {
+            Message::BuyBackStateAlert(BuyBackStateAlert::decode(payload)?)
+        }
+        kinds::GLYPH_ALERT => Message::GlyphAlert(GlyphAlert::decode(payload)?),
+        kinds::ITEM_SOLD => Message::ItemSold(ItemSold::decode(payload)?),
+        kinds::RADAR_ALERT => Message::RadarAlert(RadarAlert::decode(payload)?),
+        kinds::FOUND_NEUTRAL_ITEM => Message::FoundNeutralItem(FoundNeutralItem::decode(payload)?),
+        kinds::CHAT_MESSAGE => Message::ChatMessage(ChatMessage::decode(payload)?),
         other => Message::Other(other),
     })
 }

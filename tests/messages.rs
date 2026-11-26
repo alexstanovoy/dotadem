@@ -274,6 +274,70 @@ fn file_info_without_a_game_has_no_game_info() {
 }
 
 #[test]
+fn file_info_reads_dota_players_in_wire_order() {
+    let first = message(&[
+        text(1, "npc_dota_hero_axe"),
+        text(2, "Player"),
+        field_varint(3, 0),
+        field_varint(4, 76_561_198_000_000_001),
+        field_varint(5, 2),
+        field_bytes(100, &[0xff]),
+    ]);
+    let second = message(&[
+        text(1, "npc_dota_hero_lina"),
+        field_varint(3, 1),
+        field_varint(5, 3),
+    ]);
+    let dota = message(&[
+        field_bytes(4, &first),
+        field_varint(5, 1),
+        field_bytes(4, &second),
+    ]);
+    let bytes = field_bytes(4, &field_bytes(4, &dota));
+    let DemoMessage::FileInfo(info) = DemoMessage::decode(FrameKind::FileInfo, &bytes).unwrap()
+    else {
+        panic!("expected file info");
+    };
+    let dota = info.game_info().unwrap().unwrap().dota().unwrap().unwrap();
+    assert_eq!(dota.player_info().checked_len(), Ok(2));
+    let mut players = dota.player_info();
+    let first = players.next().unwrap().unwrap();
+    assert_eq!(first.hero_name, Some("npc_dota_hero_axe"));
+    assert_eq!(first.player_name, Some("Player"));
+    assert_eq!(first.is_fake_client, Some(false));
+    assert_eq!(first.steamid, Some(76_561_198_000_000_001));
+    assert_eq!(first.game_team, Some(2));
+    let second = players.next().unwrap().unwrap();
+    assert_eq!(second.hero_name, Some("npc_dota_hero_lina"));
+    assert_eq!(second.player_name, None);
+    assert_eq!(second.is_fake_client, Some(true));
+    assert_eq!(second.steamid, None);
+    assert_eq!(second.game_team, Some(3));
+    assert!(players.next().is_none());
+}
+
+#[test]
+fn malformed_dota_player_is_rejected_when_read() {
+    let dota = message(&[
+        field_bytes(4, &text(1, "npc_dota_hero_axe")),
+        field_bytes(4, &[0x20]),
+    ]);
+    let bytes = field_bytes(4, &field_bytes(4, &dota));
+    let info = demo::FileInfo::decode(&bytes).unwrap();
+    let dota = info.game_info().unwrap().unwrap().dota().unwrap().unwrap();
+    let mut players = dota.player_info();
+    assert_eq!(
+        players.next().unwrap().unwrap().hero_name,
+        Some("npc_dota_hero_axe")
+    );
+    assert_eq!(
+        error(players.next().unwrap()),
+        "CGameInfo.CDotaGameInfo.CPlayerInfo at byte 0: varint field needs 1 bytes but only 0 are left"
+    );
+    assert!(players.next().is_none());
+}
+
+#[test]
 fn an_error_in_a_nested_message_names_the_nested_message() {
     let bytes = field_bytes(4, &field_bytes(4, &field_bytes(1, b"x")));
     let info = demo::FileInfo::decode(&bytes).unwrap();

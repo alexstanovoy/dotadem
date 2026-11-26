@@ -6,7 +6,7 @@ use crate::{Limits, PacketMessages};
 
 messages! { DEMO in "demo.proto";
     /// `DEM_FileHeader`: the first frame, which says what recorded the file.
-    FileHeader = "CDemoFileHeader" {
+    FileHeader<'a> = "CDemoFileHeader" {
         optional {
             demo_file_stamp: &'a str = 1,
             patch_version: i32 = 2,
@@ -27,7 +27,7 @@ messages! { DEMO in "demo.proto";
     }
 
     /// What a Dota 2 match was: the part of `CGameInfo` for Dota. The players are skipped.
-    DotaGameInfo = "CGameInfo.CDotaGameInfo" {
+    DotaGameInfo<'a> = "CGameInfo.CDotaGameInfo" {
         optional {
             match_id: u64 = 1,
             game_mode: i32 = 2,
@@ -38,12 +38,12 @@ messages! { DEMO in "demo.proto";
     }
 
     /// The game a recording is of.
-    GameInfo = "CGameInfo" {
+    GameInfo<'a> = "CGameInfo" {
         message { dota: DotaGameInfo = 4 }
     }
 
     /// `DEM_FileInfo`: the last frame of a finished recording, with its length and the match.
-    FileInfo = "CDemoFileInfo" {
+    FileInfo<'a> = "CDemoFileInfo" {
         optional {
             playback_time: f32 = 1,
             playback_ticks: i32 = 2,
@@ -54,20 +54,20 @@ messages! { DEMO in "demo.proto";
 
     /// `DEM_Packet` and `DEM_SignonPacket`: net messages in a bit stream, see
     /// [`packet_messages`](crate::packet_messages).
-    Packet = "CDemoPacket" {
+    Packet<'a> = "CDemoPacket" {
         optional { data: &'a [u8] = 3 }
     }
 
     /// `DEM_SyncTick`: the point where the recording's ticks start to count.
-    SyncTick = "CDemoSyncTick" {}
+    SyncTick<'a> = "CDemoSyncTick" {}
 
     /// `DEM_SendTables`: the entity serializers.
-    SendTables = "CDemoSendTables" {
+    SendTables<'a> = "CDemoSendTables" {
         optional { data: &'a [u8] = 1 }
     }
 
     /// A class of entities by its id.
-    ClassEntry = "CDemoClassInfo.class_t" {
+    ClassEntry<'a> = "CDemoClassInfo.class_t" {
         optional {
             class_id: i32 = 1,
             network_name: &'a str = 2,
@@ -76,12 +76,12 @@ messages! { DEMO in "demo.proto";
     }
 
     /// `DEM_ClassInfo`: the entity classes.
-    ClassInfo = "CDemoClassInfo" {
+    ClassInfo<'a> = "CDemoClassInfo" {
         messages { classes: ClassEntry = 1 }
     }
 
     /// A row of a string table snapshot.
-    SnapshotItem = "CDemoStringTables.items_t" {
+    SnapshotItem<'a> = "CDemoStringTables.items_t" {
         optional {
             str: &'a str = 1,
             data: &'a [u8] = 2,
@@ -89,7 +89,7 @@ messages! { DEMO in "demo.proto";
     }
 
     /// A string table of a snapshot.
-    SnapshotTable = "CDemoStringTables.table_t" {
+    SnapshotTable<'a> = "CDemoStringTables.table_t" {
         optional {
             table_name: &'a str = 1,
             table_flags: i32 = 4,
@@ -101,13 +101,13 @@ messages! { DEMO in "demo.proto";
     }
 
     /// `DEM_StringTables`: a snapshot of all string tables.
-    StringTablesSnapshot = "CDemoStringTables" {
+    StringTablesSnapshot<'a> = "CDemoStringTables" {
         messages { tables: SnapshotTable = 1 }
     }
 
     /// `DEM_FullPacket`: a snapshot of the string tables and a packet that brings all entities
     /// up to date.
-    FullPacket = "CDemoFullPacket" {
+    FullPacket<'a> = "CDemoFullPacket" {
         message {
             string_table: StringTablesSnapshot = 1,
             packet: Packet = 2,
@@ -115,8 +115,30 @@ messages! { DEMO in "demo.proto";
     }
 
     /// `DEM_SpawnGroups`: the net messages that load the spawn groups, one message each.
-    SpawnGroups = "CDemoSpawnGroups" {
+    SpawnGroups<'a> = "CDemoSpawnGroups" {
         repeated { msgs: &'a [u8] = 3 }
+    }
+}
+
+impl FileHeader<'_> {
+    /// The decimal build from a single `dota_vNNNN` component of the game directory.
+    /// Both slash styles are accepted. Missing, malformed, or multiple markers give `None`.
+    #[must_use]
+    pub fn dota_build_version(&self) -> Option<u32> {
+        let mut build = None;
+        for component in self.game_directory?.split(['/', '\\']) {
+            let Some(digits) = component.strip_prefix("dota_v") else {
+                continue;
+            };
+            if build.is_some()
+                || digits.is_empty()
+                || !digits.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            build = Some(digits.parse().ok()?);
+        }
+        build
     }
 }
 

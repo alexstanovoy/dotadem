@@ -7,7 +7,7 @@
 macro_rules! enumerations {
     ($(
         $(#[$meta:meta])*
-        mod $module:ident = $enum_name:literal in $file:literal : $ty:ty {
+        mod $module:ident $(as $wrapper:ident)? = $enum_name:literal in $file:literal : $ty:ty {
             $($constant:ident = $value_name:literal = $value:literal),+ $(,)?
         }
     )+) => {
@@ -18,6 +18,8 @@ macro_rules! enumerations {
                     #[doc = concat!("`", $value_name, "`.")]
                     pub const $constant: $ty = $value;
                 )+
+
+                enum_value_type!($enum_name, [$($constant),+] $(, $wrapper)?);
 
                 /// The enumeration as the `.proto` file declares it.
                 pub const DEFINITION: $crate::definitions::EnumDefinition =
@@ -35,6 +37,35 @@ macro_rules! enumerations {
     };
 }
 
+// Wrappers keep unknown enum values while exposing the checked constants.
+macro_rules! enum_value_type {
+    ($proto:literal, [$($constant:ident),+]) => {};
+    ($proto:literal, [$($constant:ident),+], $name:ident) => {
+        #[doc = concat!("A wire value of `", $proto, "`, including unrecognized values.")]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub i32);
+
+        impl $name {
+            $(
+                #[doc = concat!("The `", stringify!($constant), "` value.")]
+                pub const $constant: Self = Self($constant);
+            )+
+        }
+
+        impl $crate::message::FieldValue<'_> for $name {
+            const PROTO_TYPE: &'static str = $proto;
+            const WIRE_TYPE: u8 = $crate::protobuf::VARINT;
+
+            fn from_value(
+                field: u32,
+                value: $crate::protobuf::Value<'_>,
+            ) -> Result<Self, $crate::Fault> {
+                i32::from_value(field, value).map(Self)
+            }
+        }
+    };
+}
+
 /// Returns the protobuf field name: an explicit literal if given (for Rust keywords like `type`),
 /// otherwise the Rust field identifier.
 macro_rules! proto_field_name {
@@ -46,34 +77,69 @@ macro_rules! proto_field_name {
     };
 }
 
+// Defaulted scalars expose the default directly; all others retain wire presence.
+macro_rules! scalar_type {
+    ($ty:ty) => { Option<$ty> };
+    ($ty:ty, $default:expr) => { $ty };
+}
+
+macro_rules! scalar_value {
+    (missing) => {
+        None
+    };
+    (missing, $default:expr) => {
+        $default
+    };
+    ($value:expr) => {
+        Some($value)
+    };
+    ($value:expr, $default:expr) => {
+        $value
+    };
+}
+
+macro_rules! scalar_decoder {
+    ($ty:ty) => {
+        $ty
+    };
+    ($ty:ty, $wire:ty) => {
+        $wire
+    };
+}
+
+macro_rules! repeated_type {
+    ($lifetime:lifetime, $ty:ty) => { $crate::message::Repeated<$lifetime, $ty> };
+    ($lifetime:lifetime, $ty:ty, packed) => { $crate::message::PackedVarints<$lifetime, $ty> };
+}
+
 /// Defines a decoder per protobuf message of one `.proto` file, and the constant `$list` that
-/// holds the definitions of them all. A message lists the fields it reads in up to four groups, in this order: `optional`
-/// scalars (`Option` fields, decoded eagerly), `repeated` scalars (an iterator), `message` fields
-/// (a nested message decoded when asked) and `messages` fields (an iterator of nested messages).
-/// Other fields are skipped.
+/// holds the definitions of them all. Optional scalars are read eagerly and may specify an
+/// alternate wire type with `as` or a default with `=>`. Repeated fields and nested messages
+/// are read on demand. A `lazy` submessage accessor also locates its bytes on demand.
 macro_rules! messages {
     ($list:ident in $file:literal; $(
         $(#[$meta:meta])*
-        $name:ident = $proto:literal {
-            $(optional { $($field:ident $(as $fname:literal)? : $ty:ty = $number:literal),+ $(,)? })?
-            $(repeated { $($rfield:ident $(as $rfname:literal)? : $rty:ty = $rnumber:literal),+ $(,)? })?
+        $name:ident $(<$lifetime:lifetime>)? = $proto:literal {
+            $(optional { $($field:ident $(as $fname:literal)? : $ty:ty $(as $wire:ty)? = $number:literal $(=> $default:expr)?),+ $(,)? })?
+            $(repeated { $($rfield:ident $(as $rfname:literal)? : $rty:ty = $rnumber:literal $($packed:ident)?),+ $(,)? })?
             $(message { $($mfield:ident $(as $mfname:literal)? : $mty:ident = $mnumber:literal),+ $(,)? })?
+            $(lazy { $($lfield:ident : $lty:ident = $lnumber:literal),+ $(,)? })?
             $(messages { $($sfield:ident $(as $sfname:literal)? : $sty:ident = $snumber:literal),+ $(,)? })?
         }
     )+) => {
         $(
             $(#[$meta])*
             #[derive(Clone, Copy, PartialEq)]
-            pub struct $name<'a> {
-                raw: &'a [u8],
+            pub struct $name$(<$lifetime>)? {
+                $(raw: &$lifetime [u8],)?
                 $($(
                     #[doc = concat!("`", proto_field_name!($field $(, $fname)?), "`.")]
-                    pub $field: Option<$ty>,
+                    pub $field: scalar_type!($ty $(, $default)?),
                 )+)?
                 $($( $mfield: Option<&'a [u8]>, )+)?
             }
 
-            impl<'a> $name<'a> {
+            impl$(<$lifetime>)? $name$(<$lifetime>)? {
                 /// The fields read, as the `.proto` file declares them.
                 pub const DEFINITION: $crate::definitions::MessageDefinition =
                     $crate::definitions::MessageDefinition {
@@ -84,7 +150,7 @@ macro_rules! messages {
                                 $crate::definitions::FieldDefinition {
                                     name: proto_field_name!($field $(, $fname)?),
                                     number: $number,
-                                    proto_type: <$ty as $crate::message::FieldValue>::PROTO_TYPE,
+                                    proto_type: <scalar_decoder!($ty $(, $wire)?) as $crate::message::FieldValue>::PROTO_TYPE,
                                     label: $crate::definitions::Label::Single,
                                 },
                             )+)?
@@ -101,6 +167,14 @@ macro_rules! messages {
                                     name: proto_field_name!($mfield $(, $mfname)?),
                                     number: $mnumber,
                                     proto_type: <$mty as $crate::message::Decode>::NAME,
+                                    label: $crate::definitions::Label::Single,
+                                },
+                            )+)?
+                            $($(
+                                $crate::definitions::FieldDefinition {
+                                    name: stringify!($lfield),
+                                    number: $lnumber,
+                                    proto_type: <$lty as $crate::message::Decode>::NAME,
                                     label: $crate::definitions::Label::Single,
                                 },
                             )+)?
@@ -123,11 +197,11 @@ macro_rules! messages {
                 ///
                 /// When the bytes are not a protobuf message or a field read here has another
                 /// wire type than the definition gives it.
-                pub fn decode(message: &'a [u8]) -> Result<Self, $crate::message::MessageError> {
+                pub fn decode(message: & $($lifetime)? [u8]) -> Result<Self, $crate::message::MessageError> {
                     #[allow(unused_mut)]
                     let mut decoded = Self {
-                        raw: message,
-                        $($( $field: None, )+)?
+                        $(raw: { let message: &$lifetime [u8] = message; message },)?
+                        $($( $field: scalar_value!(missing $(, $default)?), )+)?
                         $($( $mfield: None, )+)?
                     };
                     let mut fields = $crate::protobuf::Fields::new(message);
@@ -140,13 +214,12 @@ macro_rules! messages {
                         match field.number {
                             $($(
                                 $number => {
-                                    decoded.$field = Some(
-                                        <$ty as $crate::message::FieldValue>::from_value(
-                                            field.number,
-                                            field.value,
-                                        )
-                                        .map_err(read)?,
-                                    );
+                                    let value = <scalar_decoder!($ty $(, $wire)?) as $crate::message::FieldValue>::from_value(
+                                        field.number,
+                                        field.value,
+                                    ).map_err(read)?;
+                                    $(let value: $ty = <$ty as From<$wire>>::from(value);)?
+                                    decoded.$field = scalar_value!(value $(, $default)?);
                                 }
                             )+)?
                             $($(
@@ -169,8 +242,8 @@ macro_rules! messages {
                 $($(
                     #[doc = concat!("The values of `", stringify!($rfield), "`, in order.")]
                     #[must_use]
-                    pub fn $rfield(&self) -> $crate::message::Repeated<'a, $rty> {
-                        $crate::message::Repeated::new($proto, self.raw, $rnumber)
+                    pub fn $rfield(&self) -> repeated_type!('a, $rty $(, $packed)?) {
+                        <repeated_type!('a, $rty $(, $packed)?)>::new($proto, self.raw, $rnumber)
                     }
                 )+)?
                 $($(
@@ -184,6 +257,18 @@ macro_rules! messages {
                     }
                 )+)?
                 $($(
+                    #[doc = concat!("The nested message `", stringify!($lfield), "`, if present.")]
+                    ///
+                    /// # Errors
+                    ///
+                    /// When the field has the wrong wire type or the nested message is malformed.
+                    pub fn $lfield(&self) -> Result<Option<$lty<'a>>, $crate::message::MessageError> {
+                        let bytes = $crate::protobuf::bytes_field(self.raw, $lnumber)
+                            .map_err(|(offset, fault)| $crate::message::MessageError::new($proto, offset, fault))?;
+                        bytes.map($lty::decode).transpose()
+                    }
+                )+)?
+                $($(
                     #[doc = concat!("The nested messages `", stringify!($sfield), "`, in order.")]
                     #[must_use]
                     pub fn $sfield(&self) -> $crate::message::Submessages<'a, $sty<'a>> {
@@ -192,7 +277,7 @@ macro_rules! messages {
                 )+)?
             }
 
-            impl<'a> $crate::message::Decode<'a> for $name<'a> {
+            impl<'a> $crate::message::Decode<'a> for $name$(<$lifetime>)? {
                 const NAME: &'static str = $proto;
 
                 fn decode(message: &'a [u8]) -> Result<Self, $crate::message::MessageError> {
@@ -200,7 +285,7 @@ macro_rules! messages {
                 }
             }
 
-            impl std::fmt::Debug for $name<'_> {
+            impl$(<$lifetime>)? std::fmt::Debug for $name$(<$lifetime>)? {
                 fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                     formatter
                         .debug_struct(stringify!($name))
@@ -212,6 +297,6 @@ macro_rules! messages {
 
         /// Every message of this file.
         pub(crate) const $list: &[&$crate::definitions::MessageDefinition] =
-            &[$(&$name::<'static>::DEFINITION),+];
+            &[$(&$name::DEFINITION),+];
     };
 }

@@ -11,9 +11,11 @@
 pub mod demo;
 pub mod dota;
 pub mod net;
+pub mod particles;
 
 use std::marker::PhantomData;
 
+use crate::bytes::Cursor;
 use crate::error::Fault;
 use crate::protobuf::{self, Fields, Value};
 use crate::{Frame, FrameKind, NetMessage, kinds};
@@ -146,6 +148,68 @@ impl<'a> FieldValue<'a> for &'a str {
     }
 }
 
+macro_rules! fixed_value {
+    ($name:ident, $type:ty, $wire:ident, $variant:ident, $proto:literal) => {
+        pub(crate) struct $name($type);
+
+        impl From<$name> for $type {
+            fn from(value: $name) -> Self {
+                value.0
+            }
+        }
+
+        impl FieldValue<'_> for $name {
+            const PROTO_TYPE: &'static str = $proto;
+            const WIRE_TYPE: u8 = protobuf::$wire;
+
+            fn from_value(field: u32, value: Value<'_>) -> Result<Self, Fault> {
+                match value {
+                    Value::$variant(value) => Ok(Self(value)),
+                    other => Err(wrong_wire_type(field, other, Self::WIRE_TYPE)),
+                }
+            }
+        }
+    };
+}
+
+fixed_value!(Fixed32, u32, FIXED32, Fixed32, "fixed32");
+fixed_value!(Fixed64, u64, FIXED64, Fixed64, "fixed64");
+
+pub(crate) struct Sint32(i32);
+
+impl From<Sint32> for i32 {
+    fn from(value: Sint32) -> Self {
+        value.0
+    }
+}
+
+impl FieldValue<'_> for Sint32 {
+    const PROTO_TYPE: &'static str = "sint32";
+    const WIRE_TYPE: u8 = protobuf::VARINT;
+
+    fn from_value(field: u32, value: Value<'_>) -> Result<Self, Fault> {
+        let zigzag = u32::from_value(field, value)?;
+        Ok(Self((zigzag >> 1) as i32 ^ -((zigzag & 1) as i32)))
+    }
+}
+
+pub(crate) struct StringBytes<'a>(&'a [u8]);
+
+impl<'a> From<StringBytes<'a>> for &'a [u8] {
+    fn from(value: StringBytes<'a>) -> Self {
+        value.0
+    }
+}
+
+impl<'a> FieldValue<'a> for StringBytes<'a> {
+    const PROTO_TYPE: &'static str = "string";
+    const WIRE_TYPE: u8 = protobuf::LENGTH_DELIMITED;
+
+    fn from_value(field: u32, value: Value<'a>) -> Result<Self, Fault> {
+        <&[u8]>::from_value(field, value).map(Self)
+    }
+}
+
 /// The values of one field of a message, in order, without reading them: its raw wire values.
 #[derive(Clone, Debug)]
 struct Occurrences<'a> {
@@ -222,6 +286,69 @@ impl<'a, T: FieldValue<'a>> Iterator for Repeated<'a, T> {
         Some(self.occurrences.next()?.and_then(|(offset, value)| {
             T::from_value(number, value).map_err(|fault| MessageError::new(name, offset, fault))
         }))
+    }
+}
+
+/// The values of a repeated varint field in wire order, accepting packed and unpacked
+/// occurrences in the same message. Ends after the first error.
+#[derive(Clone, Debug)]
+pub struct PackedVarints<'a, T> {
+    occurrences: Occurrences<'a>,
+    packed: Cursor<'a>,
+    offset: usize,
+    failed: bool,
+    marker: PhantomData<fn() -> T>,
+}
+
+impl<'a, T> PackedVarints<'a, T> {
+    pub(crate) fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
+        Self {
+            occurrences: Occurrences::new(message, raw, number),
+            packed: Cursor::new(&[]),
+            offset: 0,
+            failed: false,
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<'a, T: FieldValue<'a>> PackedVarints<'a, T> {
+    fn read(&mut self) -> Option<Result<T, MessageError>> {
+        let name = self.occurrences.message;
+        let number = self.occurrences.number;
+        let value = loop {
+            if self.packed.remaining() != 0 {
+                let value = self.packed.varint64("packed varint").map(Value::Varint);
+                break value;
+            }
+            let (offset, value) = match self.occurrences.next()? {
+                Ok(field) => field,
+                Err(error) => return Some(Err(error)),
+            };
+            self.offset = offset;
+            match value {
+                Value::Bytes(bytes) => self.packed = Cursor::new(bytes),
+                value => break Ok(value),
+            }
+        };
+        Some(
+            value
+                .and_then(|value| T::from_value(number, value))
+                .map_err(|fault| MessageError::new(name, self.offset, fault)),
+        )
+    }
+}
+
+impl<'a, T: FieldValue<'a>> Iterator for PackedVarints<'a, T> {
+    type Item = Result<T, MessageError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        let value = self.read()?;
+        self.failed = value.is_err();
+        Some(value)
     }
 }
 
@@ -352,7 +479,37 @@ pub enum Message<'a> {
     GameEvent(net::GameEvent<'a>),
     /// `svc_UserMessage`.
     UserMessage(net::UserMessage<'a>),
-    /// A kind this crate has no decoder for, such as the user messages of the game.
+    /// A spectator unit order.
+    SpectatorUnitOrders(dota::SpectatorUnitOrders<'a>),
+    /// An overhead alert.
+    OverheadEvent(dota::OverheadEvent),
+    /// A tracking projectile launch.
+    TrackingProjectile(dota::TrackingProjectile<'a>),
+    /// A tracking projectile was destroyed.
+    DestroyTrackingProjectile {
+        /// Projectile handle.
+        handle: i32,
+    },
+    /// Tracking projectiles targeting an entity were disjointed.
+    DodgeTrackingProjectiles {
+        /// Index of the entity.
+        entindex: i32,
+        /// Whether only attack projectiles were affected.
+        attacks_only: bool,
+    },
+    /// A linear projectile change.
+    LinearProjectile(dota::LinearProjectile<'a>),
+    /// A unit animation change.
+    UnitAnimation(dota::UnitAnimation),
+    /// A blood impact.
+    BloodImpact(dota::BloodImpact),
+    /// A structured chat event.
+    ChatEvent(dota::ChatEvent),
+    /// A shared cooldown change.
+    SharedCooldown(dota::SharedCooldown<'a>),
+    /// A particle system change.
+    ParticleManager(particles::ParticleManager<'a>),
+    /// A kind this crate has no decoder for.
     Other(u32),
 }
 
@@ -388,7 +545,10 @@ impl<'a> Message<'a> {
             kinds::svc_messages::USER_MESSAGE => {
                 Self::UserMessage(net::UserMessage::decode(payload)?)
             }
-            other => Self::Other(other),
+            kinds::base_user_messages::PARTICLE_MANAGER => {
+                Self::ParticleManager(particles::ParticleManager::decode(payload)?)
+            }
+            other => return dota::decode_message(other, payload),
         })
     }
 }

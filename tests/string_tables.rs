@@ -930,3 +930,154 @@ fn apply_message_and_apply_frame_handle_only_string_table_messages() {
     let frame = DemoMessage::decode(dotadem::FrameKind::SyncTick, &[]).unwrap();
     assert_eq!(tables.apply_frame(&frame, |_, _| {}), Ok(false));
 }
+
+fn modifier_write(entry_type: u64, parent: u32, index: u64, serial: u64) -> Vec<u8> {
+    message(&[
+        field_varint(1, entry_type),
+        field_varint(2, u64::from(parent)),
+        field_varint(3, index),
+        field_varint(4, serial),
+        field_varint(5, 0),
+    ])
+}
+
+#[test]
+fn active_modifiers_apply_in_wire_order_and_resolve_late_names() {
+    use dotadem::kinds::modifier_entries::{ACTIVE, REMOVED};
+    use dotadem::modifiers::{ActiveModifiersTable, ModifierKey};
+
+    let mut tables = StringTables::default();
+    let mut slots = [None; 2];
+    let mut live = ActiveModifiersTable::new(&mut slots);
+    let parent = 123_456;
+    let active = |serial| modifier_write(ACTIVE as u64, parent, 6, serial);
+    let removed = |serial| modifier_write(REMOVED as u64, parent, 6, serial);
+    let entries = [entry("a", &active(5)), entry("b", &active(9))];
+    assert_eq!(
+        track_initial_modifiers(&mut tables, &mut live, &entries),
+        [(0, Some(5)), (1, Some(9))]
+    );
+    let instance = live.get(0).unwrap();
+    assert_eq!(
+        instance.key,
+        ModifierKey {
+            parent_handle: parent,
+            index: 6,
+            serial_num: 5
+        }
+    );
+    assert_eq!(instance.name(&tables), None);
+    create(
+        &mut tables,
+        "ModifierNames",
+        &[entry("modifier_name", b"")],
+        Packing::default(),
+    )
+    .unwrap();
+    assert_eq!(instance.name(&tables), Some(b"modifier_name".as_slice()));
+
+    let writes = [
+        [entry("a", &active(7)), entry("b", &removed(9))],
+        [entry("a", &removed(8)), entry("b", &active(10))],
+        [
+            entry("a", &removed(7)),
+            entry("b", &modifier_write(30, parent, 6, 10)),
+        ],
+    ];
+    for (entries, expected) in
+        writes
+            .iter()
+            .zip([[Some(7), None], [None, Some(10)], [None, Some(10)]])
+    {
+        let data = encode(entries, Packing::default());
+        let bytes = update_message(0, 2, &data);
+        let update = UpdateStringTable::decode(&bytes).unwrap();
+        tables
+            .update(&update, |table, index| {
+                live.observe(table, index).unwrap();
+                assert_eq!(
+                    live.get(index).map(|instance| instance.key.serial_num),
+                    expected[index]
+                );
+            })
+            .unwrap();
+    }
+    live.clear();
+    assert_eq!(live.iter().count(), 0);
+}
+
+fn track_initial_modifiers(
+    tables: &mut StringTables,
+    live: &mut dotadem::modifiers::ActiveModifiersTable<'_>,
+    entries: &[Entry],
+) -> Vec<(usize, Option<i32>)> {
+    let data = encode(entries, Packing::default());
+    let bytes = create_message(
+        "ActiveModifiers",
+        entries.len() as u64,
+        &data,
+        Packing::default(),
+    );
+    let create = CreateStringTable::decode(&bytes).unwrap();
+    let mut observed = Vec::new();
+    tables
+        .create(&create, |table, index| {
+            let parsed = live.observe(table, index).unwrap().unwrap();
+            observed.push((index, parsed.serial_num));
+            assert_eq!(
+                live.get(index).map(|instance| instance.key.serial_num),
+                parsed.serial_num
+            );
+        })
+        .unwrap();
+    observed
+}
+
+#[test]
+fn active_modifiers_reject_malformed_writes_and_out_of_capacity_slots() {
+    use dotadem::modifiers::{ActiveModifiersError, ActiveModifiersTable};
+
+    let mut tables = StringTables::default();
+    let mut slots = [None; 1];
+    let mut live = ActiveModifiersTable::new(&mut slots);
+    let active = entry("a", &modifier_write(1, 55, 6, 5));
+    create(
+        &mut tables,
+        "ActiveModifiers",
+        &[active, entry("b", &[])],
+        Packing::default(),
+    )
+    .unwrap();
+    let table = tables.by_name("ActiveModifiers").unwrap();
+    live.observe(table, 0).unwrap();
+    let before = live.get(0).unwrap();
+    assert!(matches!(
+        live.observe(table, 1),
+        Err(ActiveModifiersError::Capacity {
+            index: 1,
+            capacity: 1
+        })
+    ));
+
+    let mut update_slot = |value: Option<&[u8]>| {
+        let mut slot = entry("a", b"");
+        slot.value = value.map(<[u8]>::to_vec);
+        let data = encode(&[slot], Packing::default());
+        let bytes = update_message(0, 1, &data);
+        let update = UpdateStringTable::decode(&bytes).unwrap();
+        tables
+            .update(&update, |table, index| {
+                let applied = live.observe(table, index);
+                if value.is_some() {
+                    assert!(matches!(applied, Err(ActiveModifiersError::Decode(_))));
+                    assert_eq!(live.get(0), Some(before));
+                } else {
+                    assert!(applied.unwrap().is_none());
+                    assert_eq!(live.get(0), None);
+                }
+            })
+            .unwrap();
+    };
+    update_slot(Some(&[0x08]));
+    update_slot(None);
+}

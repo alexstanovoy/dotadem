@@ -21,6 +21,7 @@ pub mod game_events;
 pub mod kinds;
 pub mod limits;
 pub mod message;
+pub mod modifiers;
 mod packet;
 pub mod protobuf;
 pub mod quantized;

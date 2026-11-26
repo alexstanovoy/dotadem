@@ -2,14 +2,34 @@
 
 messages! { NETWORK_BASE_TYPES in "networkbasetypes.proto";
     /// `net_Tick`: the server tick the packet belongs to.
-    Tick = "CNETMsg_Tick" {
+    Tick<'a> = "CNETMsg_Tick" {
         optional { tick: u32 = 1 }
+    }
+
+    /// A Source 2 vector.
+    Vector<'a> = "CMsgVector" {
+        optional { x: f32 = 1, y: f32 = 2, z: f32 = 3, w: f32 = 4 }
+    }
+
+    /// A Source 2 two-dimensional vector.
+    Vector2D<'a> = "CMsgVector2D" {
+        optional { x: f32 = 1, y: f32 = 2 }
+    }
+
+    /// A Source 2 Euler angle.
+    QAngle<'a> = "CMsgQAngle" {
+        optional { x: f32 = 1, y: f32 = 2, z: f32 = 3 }
+    }
+
+    /// A Source 2 quaternion.
+    Quaternion<'a> = "CMsgQuaternion" {
+        optional { x: f32 = 1, y: f32 = 2, z: f32 = 3, w: f32 = 4 }
     }
 }
 
 messages! { NET_MESSAGES in "netmessages.proto";
     /// `svc_ServerInfo`: what the server is and how its classes and clock are set up.
-    ServerInfo = "CSVCMsg_ServerInfo" {
+    ServerInfo<'a> = "CSVCMsg_ServerInfo" {
         optional {
             protocol: i32 = 1,
             server_count: i32 = 2,
@@ -25,7 +45,7 @@ messages! { NET_MESSAGES in "netmessages.proto";
     }
 
     /// A class of entities by its id.
-    ClassEntry = "CSVCMsg_ClassInfo.class_t" {
+    ClassEntry<'a> = "CSVCMsg_ClassInfo.class_t" {
         optional {
             class_id: i32 = 1,
             class_name: &'a str = 3,
@@ -33,13 +53,13 @@ messages! { NET_MESSAGES in "netmessages.proto";
     }
 
     /// `svc_ClassInfo`: the entity classes.
-    ClassInfo = "CSVCMsg_ClassInfo" {
+    ClassInfo<'a> = "CSVCMsg_ClassInfo" {
         optional { create_on_client: bool = 1 }
         messages { classes: ClassEntry = 2 }
     }
 
     /// `svc_CreateStringTable`: a table and its first rows.
-    CreateStringTable = "CSVCMsg_CreateStringTable" {
+    CreateStringTable<'a> = "CSVCMsg_CreateStringTable" {
         optional {
             name: &'a str = 1,
             num_entries: i32 = 2,
@@ -55,7 +75,7 @@ messages! { NET_MESSAGES in "netmessages.proto";
     }
 
     /// `svc_UpdateStringTable`: changes to the rows of a table.
-    UpdateStringTable = "CSVCMsg_UpdateStringTable" {
+    UpdateStringTable<'a> = "CSVCMsg_UpdateStringTable" {
         optional {
             table_id: i32 = 1,
             num_changed_entries: i32 = 2,
@@ -64,7 +84,7 @@ messages! { NET_MESSAGES in "netmessages.proto";
     }
 
     /// `svc_ClearAllStringTables`.
-    ClearAllStringTables = "CSVCMsg_ClearAllStringTables" {
+    ClearAllStringTables<'a> = "CSVCMsg_ClearAllStringTables" {
         optional {
             mapname: &'a str = 1,
             create_tables_skipped: bool = 3,
@@ -72,7 +92,7 @@ messages! { NET_MESSAGES in "netmessages.proto";
     }
 
     /// The baseline an entity takes instead of the one of its class.
-    AlternateBaseline = "CSVCMsg_PacketEntities.alternate_baseline_t" {
+    AlternateBaseline<'a> = "CSVCMsg_PacketEntities.alternate_baseline_t" {
         optional {
             entity_index: i32 = 1,
             baseline_index: i32 = 2,
@@ -81,7 +101,7 @@ messages! { NET_MESSAGES in "netmessages.proto";
 
     /// `svc_PacketEntities`: the entities that were created, updated or deleted. The entity
     /// data is a bit stream, see the entity stage of the crate.
-    PacketEntities = "CSVCMsg_PacketEntities" {
+    PacketEntities<'a> = "CSVCMsg_PacketEntities" {
         optional {
             max_entries: i32 = 1,
             updated_entries: i32 = 2,
@@ -102,7 +122,7 @@ messages! { NET_MESSAGES in "netmessages.proto";
     }
 
     /// A field's alternative serializer, when the field is a pointer that may point to several.
-    PolymorphicType = "ProtoFlattenedSerializerField_t.polymorphic_field_t" {
+    PolymorphicType<'a> = "ProtoFlattenedSerializerField_t.polymorphic_field_t" {
         optional {
             polymorphic_field_serializer_name_sym: i32 = 1,
             polymorphic_field_serializer_version: i32 = 2,
@@ -111,7 +131,7 @@ messages! { NET_MESSAGES in "netmessages.proto";
 
     /// A field of a flattened serializer: its type, name and how it is encoded. Names are
     /// indices into the symbols of the message.
-    SerializerFieldEntry = "ProtoFlattenedSerializerField_t" {
+    SerializerFieldEntry<'a> = "ProtoFlattenedSerializerField_t" {
         optional {
             var_type_sym: i32 = 1,
             var_name_sym: i32 = 2,
@@ -127,7 +147,7 @@ messages! { NET_MESSAGES in "netmessages.proto";
     }
 
     /// A flattened serializer: a name, a version and the indices of its fields.
-    SerializerEntry = "ProtoFlattenedSerializer_t" {
+    SerializerEntry<'a> = "ProtoFlattenedSerializer_t" {
         optional {
             serializer_name_sym: i32 = 1,
             serializer_version: i32 = 2,
@@ -137,7 +157,7 @@ messages! { NET_MESSAGES in "netmessages.proto";
 
     /// `svc_FlattenedSerializer`, also the content of `DEM_SendTables`: the layouts of the
     /// entity classes.
-    FlattenedSerializer = "CSVCMsg_FlattenedSerializer" {
+    FlattenedSerializer<'a> = "CSVCMsg_FlattenedSerializer" {
         repeated { symbols: &'a str = 2 }
         messages {
             serializers: SerializerEntry = 1,
@@ -147,7 +167,7 @@ messages! { NET_MESSAGES in "netmessages.proto";
 
     /// `svc_UserMessage`: a user message wrapped in a net message. Dota 2 sends its user messages
     /// as net messages of their own kind instead.
-    UserMessage = "CSVCMsg_UserMessage" {
+    UserMessage<'a> = "CSVCMsg_UserMessage" {
         optional {
             msg_type: i32 = 1,
             msg_data: &'a [u8] = 2,
@@ -158,7 +178,7 @@ messages! { NET_MESSAGES in "netmessages.proto";
 
 messages! { GAME_EVENTS in "gameevents.proto";
     /// A key definition inside a game event descriptor.
-    GameEventDescriptorKey = "CMsgSource1LegacyGameEventList.key_t" {
+    GameEventDescriptorKey<'a> = "CMsgSource1LegacyGameEventList.key_t" {
         optional {
             key_type as "type": i32 = 1,
             name: &'a str = 2,
@@ -166,7 +186,7 @@ messages! { GAME_EVENTS in "gameevents.proto";
     }
 
     /// A game event's description in the list.
-    GameEventDescriptor = "CMsgSource1LegacyGameEventList.descriptor_t" {
+    GameEventDescriptor<'a> = "CMsgSource1LegacyGameEventList.descriptor_t" {
         optional {
             eventid: i32 = 1,
             name: &'a str = 2,
@@ -175,12 +195,12 @@ messages! { GAME_EVENTS in "gameevents.proto";
     }
 
     /// `GE_Source1LegacyGameEventList`: the game events the server sends, by id.
-    GameEventList = "CMsgSource1LegacyGameEventList" {
+    GameEventList<'a> = "CMsgSource1LegacyGameEventList" {
         messages { descriptors: GameEventDescriptor = 1 }
     }
 
     /// One typed key value inside a game event.
-    GameEventKey = "CMsgSource1LegacyGameEvent.key_t" {
+    GameEventKey<'a> = "CMsgSource1LegacyGameEvent.key_t" {
         optional {
             key_type as "type": i32 = 1,
             val_string: &'a str = 2,
@@ -194,7 +214,7 @@ messages! { GAME_EVENTS in "gameevents.proto";
     }
 
     /// `GE_Source1LegacyGameEvent`: one game event with its positional key values.
-    GameEvent = "CMsgSource1LegacyGameEvent" {
+    GameEvent<'a> = "CMsgSource1LegacyGameEvent" {
         optional {
             event_name: &'a str = 1,
             eventid: i32 = 2,

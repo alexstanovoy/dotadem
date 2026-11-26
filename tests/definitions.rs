@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dotadem::definitions::{self, Label};
 
-const FILES: [(&str, &str); 7] = [
+const FILES: [(&str, &str); 9] = [
     ("demo.proto", include_str!("../proto/demo.proto")),
     (
         "netmessages.proto",
@@ -31,6 +31,14 @@ const FILES: [(&str, &str); 7] = [
     (
         "dota_shared_enums.proto",
         include_str!("../proto/dota_shared_enums.proto"),
+    ),
+    (
+        "dota_modifiers.proto",
+        include_str!("../proto/dota_modifiers.proto"),
+    ),
+    (
+        "dota_commonmessages.proto",
+        include_str!("../proto/dota_commonmessages.proto"),
     ),
 ];
 const SOURCE_NOTE: &str = include_str!("../proto/SOURCE.md");

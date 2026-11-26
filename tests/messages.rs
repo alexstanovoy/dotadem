@@ -4,7 +4,9 @@
 mod common;
 
 use common::*;
-use dotadem::kinds::{base_game_events, demo_commands, net_messages, svc_messages};
+use dotadem::kinds::{
+    base_game_events, demo_commands, dota_user_messages, net_messages, svc_messages,
+};
 use dotadem::message::{Decode, demo, net};
 use dotadem::{Demo, DemoMessage, FrameKind, Message};
 
@@ -448,7 +450,10 @@ fn net_messages_decode_by_kind_and_unknown_kinds_are_not_read() {
         decode(base_game_events::SOURCE1_LEGACY_GAME_EVENT, &[]),
         Message::GameEvent(_)
     ));
-    assert_eq!(decode(466, &[0xff, 0xff]), Message::Other(466));
+    assert_eq!(
+        decode(dota_user_messages::COMBAT_HERO_POSITIONS, &[0xff, 0xff]),
+        Message::Other(dota_user_messages::COMBAT_HERO_POSITIONS)
+    );
     assert_eq!(decode(u32::MAX, &[]), Message::Other(u32::MAX));
 }
 
@@ -475,7 +480,7 @@ fn the_frame_and_net_message_decoders_read_a_whole_synthetic_demo() {
     let packet = packet_payload(&[
         (net_messages::TICK, &tick),
         (svc_messages::CREATE_STRING_TABLE, &created),
-        (466, &[1, 2, 3]),
+        (dota_user_messages::COMBAT_HERO_POSITIONS, &[1, 2, 3]),
     ]);
     let file = demo(&[
         frame(
@@ -503,7 +508,10 @@ fn the_frame_and_net_message_decoders_read_a_whole_synthetic_demo() {
     assert!(
         matches!(decoded[1], Message::CreateStringTable(t) if t.name == Some("instancebaseline") && t.num_entries == Some(163))
     );
-    assert_eq!(decoded[2], Message::Other(466));
+    assert_eq!(
+        decoded[2],
+        Message::Other(dota_user_messages::COMBAT_HERO_POSITIONS)
+    );
 }
 
 #[test]

@@ -127,11 +127,19 @@ fn copy(
     // Both fit usize: `offset <= output.len()` and `len <= room`.
     let (len, offset) = (len as usize, offset as usize);
     let start = output.len() - offset;
-    if offset >= len {
+    if offset == 1 {
+        output.resize(output.len() + len, output[start]);
+    } else if offset >= len {
         output.extend_from_within(start..start + len);
     } else {
-        for index in start..start + len {
-            output.push(output[index]);
+        // Each copy doubles the available prefix of the repeating pattern.
+        let mut copied = offset;
+        output.extend_from_within(start..start + offset);
+        while copied < len {
+            let chunk = copied.min(len - copied);
+            let prefix = start + offset;
+            output.extend_from_within(prefix..prefix + chunk);
+            copied += chunk;
         }
     }
     Ok(())

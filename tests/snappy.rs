@@ -93,6 +93,26 @@ fn copy_of_offset_one_repeats_a_single_byte() {
 }
 
 #[test]
+fn overlapping_copies_repeat_the_suffix_for_every_offset_and_length() {
+    let literal: Vec<u8> = (0..64).collect();
+    for len in 2..=64 {
+        for offset in 1..len {
+            let block = Snappy::declaring((literal.len() + len) as u64)
+                .literal(&literal)
+                .copy2(len as u8, offset as u16)
+                .build();
+            let mut expected = literal.clone();
+            expected.extend(literal[literal.len() - offset..].iter().cycle().take(len));
+            assert_eq!(
+                decompress(&block, LIMIT).unwrap(),
+                expected,
+                "offset {offset}, length {len}"
+            );
+        }
+    }
+}
+
+#[test]
 fn densest_valid_block_is_not_mistaken_for_an_impossible_length() {
     let mut block = Snappy::declaring(1 + 64 * 100).literal(b"a");
     for _ in 0..100 {

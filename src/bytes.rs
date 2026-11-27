@@ -42,7 +42,13 @@ impl<'a> Cursor<'a> {
     }
 
     pub(crate) fn u8(&mut self, what: &'static str) -> Result<u8, Fault> {
-        Ok(self.array::<1>(what)?[0])
+        let byte = *self.data.get(self.pos).ok_or(Fault::Truncated {
+            what,
+            needed: 1,
+            available: 0,
+        })?;
+        self.pos += 1;
+        Ok(byte)
     }
 
     pub(crate) fn varint32(&mut self, what: &'static str) -> Result<u32, Fault> {
@@ -65,18 +71,17 @@ pub(crate) fn varint(
     assert!(bits == 32 || bits == 64, "varints are 32 or 64 bits wide");
     let last_group = bits.div_ceil(7) - 1;
     let mut value = 0u64;
-    for group in 0..=last_group {
+    for group in 0..last_group {
         let byte = next_byte()?;
-        let payload = u64::from(byte & 0x7f);
-        let shift = 7 * group;
-        // The last group only has room for the bits that are left of the type's width.
-        if group == last_group && (payload >> (bits - shift)) != 0 {
-            return Err(Fault::VarintOverflow { what, bits });
+        if byte < 0x80 {
+            return Ok(value | (u64::from(byte) << (7 * group)));
         }
-        value |= payload << shift;
-        if byte & 0x80 == 0 {
-            return Ok(value);
-        }
+        value |= u64::from(byte & 0x7f) << (7 * group);
     }
-    Err(Fault::VarintOverflow { what, bits })
+    let last = u64::from(next_byte()?);
+    let shift = 7 * last_group;
+    if last >= 1 << (bits - shift) {
+        return Err(Fault::VarintOverflow { what, bits });
+    }
+    Ok(value | (last << shift))
 }

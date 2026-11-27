@@ -61,6 +61,53 @@ fn zero_bits_read_zero_at_the_end_of_the_data() {
 }
 
 #[test]
+fn peeking_zero_pads_at_every_offset_and_leaves_position_unchanged() {
+    let bytes = [0xda, 0x29, 0xcd, 0xff, 0x60, 0x96, 0x02, 0xac, 0x23, 0x41];
+    for position in 0..=bytes.len() * 8 {
+        let mut reader = BitReader::new(&bytes);
+        reader.skip_bits("test", position as u64).unwrap();
+        for count in 0..=32 {
+            let expected = (0..count).fold(0, |value, bit| {
+                let source = position + bit as usize;
+                let byte = bytes.get(source / 8).copied().unwrap_or(0);
+                value | (u32::from((byte >> (source % 8)) & 1) << bit)
+            });
+            assert_eq!(
+                reader.peek_bits(count),
+                expected,
+                "position {position}, count {count}"
+            );
+            assert_eq!(reader.position(), position as u64);
+        }
+    }
+}
+
+#[test]
+fn bit_runs_append_complete_and_partial_bytes_at_every_alignment() {
+    let input = [0x23, 0x00, 0xff, 0x6d, 0xb4];
+    for shift in 0..8 {
+        for tail in 0..8 {
+            let mut writer = BitWriter::default();
+            writer.bits(0, shift).bytes(&input).bits(0xff, tail);
+            let bytes = writer.finish();
+            let mut reader = BitReader::new(&bytes);
+            reader.read_bits(shift).unwrap();
+            let mut out = vec![0x36];
+            reader
+                .read_bits_into(40 + u64::from(tail), &mut out)
+                .unwrap();
+            let mut expected = vec![0x36];
+            expected.extend_from_slice(&input);
+            if tail != 0 {
+                expected.push((1 << tail) - 1);
+            }
+            assert_eq!(out, expected, "shift {shift}, tail {tail}");
+            assert_eq!(reader.position(), 40 + u64::from(shift + tail));
+        }
+    }
+}
+
+#[test]
 fn a_terminated_string_stops_at_the_zero_and_leaves_the_rest() {
     let mut writer = BitWriter::default();
     writer.bits(1, 3).bytes(b"key").bits(0, 8).bytes(b"next");

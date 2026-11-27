@@ -58,7 +58,17 @@ impl<'a> BitReader<'a> {
     ///
     /// When the stream has ended.
     pub fn read_bit(&mut self) -> Result<bool, Fault> {
-        Ok(self.read_bits(1)? != 0)
+        let byte = self
+            .data
+            .get((self.position / 8) as usize)
+            .ok_or(Fault::TruncatedBits {
+                what: "bits",
+                needed: 1,
+                available: 0,
+            })?;
+        let value = byte & (1 << (self.position % 8)) != 0;
+        self.position += 1;
+        Ok(value)
     }
 
     /// The next `count` bits (0 to 32) without reading them; bits past the end of the stream
@@ -80,11 +90,19 @@ impl<'a> BitReader<'a> {
     fn peek_unchecked(&self, count: u32) -> u32 {
         let byte = (self.position / 8) as usize;
         let shift = self.position % 8;
-        let mut word = 0u64;
-        for (index, &next) in self.data.iter().skip(byte).take(5).enumerate() {
-            word |= u64::from(next) << (8 * index);
-        }
-        // 32 bits starting up to 7 bits into a byte span 5 bytes.
+        let data = &self.data[byte..];
+        let word = if count <= 8 {
+            match data.first_chunk() {
+                Some(bytes) => u64::from(u16::from_le_bytes(*bytes)),
+                None => u64::from(data.first().copied().unwrap_or(0)),
+            }
+        } else if let Some(bytes) = data.first_chunk() {
+            u64::from_le_bytes(*bytes)
+        } else {
+            let mut bytes = [0; 8];
+            bytes[..data.len()].copy_from_slice(data);
+            u64::from_le_bytes(bytes)
+        };
         ((word >> shift) & ((1u64 << count) - 1)) as u32
     }
 
@@ -203,13 +221,9 @@ impl<'a> BitReader<'a> {
         if shift == 0 {
             return Ok(Cow::Borrowed(&self.data[start..start + len]));
         }
-        // The bytes need `len * 8` bits from `shift` bits into `start`: they end inside
-        // byte `start + len`, which exists.
-        let bytes = self.data[start..=start + len]
-            .windows(2)
-            .map(|pair| (pair[0] >> shift) | (pair[1] << (8 - shift)))
-            .collect();
-        Ok(Cow::Owned(bytes))
+        Ok(Cow::Owned(
+            shifted_bytes(&self.data[start..=start + len], shift).collect(),
+        ))
     }
 
     /// Reads bytes up to a zero byte or until `limit` bytes are read, appending them to `out`
@@ -238,7 +252,14 @@ impl<'a> BitReader<'a> {
         self.check("bits", count)?;
         let whole =
             usize::try_from(count / 8).expect("the bits are in the data, which is in memory");
-        out.extend_from_slice(&self.read_bytes(whole)?);
+        let start = (self.position / 8) as usize;
+        let shift = (self.position % 8) as u32;
+        if shift == 0 {
+            out.extend_from_slice(&self.data[start..start + whole]);
+        } else {
+            out.extend(shifted_bytes(&self.data[start..=start + whole], shift));
+        }
+        self.position += (whole as u64) * 8;
         let rest = (count % 8) as u32;
         if rest > 0 {
             out.push(self.read_bits(rest)? as u8);
@@ -257,4 +278,11 @@ impl<'a> BitReader<'a> {
         }
         Ok(())
     }
+}
+
+// A shifted run needs one extra source byte for the high bits of its last byte.
+fn shifted_bytes(data: &[u8], shift: u32) -> impl ExactSizeIterator<Item = u8> + '_ {
+    data.iter()
+        .zip(&data[1..])
+        .map(move |(&low, &high)| (low >> shift) | (high << (8 - shift)))
 }

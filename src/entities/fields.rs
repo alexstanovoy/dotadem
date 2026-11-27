@@ -1,7 +1,7 @@
 //! Reading one entity update: the list of field paths, then the value of each.
 
 use super::EntityFault;
-use super::state::{Item, PreparedEdits, State, Write, pack};
+use super::state::{Edits, Item, PreparedEdits, State, Write, pack};
 use crate::bits::BitReader;
 use crate::decoder::{Decoder, Value};
 use crate::field_path::{FieldPath, MAX_DEPTH, MAX_INDEX, read_field_paths};
@@ -16,6 +16,19 @@ pub(super) struct Scratch {
     /// The alternatives polymorphic pointers were set to earlier in the update: the state does
     /// not have them yet.
     alternatives: Vec<(u64, Option<u32>)>,
+    recycled_edits: Vec<Edits>,
+}
+
+impl Scratch {
+    pub(super) fn recycle(&mut self, mut edits: Edits) {
+        const MAX_RECYCLED_EDITS: usize = 512;
+        const MAX_BUFFER_CAPACITY: usize = 32;
+        if self.recycled_edits.len() < MAX_RECYCLED_EDITS
+            && edits.retain_capacity(MAX_BUFFER_CAPACITY)
+        {
+            self.recycled_edits.push(edits);
+        }
+    }
 }
 
 /// The most elements a vector at `depth` (the number of components of its path) can have: the
@@ -40,6 +53,7 @@ pub(super) fn stage_update(
         paths,
         items,
         alternatives,
+        recycled_edits,
     } = scratch;
     paths.clear();
     items.clear();
@@ -86,39 +100,54 @@ pub(super) fn stage_update(
             path: *path,
             fault,
         })?;
-        let write = match (field.kind(), value) {
-            (FieldKind::Vector { .. }, Value::U32(count)) => {
-                let limit = vector_limit(path.depth());
-                if count > limit {
-                    return Err(EntityFault::VectorLength {
-                        number,
-                        path: *path,
-                        count,
-                        limit,
-                    });
-                }
-                Write::VectorLength(count)
-            }
-            (FieldKind::Pointer(_), Value::Bool(set)) => Write::Pointer(set),
-            (FieldKind::PolymorphicPointer(_), Value::Pointer(alternative)) => {
-                alternatives.push((key, alternative));
-                Write::Alternative(alternative)
-            }
-            (_, value) => {
-                debug_assert!(!matches!(
-                    decoder,
-                    Decoder::Pointer | Decoder::PolymorphicPointer { .. }
-                ));
-                Write::Value(value)
-            }
-        };
+        let write = classify_write(field.kind(), value, number, path, key, alternatives)?;
         items.push(Item {
             key,
             depth: path.depth(),
             write,
         });
     }
-    state.prepare_apply(items).map_err(Into::into)
+    state
+        .prepare_apply(items, recycled_edits.pop().unwrap_or_default())
+        .map_err(Into::into)
+}
+
+fn classify_write(
+    kind: &FieldKind,
+    value: Value,
+    number: usize,
+    path: &FieldPath,
+    key: u64,
+    alternatives: &mut Vec<(u64, Option<u32>)>,
+) -> Result<Write, EntityFault> {
+    Ok(match (kind, value) {
+        (FieldKind::Vector { .. }, Value::U32(count)) => {
+            let limit = vector_limit(path.depth());
+            if count > limit {
+                return Err(EntityFault::VectorLength {
+                    number,
+                    path: *path,
+                    count,
+                    limit,
+                });
+            }
+            Write::VectorLength(count)
+        }
+        (FieldKind::Pointer(_), Value::Bool(set)) => Write::Pointer(set),
+        (FieldKind::PolymorphicPointer(_), Value::Pointer(alternative)) => {
+            alternatives.push((key, alternative));
+            Write::Alternative(alternative)
+        }
+        (_, value) => {
+            debug_assert!(!matches!(
+                kind,
+                FieldKind::Pointer(_)
+                    | FieldKind::PolymorphicPointer(_)
+                    | FieldKind::Value(Decoder::Pointer | Decoder::PolymorphicPointer { .. })
+            ));
+            Write::Value(value)
+        }
+    })
 }
 
 /// Reads an update of an entity of the class laid out by `root` and applies it to `state`: all
@@ -135,6 +164,6 @@ pub(super) fn read_update(
     scratch: &mut Scratch,
 ) -> Result<(), EntityFault> {
     let edits = stage_update(serializers, root, reader, state, scratch)?;
-    edits.commit(state);
+    scratch.recycle(edits.commit(state));
     Ok(())
 }

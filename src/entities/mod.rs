@@ -581,6 +581,7 @@ pub struct Entities {
     deferred_bytes: usize,
     events: Vec<Event>,
     changed: Vec<FieldPath>,
+    staged_changed: Vec<FieldPath>,
     ops: Vec<Op>,
     scratch: Scratch,
 }
@@ -612,6 +613,7 @@ impl Entities {
             deferred_bytes: 0,
             events: Vec::new(),
             changed: Vec::new(),
+            staged_changed: Vec::new(),
             ops: Vec::new(),
             scratch: Scratch::default(),
         }
@@ -807,19 +809,24 @@ impl Entities {
         let generation = self.invalidate_baselines(tables);
         self.ops.clear();
         let changed_base = if clear_events { 0 } else { self.changed.len() };
-        let mut staged_changed = Vec::new();
+        let mut staged_changed = std::mem::take(&mut self.staged_changed);
         if let Err(error) =
             self.read_message(body, tables, generation, changed_base, &mut staged_changed)
         {
             // Dropping `self.ops` releases every staged budget reservation automatically.
             self.ops.clear();
+            staged_changed.clear();
+            self.staged_changed = staged_changed;
             return Err(error);
         }
         if clear_events {
             self.events.clear();
-            self.changed.clear();
+            std::mem::swap(&mut self.changed, &mut staged_changed);
+            staged_changed.clear();
+        } else {
+            self.changed.append(&mut staged_changed);
         }
-        self.changed.extend(staged_changed);
+        self.staged_changed = staged_changed;
         let mut ops = std::mem::take(&mut self.ops);
         self.run(&mut ops, body, generation);
         ops.clear();
@@ -1141,48 +1148,28 @@ impl Entities {
                     alternate_baseline,
                     state,
                     baseline_copy,
-                } => {
-                    let entity = Entity {
-                        index: target.index,
-                        serial: target.serial,
-                        class_id: target.class_id,
-                        spawn_group_handle,
-                        active: true,
-                        alternate_baseline,
-                        state,
-                    };
-                    self.slots[target.index as usize] = Some(entity);
-                    self.event(EventKind::Created, target, 0..0);
-                    self.event(EventKind::Entered, target, 0..0);
-                    if let Some(copy) = baseline_copy {
-                        self.entity_baselines[target.index as usize][1 - body.baseline] =
-                            Some(copy);
-                    }
-                }
+                } => self.commit_create(
+                    target,
+                    spawn_group_handle,
+                    alternate_baseline,
+                    state,
+                    baseline_copy,
+                    body.baseline,
+                ),
                 Op::Recreate {
                     target,
                     alternate_baseline,
                     state,
                     baseline_copy,
                     changed,
-                } => {
-                    let Some(entity) = self.matching(target) else {
-                        continue;
-                    };
-                    let was_active = std::mem::replace(&mut entity.active, true);
-                    entity.alternate_baseline = alternate_baseline;
-                    entity.state = state;
-                    if let Some(copy) = baseline_copy {
-                        self.entity_baselines[target.index as usize][1 - body.baseline] =
-                            Some(copy);
-                    }
-                    if !was_active {
-                        self.event(EventKind::Entered, target, 0..0);
-                    }
-                    if !changed.is_empty() {
-                        self.event(EventKind::Updated, target, changed);
-                    }
-                }
+                } => self.commit_recreate(
+                    target,
+                    alternate_baseline,
+                    state,
+                    baseline_copy,
+                    changed,
+                    body.baseline,
+                ),
                 Op::Update {
                     target,
                     edits,
@@ -1190,26 +1177,15 @@ impl Entities {
                     silent,
                 } => {
                     if let Some(entity) = self.matching(target) {
-                        edits.commit(&mut entity.state);
+                        let buffers = edits.commit(&mut entity.state);
+                        self.scratch.recycle(buffers);
                         if !silent {
                             self.event(EventKind::Updated, target, changed);
                         }
                     }
                 }
-                Op::Enter(target) => {
-                    if let Some(entity) = self.matching(target)
-                        && !std::mem::replace(&mut entity.active, true)
-                    {
-                        self.event(EventKind::Entered, target, 0..0);
-                    }
-                }
-                Op::Leave(target) => {
-                    if let Some(entity) = self.matching(target)
-                        && std::mem::replace(&mut entity.active, false)
-                    {
-                        self.event(EventKind::Left, target, 0..0);
-                    }
-                }
+                Op::Enter(target) => self.set_active(target, true),
+                Op::Leave(target) => self.set_active(target, false),
                 Op::Delete(target) => {
                     if self.matching(target).is_some() {
                         self.slots[target.index as usize] = None;
@@ -1219,12 +1195,80 @@ impl Entities {
                 }
             }
         }
-        // Apply packet-level alternate baselines to surviving entities (e.g., update-only or
-        // empty packets assigning an alternate baseline for a future Recreate).
+        self.assign_alternate_baselines(body, generation);
+    }
+
+    fn set_active(&mut self, target: Target, active: bool) {
+        if let Some(entity) = self.matching(target)
+            && std::mem::replace(&mut entity.active, active) != active
+        {
+            let kind = if active {
+                EventKind::Entered
+            } else {
+                EventKind::Left
+            };
+            self.event(kind, target, 0..0);
+        }
+    }
+
+    fn assign_alternate_baselines(&mut self, body: &Body<'_>, generation: u64) {
+        // Assign the alternate baselines after applying updates, including for untouched entities.
         for &(index, entry) in &body.alternate_baselines {
             if let Some(entity) = self.slots[index as usize].as_mut() {
                 entity.alternate_baseline = entry.map(|entry| (generation, entry));
             }
+        }
+    }
+
+    fn commit_create(
+        &mut self,
+        target: Target,
+        spawn_group_handle: u32,
+        alternate_baseline: Option<(u64, usize)>,
+        state: State,
+        baseline_copy: Option<Arc<State>>,
+        baseline: usize,
+    ) {
+        let entity = Entity {
+            index: target.index,
+            serial: target.serial,
+            class_id: target.class_id,
+            spawn_group_handle,
+            active: true,
+            alternate_baseline,
+            state,
+        };
+        self.slots[target.index as usize] = Some(entity);
+        self.event(EventKind::Created, target, 0..0);
+        self.event(EventKind::Entered, target, 0..0);
+        if let Some(copy) = baseline_copy {
+            self.entity_baselines[target.index as usize][1 - baseline] = Some(copy);
+        }
+    }
+
+    fn commit_recreate(
+        &mut self,
+        target: Target,
+        alternate_baseline: Option<(u64, usize)>,
+        state: State,
+        baseline_copy: Option<Arc<State>>,
+        changed: Range<u32>,
+        baseline: usize,
+    ) {
+        let Some(entity) = self.matching(target) else {
+            return;
+        };
+        let was_active = std::mem::replace(&mut entity.active, true);
+        entity.alternate_baseline = alternate_baseline;
+        entity.state = state;
+        if let Some(copy) = baseline_copy {
+            self.entity_baselines[target.index as usize][1 - baseline] = Some(copy);
+        }
+        if !was_active {
+            self.event(EventKind::Entered, target, 0..0);
+        }
+        if !changed.is_empty() {
+            self.event(EventKind::Updated, target, changed);
         }
     }
 

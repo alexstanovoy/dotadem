@@ -258,11 +258,14 @@ impl State {
 
     /// Stages `items` against `self` and reserves any net budget increase without mutating `self`.
     /// Call [`PreparedEdits::commit`] to apply infallibly, or drop it to release the reservation.
-    pub(super) fn prepare_apply(&self, items: &[Item]) -> Result<PreparedEdits, OverBudget> {
+    pub(super) fn prepare_apply(
+        &self,
+        items: &mut Vec<Item>,
+        mut edits: Edits,
+    ) -> Result<PreparedEdits, OverBudget> {
         debug_assert!(items.windows(2).all(|pair| pair[0].key < pair[1].key));
-        let mut edits = Edits::default();
         let mut position = 0;
-        for item in items {
+        for item in items.drain(..) {
             position += self.keys[position..].partition_point(|&key| key < item.key);
             self.edit(item, position, &mut edits);
         }
@@ -309,16 +312,16 @@ impl State {
         edits.drop(from..to);
     }
 
-    fn edit(&self, item: &Item, position: usize, edits: &mut Edits) {
+    fn edit(&self, item: Item, position: usize, edits: &mut Edits) {
         let key = item.key;
-        match &item.write {
-            Write::Value(value) => self.put(position, key, value.clone(), edits),
+        match item.write {
+            Write::Value(value) => self.put(position, key, value, edits),
             Write::VectorLength(count) => {
                 let live = self.live_at(position, key, edits);
-                if live || *count > 0 {
-                    self.put(position, key, Value::U32(*count), edits);
+                if live || count > 0 {
+                    self.put(position, key, Value::U32(count), edits);
                 }
-                self.drop_below(position, key, item.depth, *count, false, edits);
+                self.drop_below(position, key, item.depth, count, false, edits);
             }
             Write::Pointer(true) => {
                 if !self.live_at(position, key, edits) {
@@ -330,10 +333,10 @@ impl State {
             }
             Write::Alternative(Some(alternative)) => {
                 let same = self.live_at(position, key, edits)
-                    && self.values[position] == Value::Pointer(Some(*alternative));
+                    && self.values[position] == Value::Pointer(Some(alternative));
                 if !same {
                     self.drop_below(position, key, item.depth, 0, false, edits);
-                    self.put(position, key, Value::Pointer(Some(*alternative)), edits);
+                    self.put(position, key, Value::Pointer(Some(alternative)), edits);
                 }
             }
         }
@@ -341,14 +344,28 @@ impl State {
 }
 
 /// The overwrites, inserts and drops of one update, in ascending order of position.
-#[derive(Default)]
-struct Edits {
+#[derive(Debug, Default)]
+pub(super) struct Edits {
     updates: Vec<(usize, Value)>,
     inserts: Vec<Insert>,
     drops: Vec<Range<usize>>,
 }
 
 impl Edits {
+    /// Retain only small buffers from earlier packets.
+    pub(super) fn retain_capacity(&mut self, limit: usize) -> bool {
+        if self.updates.capacity() > limit {
+            self.updates = Vec::new();
+        }
+        if self.inserts.capacity() > limit {
+            self.inserts = Vec::new();
+        }
+        if self.drops.capacity() > limit {
+            self.drops = Vec::new();
+        }
+        self.updates.capacity() + self.inserts.capacity() + self.drops.capacity() > 0
+    }
+
     /// Inserts `range` into `self.drops`, keeping all ranges sorted and strictly disjoint.
     fn drop(&mut self, mut range: Range<usize>) {
         if range.start >= range.end {
@@ -404,20 +421,19 @@ impl Edits {
         }
         let reserved_values = added_values.saturating_sub(removed_values);
         let reserved_bytes = added_bytes.saturating_sub(removed_bytes);
-        if reserved_values > 0 || reserved_bytes > 0 {
+        let reservation = if reserved_values > 0 || reserved_bytes > 0 {
             state.budget.reserve(reserved_values, reserved_bytes)?;
-        }
+            Some((state.budget.clone(), reserved_values, reserved_bytes))
+        } else {
+            None
+        };
         Ok(PreparedEdits {
-            updates: self.updates,
-            inserts: self.inserts,
-            drops: self.drops,
+            edits: self,
             removed_values,
             added_values,
             removed_bytes,
             added_bytes,
-            reserved_values,
-            reserved_bytes,
-            budget: state.budget.clone(),
+            reservation,
         })
     }
 }
@@ -426,56 +442,57 @@ impl Edits {
 /// [`commit`](Self::commit) releases the reservation.
 #[derive(Debug)]
 pub(super) struct PreparedEdits {
-    updates: Vec<(usize, Value)>,
-    inserts: Vec<Insert>,
-    drops: Vec<Range<usize>>,
+    edits: Edits,
     removed_values: usize,
     added_values: usize,
     removed_bytes: usize,
     added_bytes: usize,
-    reserved_values: usize,
-    reserved_bytes: usize,
-    budget: Budget,
+    reservation: Option<(Budget, usize, usize)>,
 }
 
 impl Drop for PreparedEdits {
     fn drop(&mut self) {
-        if self.reserved_values > 0 || self.reserved_bytes > 0 {
-            self.budget
-                .release(self.reserved_values, self.reserved_bytes);
+        if let Some((budget, values, bytes)) = &self.reservation {
+            budget.release(*values, *bytes);
         }
     }
 }
 
 impl PreparedEdits {
-    /// Applies every staged overwrite, insert, and drop to `state` infallibly.
-    pub(super) fn commit(mut self, state: &mut State) {
-        self.reserved_values = 0;
-        self.reserved_bytes = 0;
+    /// Applies the staged edits to `state` and returns the emptied buffers.
+    pub(super) fn commit(mut self, state: &mut State) -> Edits {
+        self.reservation = None;
         let release_values = self.removed_values.saturating_sub(self.added_values);
         let release_bytes = self.removed_bytes.saturating_sub(self.added_bytes);
         if release_values > 0 || release_bytes > 0 {
             state.budget.release(release_values, release_bytes);
         }
-        if self.updates.is_empty() && self.inserts.is_empty() && self.drops.is_empty() {
-            return;
+        if self.edits.updates.is_empty()
+            && self.edits.inserts.is_empty()
+            && self.edits.drops.is_empty()
+        {
+            return std::mem::take(&mut self.edits);
         }
         state.bytes = state.bytes - self.removed_bytes + self.added_bytes;
-        for (position, value) in std::mem::take(&mut self.updates) {
+        for (position, value) in self.edits.updates.drain(..) {
             state.values[position] = value;
         }
-        if self.inserts.is_empty() && self.drops.is_empty() {
-            debug_assert_eq!(
-                state.bytes,
-                state.values.iter().map(value_bytes).sum::<usize>()
-            );
-            return;
+        if !self.edits.inserts.is_empty() || !self.edits.drops.is_empty() {
+            self.rewrite(state);
         }
+        debug_assert_eq!(
+            state.bytes,
+            state.values.iter().map(value_bytes).sum::<usize>()
+        );
+        std::mem::take(&mut self.edits)
+    }
+
+    fn rewrite(&mut self, state: &mut State) {
         let new_len = state.keys.len() - self.removed_values + self.added_values;
         let mut keys = Vec::with_capacity(new_len);
         let mut values = Vec::with_capacity(new_len);
-        let mut inserts = std::mem::take(&mut self.inserts).into_iter().peekable();
-        let mut drops = self.drops.iter().peekable();
+        let mut inserts = self.edits.inserts.drain(..).peekable();
+        let mut drops = self.edits.drops.iter().peekable();
         let old = std::mem::take(&mut state.keys)
             .into_iter()
             .zip(std::mem::take(&mut state.values));
@@ -497,10 +514,7 @@ impl PreparedEdits {
         }
         state.keys = keys;
         state.values = values;
-        debug_assert_eq!(
-            state.bytes,
-            state.values.iter().map(value_bytes).sum::<usize>()
-        );
+        self.edits.drops.clear();
     }
 }
 

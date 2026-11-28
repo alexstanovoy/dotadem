@@ -79,7 +79,7 @@ use dotadem::serializers::{Field, FieldKind, SerializerId, Serializers};
 use dotadem::string_tables::Table;
 use dotadem::{
     Classes, Decoder, Demo, DemoMessage, FieldOp, GameEvents, Limits, Message, MessageError,
-    PacketMessages, StringTables, TickClock, Value, packet_messages,
+    PacketMessages, StringTables, TickClock, Value,
 };
 
 /// `bytes` in quotes, with `\xNN` for every byte outside printable ASCII and for `"` and `\`.
@@ -284,10 +284,11 @@ fn messages(
     demo: &Demo<'_>,
     out: &mut impl std::io::Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut clock = TickClock::new();
+    let limits = demo.limits();
+    let mut clock = TickClock::with_limits(limits);
     for frame in demo.frames() {
         let frame = frame?;
-        let tick = clock.frame(frame.kind, frame.tick).tick;
+        let tick = clock.frame(frame.kind, frame.tick)?.tick;
         let mut line = Line::new(
             tick,
             &format!("D{}", frame.kind.code()),
@@ -301,7 +302,7 @@ fn messages(
         ) {
             continue;
         }
-        for message in packet_messages(&frame.payload) {
+        for message in PacketMessages::new(&frame.payload, limits) {
             let message = message?;
             let mut line = Line::new(tick, &format!("E{}", message.kind), message.payload.len());
             describe_net(&mut line, &message.decode()?)?;
@@ -341,13 +342,14 @@ fn string_tables(
     demo: &Demo<'_>,
     out: &mut impl std::io::Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut clock = TickClock::new();
-    let mut tables = StringTables::default();
+    let limits = demo.limits();
+    let mut clock = TickClock::with_limits(limits);
+    let mut tables = StringTables::new(limits);
     // The lines of one message are written after it is applied: the closure cannot return an error.
     let mut lines = Vec::new();
     for frame in demo.frames() {
         let frame = frame?;
-        let tick = clock.frame(frame.kind, frame.tick).tick.to_string();
+        let tick = clock.frame(frame.kind, frame.tick)?.tick.to_string();
         let frame_message = frame.decode()?;
         tables.apply_frame(&frame_message, |table, index| {
             entry_line(&tick, table, index, &mut lines)
@@ -356,7 +358,7 @@ fn string_tables(
         let DemoMessage::Packet(packet) = frame_message else {
             continue;
         };
-        for message in packet.messages() {
+        for message in packet.messages_with_limits(limits) {
             let message = message?;
             let message = message.decode()?;
             match &message {
@@ -959,21 +961,21 @@ fn combat_log_stage(
     out: &mut impl std::io::Write,
     format: CombatLogFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let limits = Limits::DEFAULT;
-    let mut clock = TickClock::new();
+    let limits = demo.limits();
+    let mut clock = TickClock::with_limits(limits);
     let mut tables = StringTables::new(limits);
     let mut pending = CombatLogBuffer::new(limits);
 
     for frame in demo.frames() {
         let frame = frame?;
-        let tick = clock.frame(frame.kind, frame.tick).tick;
+        let tick = clock.frame(frame.kind, frame.tick)?.tick;
         let frame_message = frame.decode()?;
         tables.apply_frame(&frame_message, |_, _| {})?;
         let DemoMessage::Packet(packet) = frame_message else {
             continue;
         };
         pending.clear();
-        for message in PacketMessages::of_bit_stream(packet.data.unwrap_or_default(), limits) {
+        for message in packet.messages_with_limits(limits) {
             let message = message?;
             if pending.push_message(&message)? {
                 continue;
@@ -1016,16 +1018,17 @@ fn game_events_stage(
     demo: &Demo<'_>,
     out: &mut impl std::io::Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut clock = TickClock::new();
-    let mut events = GameEvents::default();
+    let limits = demo.limits();
+    let mut clock = TickClock::with_limits(limits);
+    let mut events = GameEvents::new(limits);
 
     for frame in demo.frames() {
         let frame = frame?;
-        let tick = clock.frame(frame.kind, frame.tick).tick;
+        let tick = clock.frame(frame.kind, frame.tick)?.tick;
         let DemoMessage::Packet(packet) = frame.decode()? else {
             continue;
         };
-        for message in packet.messages() {
+        for message in packet.messages_with_limits(limits) {
             let message = message?;
             let decoded = message.decode()?;
             if events.apply_message(&decoded)? {

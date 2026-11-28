@@ -8,7 +8,7 @@ use dotadem::kinds::{base_user_messages as base, dota_user_messages as dota, uni
 use dotadem::message::demo::FileHeader;
 use dotadem::message::dota::{
     AbilityPingType, ChatEventType, LinearProjectile, OverheadAlert, PingSource,
-    TrackingProjectile, UnitAnimation,
+    TrackingProjectile, UnitAnimation, UnitOrder,
 };
 use dotadem::message::particles::{ParticleManager, ParticleMessageType};
 
@@ -391,10 +391,33 @@ fn spectator_orders_keep_fields_and_mixed_packed_units_in_wire_order() {
         ping = 35
     );
     assert_eq!(order.position().unwrap().unwrap().x, Some(1.25));
+    assert_eq!(order.order(), Some(UnitOrder::CAST_TARGET));
     assert_eq!(
         order.units().collect::<Result<Vec<_>, _>>().unwrap(),
         [9, 257, -1, 5]
     );
+}
+
+#[test]
+fn unit_orders_recognize_interact_43_and_preserve_unknown_opcodes() {
+    assert_eq!(unit_orders::INTERACT, 43);
+    assert_eq!(UnitOrder::INTERACT, UnitOrder(43));
+
+    for (raw, expected) in [
+        (43, UnitOrder::INTERACT),
+        (44, UnitOrder(44)),
+        (999, UnitOrder(999)),
+    ] {
+        let bytes = with_unknown(varints(&[(1, 7), (2, raw as u64), (4, 128)]));
+        let Message::SpectatorUnitOrders(order) =
+            checked_message(dota::SPECTATOR_PLAYER_UNIT_ORDERS, &bytes)
+        else {
+            panic!("expected spectator unit orders");
+        };
+        assert_eq!(order.order_type, Some(raw));
+        assert_eq!(order.order(), Some(expected));
+        assert_eq!(order.target_index, Some(128));
+    }
 }
 
 #[test]

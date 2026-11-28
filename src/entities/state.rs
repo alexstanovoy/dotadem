@@ -141,6 +141,11 @@ impl Budget {
         Ok(())
     }
 
+    pub(super) fn remaining_bytes(&self) -> usize {
+        self.limit_bytes
+            .saturating_sub(self.used_bytes.load(Ordering::Relaxed))
+    }
+
     fn release(&self, values: usize, bytes: usize) {
         let before_values = self.used_values.fetch_sub(values, Ordering::Relaxed);
         debug_assert!(
@@ -152,6 +157,49 @@ impl Budget {
             before_bytes >= bytes,
             "released more bytes than were reserved"
         );
+    }
+}
+
+/// RAII reservation of gross staged bytes while decoding an entity update.
+pub(super) struct StagingReservation {
+    budget: Budget,
+    bytes: usize,
+}
+
+impl StagingReservation {
+    pub(super) fn new(budget: &Budget) -> Self {
+        Self {
+            budget: budget.clone(),
+            bytes: 0,
+        }
+    }
+
+    pub(super) fn add(&mut self, bytes: usize) -> Result<(), OverBudget> {
+        if bytes > 0 {
+            self.budget.reserve(0, bytes)?;
+            self.bytes += bytes;
+        }
+        Ok(())
+    }
+
+    pub(super) fn remaining_bytes(&self) -> usize {
+        self.budget.remaining_bytes()
+    }
+
+    pub(super) fn limit_bytes(&self) -> usize {
+        self.budget.limit_bytes
+    }
+
+    fn into_bytes(mut self) -> usize {
+        std::mem::take(&mut self.bytes)
+    }
+}
+
+impl Drop for StagingReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.release(0, self.bytes);
+        }
     }
 }
 
@@ -256,12 +304,17 @@ impl State {
         self.keys.iter().copied().zip(&self.values)
     }
 
-    /// Stages `items` against `self` and reserves any net budget increase without mutating `self`.
+    pub(super) fn budget(&self) -> &Budget {
+        &self.budget
+    }
+
+    /// Stages `items` against `self` and keeps gross staged bytes reserved until commit or drop.
     /// Call [`PreparedEdits::commit`] to apply infallibly, or drop it to release the reservation.
     pub(super) fn prepare_apply(
         &self,
         items: &mut Vec<Item>,
         mut edits: Edits,
+        staged: StagingReservation,
     ) -> Result<PreparedEdits, OverBudget> {
         debug_assert!(items.windows(2).all(|pair| pair[0].key < pair[1].key));
         let mut position = 0;
@@ -269,7 +322,7 @@ impl State {
             position += self.keys[position..].partition_point(|&key| key < item.key);
             self.edit(item, position, &mut edits);
         }
-        edits.prepare(self)
+        edits.prepare(self, staged)
     }
 
     /// Whether the value at `position` is stored under `key` and is not about to be dropped.
@@ -393,8 +446,12 @@ impl Edits {
             .is_some_and(|existing| existing.start <= position)
     }
 
-    /// Reserves any net budget increase and returns an infallible [`PreparedEdits`].
-    fn prepare(self, state: &State) -> Result<PreparedEdits, OverBudget> {
+    /// Reserves net value growth and transfers gross staged byte reservations into [`PreparedEdits`].
+    fn prepare(
+        self,
+        state: &State,
+        staged: StagingReservation,
+    ) -> Result<PreparedEdits, OverBudget> {
         let removed_values: usize = self.drops.iter().map(ExactSizeIterator::len).sum();
         let added_values = self.inserts.len();
         let mut removed_bytes: usize = self
@@ -420,13 +477,18 @@ impl Edits {
                 .ok_or_else(over_bytes)?;
         }
         let reserved_values = added_values.saturating_sub(removed_values);
-        let reserved_bytes = added_bytes.saturating_sub(removed_bytes);
-        let reservation = if reserved_values > 0 || reserved_bytes > 0 {
-            state.budget.reserve(reserved_values, reserved_bytes)?;
-            Some((state.budget.clone(), reserved_values, reserved_bytes))
-        } else {
-            None
-        };
+        if reserved_values > 0 {
+            state.budget.reserve(reserved_values, 0)?;
+        }
+        let staged_bytes = staged.into_bytes();
+        debug_assert!(added_bytes <= staged_bytes);
+        if let Some(excess) = staged_bytes.checked_sub(added_bytes)
+            && excess > 0
+        {
+            state.budget.release(0, excess);
+        }
+        let reservation = (reserved_values > 0 || added_bytes > 0)
+            .then(|| (state.budget.clone(), reserved_values, added_bytes));
         Ok(PreparedEdits {
             edits: self,
             removed_values,
@@ -438,8 +500,8 @@ impl Edits {
     }
 }
 
-/// Staged edits to a [`State`] whose net budget increase is already reserved; dropping without
-/// [`commit`](Self::commit) releases the reservation.
+/// Staged edits to a [`State`] whose net value growth and gross staged bytes are already reserved;
+/// dropping without [`commit`](Self::commit) releases the reservation.
 #[derive(Debug)]
 pub(super) struct PreparedEdits {
     edits: Edits,
@@ -463,9 +525,8 @@ impl PreparedEdits {
     pub(super) fn commit(mut self, state: &mut State) -> Edits {
         self.reservation = None;
         let release_values = self.removed_values.saturating_sub(self.added_values);
-        let release_bytes = self.removed_bytes.saturating_sub(self.added_bytes);
-        if release_values > 0 || release_bytes > 0 {
-            state.budget.release(release_values, release_bytes);
+        if release_values > 0 || self.removed_bytes > 0 {
+            state.budget.release(release_values, self.removed_bytes);
         }
         if self.edits.updates.is_empty()
             && self.edits.inserts.is_empty()

@@ -58,6 +58,12 @@ impl<'a> Body<'a> {
             let entry = usize::try_from(alternate.baseline_index.unwrap_or(0)).ok();
             alternate_baselines.push((index, entry));
         }
+        // Keep the last assignment per entity index, sorted ascending for O(log N) lookups.
+        if alternate_baselines.len() > 1 {
+            alternate_baselines.reverse();
+            alternate_baselines.sort_by_key(|&(index, _)| index);
+            alternate_baselines.dedup_by_key(|(index, _)| *index);
+        }
         Ok(Self {
             is_delta: packet.legacy_is_delta.unwrap_or(false),
             update_baseline: packet.update_baseline.unwrap_or(false),
@@ -74,10 +80,9 @@ impl<'a> Body<'a> {
 
     pub(super) fn alternate_baseline_for(&self, index: u32) -> Option<Option<usize>> {
         self.alternate_baselines
-            .iter()
-            .rev()
-            .find(|&&(target, _)| target == index)
-            .map(|&(_, entry)| entry)
+            .binary_search_by_key(&index, |&(target, _)| target)
+            .ok()
+            .map(|pos| self.alternate_baselines[pos].1)
     }
 
     fn into_owned(self) -> Body<'static> {
@@ -138,7 +143,11 @@ impl Entities {
             };
             if let Some(deferred) = self.deferred.remove(position) {
                 self.deferred_bytes -= deferred.bytes;
-                self.process(&deferred.body, tables, deferred.tick, false)?;
+                if let Err(error) = self.process(&deferred.body, tables, deferred.tick, false) {
+                    self.deferred_bytes += deferred.bytes;
+                    self.deferred.insert(position, deferred);
+                    return Err(error);
+                }
             }
         }
     }

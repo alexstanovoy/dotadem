@@ -14,6 +14,10 @@ pub const MAX_FRAMES: u64 = 1 << 24;
 /// Most net messages one packet iterates. A message takes at least 14 bits, so the packet size
 /// bounds this too; real packets have a few thousand at the most.
 pub const MAX_NET_MESSAGES: usize = 1 << 20;
+/// Largest single forward tick jump [`TickClock`](crate::TickClock) accepts.
+/// Real replays advance by 2 ticks per snapshot at 30 Hz; 65,536 ticks (~36 min) allows long
+/// pauses while preventing a single jump from fabricating billions of synthetic ticks.
+pub const MAX_TICK_JUMP: u32 = 1 << 16;
 
 /// Most string tables alive at once. Real matches have a few dozen.
 pub const MAX_STRING_TABLES: usize = 256;
@@ -85,6 +89,8 @@ pub struct Limits {
     pub max_frames: u64,
     /// Most net messages in one packet.
     pub max_net_messages: usize,
+    /// Largest single forward tick jump [`TickClock`](crate::TickClock) accepts.
+    pub max_tick_jump: u32,
     /// Most string tables alive at once.
     pub max_string_tables: usize,
     /// Most entries in one string table, and in one message that changes it.
@@ -135,6 +141,7 @@ impl Limits {
         max_decompressed_bytes: MAX_DECOMPRESSED_BYTES,
         max_frames: MAX_FRAMES,
         max_net_messages: MAX_NET_MESSAGES,
+        max_tick_jump: MAX_TICK_JUMP,
         max_string_tables: MAX_STRING_TABLES,
         max_string_table_entries: MAX_STRING_TABLE_ENTRIES,
         max_string_table_value_bytes: MAX_STRING_TABLE_VALUE_BYTES,

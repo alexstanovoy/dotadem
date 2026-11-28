@@ -420,13 +420,23 @@ impl Serializers {
     }
 
     /// Decodes and resolves the bytes of a `CSVCMsg_FlattenedSerializer`, such as
-    /// [`SendTables::serializer`](crate::message::demo::SendTables::serializer) returns.
+    /// [`SendTables::serializer`](crate::message::demo::SendTables::serializer) returns, under
+    /// [`Limits::DEFAULT`].
     ///
     /// # Errors
     ///
     /// See [`from_message`](Self::from_message).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SerializerError> {
-        Self::from_message(&FlattenedSerializer::decode(bytes)?)
+        Self::from_bytes_with_limits(bytes, &Limits::DEFAULT)
+    }
+
+    /// As [`from_bytes`](Self::from_bytes), under `limits`.
+    ///
+    /// # Errors
+    ///
+    /// See [`from_message`](Self::from_message).
+    pub fn from_bytes_with_limits(bytes: &[u8], limits: &Limits) -> Result<Self, SerializerError> {
+        Self::with_limits(&FlattenedSerializer::decode(bytes)?, limits)
     }
 
     /// How many serializers there are.

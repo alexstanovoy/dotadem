@@ -98,8 +98,9 @@ struct Layout {
 }
 
 pub fn run(demo: &Demo<'_>, out: &mut impl Write, stage: Stage) -> Fallible {
-    let mut clock = TickClock::new();
-    let mut tables = StringTables::default();
+    let limits = demo.limits();
+    let mut clock = TickClock::with_limits(limits);
+    let mut tables = StringTables::new(limits);
     let mut layout = Layout {
         serializers: None,
         max_classes: None,
@@ -108,7 +109,7 @@ pub fn run(demo: &Demo<'_>, out: &mut impl Write, stage: Stage) -> Fallible {
     let mut sampler = Sampler::default();
     for frame in demo.frames() {
         let frame = frame?;
-        let step = clock.frame(frame.kind, frame.tick);
+        let step = clock.frame(frame.kind, frame.tick)?;
         if let Some(entities) = &entities {
             for end in step.ended {
                 sampler.sample(end.tick, entities, out, stage)?;
@@ -118,7 +119,10 @@ pub fn run(demo: &Demo<'_>, out: &mut impl Write, stage: Stage) -> Fallible {
         tables.apply_frame(&message, |_, _| {})?;
         match message {
             DemoMessage::SendTables(tables) => {
-                layout.serializers = Some(Serializers::from_bytes(tables.serializer()?)?);
+                layout.serializers = Some(Serializers::from_bytes_with_limits(
+                    tables.serializer()?,
+                    &limits,
+                )?);
             }
             DemoMessage::ClassInfo(info) if entities.is_none() => {
                 let serializers = layout
@@ -128,11 +132,11 @@ pub fn run(demo: &Demo<'_>, out: &mut impl Write, stage: Stage) -> Fallible {
                 let max_classes = layout
                     .max_classes
                     .ok_or("the class info comes before the server info")?;
-                let classes = Classes::new(&serializers, &info, max_classes)?;
-                entities = Some(Entities::new(serializers, classes));
+                let classes = Classes::with_limits(&serializers, &info, max_classes, &limits)?;
+                entities = Some(Entities::with_limits(serializers, classes, limits));
             }
             DemoMessage::Packet(packet) => {
-                for message in packet.messages() {
+                for message in packet.messages_with_limits(limits) {
                     let message = message?;
                     let message = message.decode()?;
                     if let Message::ServerInfo(info) = &message {

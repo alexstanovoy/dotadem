@@ -4,7 +4,7 @@ use crate::combat_log::CombatLogKind;
 use crate::kinds::dota_user_messages as kinds;
 pub use crate::kinds::{
     ability_ping_types::AbilityPingType, chat_events::ChatEventType,
-    overhead_alerts::OverheadAlert, ping_sources::PingSource,
+    overhead_alerts::OverheadAlert, ping_sources::PingSource, unit_orders::UnitOrder,
 };
 
 use super::net::{Vector, Vector2D};
@@ -409,6 +409,14 @@ messages! { DOTA_USER_MESSAGES in "dota_usermessages.proto";
     /// A text message sent to a chat channel.
     ChatMessage<'a> = "CDOTAUserMsg_ChatMessage" {
         optional { source_player_id: i32 = 1, channel_type: u32 = 2, message_text: &'a str = 3 }
+    }
+}
+
+impl SpectatorUnitOrders<'_> {
+    /// The typed unit order opcode, preserving unknown numeric values on the wire.
+    #[must_use]
+    pub fn order(&self) -> Option<UnitOrder> {
+        self.order_type.map(UnitOrder)
     }
 }
 

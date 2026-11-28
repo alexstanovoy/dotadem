@@ -608,7 +608,11 @@ fn default_encoding_resolves_every_known_and_unknown_base_type() {
         ("CStrongHandle", Decoder::VarUnsigned64),
         ("ResourceId_t", Decoder::VarUnsigned64),
         ("HeroFacetKey_t", Decoder::VarUnsigned64),
+        ("MatchID_t", Decoder::VarUnsigned64),
+        ("itemid_t", Decoder::VarUnsigned64),
         ("HeroID_t", Decoder::VarSigned32),
+        ("AbilityID_t", Decoder::VarUnsigned32),
+        ("PlayerID_t", Decoder::VarUnsigned32),
         ("CUtlSymbolLarge", Decoder::String),
         ("char", Decoder::String),
         ("CUtlString", Decoder::String),
@@ -855,4 +859,81 @@ fn decoders_display_their_parameters() {
     for (decoder, text) in cases {
         assert_eq!(decoder.to_string(), text);
     }
+}
+
+fn varint64_bits(value: u64) -> BitWriter {
+    let mut writer = BitWriter::default();
+    for byte in varint(value) {
+        writer.bits(u32::from(byte), 8);
+    }
+    writer
+}
+
+#[test]
+fn match_id_and_item_id_decode_64_bit_values_without_misaligning_bitstream() {
+    let match_id_decoder = resolve("MatchID_t", Encoding::default()).unwrap();
+    let item_id_decoder = resolve("itemid_t", Encoding::default()).unwrap();
+    assert_eq!(match_id_decoder, Decoder::VarUnsigned64);
+    assert_eq!(item_id_decoder, Decoder::VarUnsigned64);
+
+    for match_id in [0x0000_0002_1ebf_20e2u64, 0x0000_0002_1ec4_ac07u64] {
+        let mut writer = varint64_bits(match_id);
+        writer.varint32(0x1234_5678);
+        let raw = writer.finish();
+        let mut reader = BitReader::new(&raw);
+        assert_eq!(
+            match_id_decoder.decode(&mut reader),
+            Ok(Value::U64(match_id))
+        );
+        assert_eq!(
+            Decoder::VarUnsigned32.decode(&mut reader),
+            Ok(Value::U32(0x1234_5678))
+        );
+    }
+
+    // A >32-bit itemid_t uses >5 varint bytes; VarUnsigned64 preserves both value and alignment.
+    let item_id = (1u64 << 42) | 0xCAFE_BABEu64;
+    let mut writer = varint64_bits(item_id);
+    writer.varint32(99);
+    let raw = writer.finish();
+    let mut reader = BitReader::new(&raw);
+    assert_eq!(item_id_decoder.decode(&mut reader), Ok(Value::U64(item_id)));
+    assert_eq!(
+        Decoder::VarUnsigned32.decode(&mut reader),
+        Ok(Value::U32(99))
+    );
+}
+
+#[test]
+fn zigzag_helper_and_strict_string_decoder_handle_edge_cases() {
+    for (raw, expected) in [
+        (0u32, 0i32),
+        (1, -1),
+        (84, 42),
+        (676, 338),
+        (u32::MAX - 1, i32::MAX),
+        (u32::MAX, i32::MIN),
+    ] {
+        assert_eq!(Value::U32(raw).as_zigzag_i32(), Some(expected), "{raw}");
+    }
+    assert_eq!(Value::I32(1).as_zigzag_i32(), None);
+
+    let mut exact = BitWriter::default();
+    exact.bytes(&vec![b'a'; MAX_STRING_BYTES - 1]).bits(0, 8);
+    let raw = exact.finish();
+    assert_eq!(
+        Decoder::String.decode_strict(&mut BitReader::new(&raw)),
+        Ok(Value::String(vec![b'a'; MAX_STRING_BYTES - 1].into()))
+    );
+
+    let mut unterminated = BitWriter::default();
+    unterminated.bytes(&vec![b'x'; MAX_STRING_BYTES + 8]);
+    let raw = unterminated.finish();
+    assert_eq!(
+        Decoder::String
+            .decode_strict(&mut BitReader::new(&raw))
+            .unwrap_err()
+            .to_string(),
+        "string field is not terminated within the 512 byte limit"
+    );
 }

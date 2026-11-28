@@ -208,6 +208,16 @@ impl Value {
         }
     }
 
+    /// Interprets a raw unsigned 32-bit value (such as a zigzag-encoded signed integer alias
+    /// decoded via [`Decoder::VarUnsigned32`], e.g. `AbilityID_t` or `PlayerID_t`) as `i32`.
+    #[must_use]
+    pub fn as_zigzag_i32(&self) -> Option<i32> {
+        match *self {
+            Self::U32(raw) => Some((raw >> 1) as i32 ^ -((raw & 1) as i32)),
+            _ => None,
+        }
+    }
+
     /// The value as an `i64`, if it is an integer that fits.
     #[must_use]
     pub fn as_i64(&self) -> Option<i64> {
@@ -430,8 +440,11 @@ impl Decoder {
     /// The decoder the game uses for a field of `base_type` (the type without generic arguments,
     /// pointer star and array length, like `float32` or `CHandle`) encoded as `encoding` says.
     ///
-    /// A type this crate does not know is read as an unsigned varint, which is what the types
-    /// that are enumerations or aliases of integers (`AbilityID_t`, `ECourierState`) are.
+    /// A type this crate does not know is read as an unsigned varint, which includes enumerations
+    /// and 32-bit integer aliases (`ECourierState`, `AbilityID_t`, `PlayerID_t`). Signed boxed
+    /// aliases left on `VarUnsigned32` for wire compatibility can be unzigzagged with
+    /// [`Value::as_zigzag_i32`]. 64-bit unsigned aliases (`MatchID_t`, `itemid_t`,
+    /// `HeroFacetKey_t`, `ResourceId_t`, `CStrongHandle`) resolve to [`Decoder::VarUnsigned64`].
     ///
     /// # Errors
     ///
@@ -464,9 +477,8 @@ impl Decoder {
             "bool" => Ok(Self::Bool),
             "int8" | "int16" | "int32" | "HeroID_t" => Ok(Self::VarSigned32),
             "int64" => Ok(Self::VarSigned64),
-            "uint64" | "CStrongHandle" | "ResourceId_t" | "HeroFacetKey_t" => {
-                Ok(Self::VarUnsigned64)
-            }
+            "uint64" | "CStrongHandle" | "ResourceId_t" | "HeroFacetKey_t" | "MatchID_t"
+            | "itemid_t" => Ok(Self::VarUnsigned64),
             "CUtlSymbolLarge" | "char" | "CUtlString" | "CGlobalSymbol" => Ok(Self::String),
             "CUtlBinaryBlock" => Ok(Self::Blob),
             "HSequence" => Ok(Self::MinusOne),
@@ -482,18 +494,39 @@ impl Decoder {
             | "CBaseVRHandAttachmentHandle"
             | "Color"
             | "color32" => Ok(Self::VarUnsigned32),
-            // Enumerations and aliases of integers, which the game declares under their own names.
+            // Enumerations and 32-bit integer aliases declared under engine-specific names.
             _ => Ok(Self::VarUnsigned32),
         }
     }
 
-    /// Reads one value.
+    /// Reads one value using Source 2 wire compatibility: a string reaching [`MAX_STRING_BYTES`]
+    /// without a zero byte stops there and returns the prefix. Use [`Decoder::decode_strict`] to
+    /// fail on unterminated strings at the limit.
     ///
     /// # Errors
     ///
-    /// When the stream ends inside it, or it is malformed: a binary block above [`MAX_BLOB_BYTES`], a polymorphic pointer selecting a type it
-    /// does not have.
+    /// When the stream ends inside it, or it is malformed: a binary block above [`MAX_BLOB_BYTES`],
+    /// or a polymorphic pointer selecting a type it does not have.
     pub fn decode(&self, reader: &mut BitReader<'_>) -> Result<Value, Fault> {
+        self.decode_with_limits(reader, MAX_BLOB_BYTES, false)
+    }
+
+    /// As [`Decoder::decode`], but returns [`Fault::StringTooLong`] if a string reaches
+    /// [`MAX_STRING_BYTES`] without a zero terminator instead of returning a prefix.
+    ///
+    /// # Errors
+    ///
+    /// As [`Decoder::decode`], plus [`Fault::StringTooLong`].
+    pub fn decode_strict(&self, reader: &mut BitReader<'_>) -> Result<Value, Fault> {
+        self.decode_with_limits(reader, MAX_BLOB_BYTES, true)
+    }
+
+    pub(crate) fn decode_with_limits(
+        &self,
+        reader: &mut BitReader<'_>,
+        max_blob_bytes: usize,
+        strict_string: bool,
+    ) -> Result<Value, Fault> {
         Ok(match *self {
             Self::Bool | Self::Pointer => Value::Bool(reader.read_bit()?),
             Self::VarUnsigned32 => Value::U32(reader.read_truncated_varint32()?),
@@ -509,65 +542,92 @@ impl Decoder {
             Self::Unsigned(bits) => Value::U32(reader.read_bits(u32::from(bits).min(32))?),
             Self::Signed(bits) => {
                 let bits = u32::from(bits).min(32);
-                let value = reader.read_bits(bits)?;
                 let unused = 32 - bits;
-                Value::I32((value.wrapping_shl(unused) as i32).wrapping_shr(unused))
+                Value::I32(
+                    (reader.read_bits(bits)?.wrapping_shl(unused) as i32).wrapping_shr(unused),
+                )
             }
             Self::Fixed64 => {
                 let low = u64::from(reader.read_bits(32)?);
                 Value::U64(low | u64::from(reader.read_bits(32)?) << 32)
             }
-            Self::String => {
-                let mut bytes = Vec::new();
-                reader.read_terminated(&mut bytes, MAX_STRING_BYTES)?;
-                Value::String(bytes.into())
-            }
-            Self::Blob => {
-                let size = reader.read_truncated_varint32()?;
-                if size as usize > MAX_BLOB_BYTES {
-                    return Err(Fault::BlobTooLarge {
-                        size: size.into(),
-                        limit: MAX_BLOB_BYTES as u64,
-                    });
-                }
-                Value::Blob(Arc::from(reader.read_bytes(size as usize)?.as_ref()))
-            }
+            Self::String => decode_string(reader, strict_string)?,
+            Self::Blob => decode_blob(reader, max_blob_bytes)?,
             Self::Float(float) => Value::F32(float.read(reader)?),
             Self::QAngle(angle) => Value::Vector3(angle.read(reader)?),
             Self::Vector {
                 dimensions,
                 element,
-            } => match dimensions {
-                2 => Value::Vector2([element.read(reader)?, element.read(reader)?]),
-                3 => Value::Vector3([
-                    element.read(reader)?,
-                    element.read(reader)?,
-                    element.read(reader)?,
-                ]),
-                _ => Value::Vector4([
-                    element.read(reader)?,
-                    element.read(reader)?,
-                    element.read(reader)?,
-                    element.read(reader)?,
-                ]),
-            },
+            } => decode_vector(reader, dimensions, element)?,
             Self::VectorNormal => Value::Vector3(read_normal_vector(reader)?),
-            Self::PolymorphicPointer { types } => {
-                if reader.read_bit()? {
-                    let index = reader.read_ubitvar()?;
-                    if index >= u32::from(types) {
-                        return Err(Fault::PolymorphicIndex {
-                            index,
-                            types: types.into(),
-                        });
-                    }
-                    Value::Pointer(Some(index))
-                } else {
-                    Value::Pointer(None)
-                }
-            }
+            Self::PolymorphicPointer { types } => decode_polymorphic(reader, types)?,
         })
     }
+}
+
+fn decode_string(reader: &mut BitReader<'_>, strict: bool) -> Result<Value, Fault> {
+    let mut bytes = Vec::new();
+    let terminated = reader.read_terminated(&mut bytes, MAX_STRING_BYTES)?;
+    if strict && !terminated {
+        return Err(Fault::StringTooLong {
+            limit: MAX_STRING_BYTES as u64,
+        });
+    }
+    Ok(Value::String(bytes.into()))
+}
+
+fn decode_blob(reader: &mut BitReader<'_>, max_blob_bytes: usize) -> Result<Value, Fault> {
+    let size = reader.read_truncated_varint32()?;
+    if size as usize > MAX_BLOB_BYTES {
+        return Err(Fault::BlobTooLarge {
+            size: size.into(),
+            limit: MAX_BLOB_BYTES as u64,
+        });
+    }
+    if size as usize > max_blob_bytes {
+        return Err(Fault::BlobTooLarge {
+            size: size.into(),
+            limit: max_blob_bytes as u64,
+        });
+    }
+    Ok(Value::Blob(Arc::from(
+        reader.read_bytes(size as usize)?.as_ref(),
+    )))
+}
+
+fn decode_vector(
+    reader: &mut BitReader<'_>,
+    dimensions: u8,
+    element: FloatDecoder,
+) -> Result<Value, Fault> {
+    Ok(match dimensions {
+        2 => Value::Vector2([element.read(reader)?, element.read(reader)?]),
+        3 => Value::Vector3([
+            element.read(reader)?,
+            element.read(reader)?,
+            element.read(reader)?,
+        ]),
+        _ => Value::Vector4([
+            element.read(reader)?,
+            element.read(reader)?,
+            element.read(reader)?,
+            element.read(reader)?,
+        ]),
+    })
+}
+
+fn decode_polymorphic(reader: &mut BitReader<'_>, types: u16) -> Result<Value, Fault> {
+    if !reader.read_bit()? {
+        return Ok(Value::Pointer(None));
+    }
+    let index = reader.read_ubitvar()?;
+    if index >= u32::from(types) {
+        return Err(Fault::PolymorphicIndex {
+            index,
+            types: types.into(),
+        });
+    }
+    Ok(Value::Pointer(Some(index)))
 }
 
 /// Reads one value of a field with `decoder`; the entry point for reading entity updates.

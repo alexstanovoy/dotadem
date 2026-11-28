@@ -49,4 +49,4 @@ pub use message::{DemoMessage, Message, MessageError};
 pub use packet::{NetMessage, PacketMessages, full_packet_messages, packet_messages};
 pub use serializers::{Classes, Serializers};
 pub use string_tables::{StringTableError, StringTables};
-pub use ticks::{FrameTick, TickClock, TickEnd, TickEnds};
+pub use ticks::{FrameTick, TickClock, TickEnd, TickEnds, TickError};

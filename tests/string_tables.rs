@@ -834,6 +834,44 @@ fn the_bytes_all_tables_store_are_limited_and_a_failed_table_gives_its_bytes_bac
     assert_eq!(tables.len(), 2);
 }
 
+#[test]
+fn table_names_are_bounded_and_charged_against_aggregate_budget() {
+    let long_name = "n".repeat(4096);
+    let err = create(
+        &mut StringTables::default(),
+        &long_name,
+        &[],
+        Packing::default(),
+    )
+    .unwrap_err();
+    assert!(err.contains("bytes in a table name"), "{err}");
+    assert!(err.len() < 512, "diagnostic must stay bounded: {err}");
+
+    let limits = Limits {
+        max_string_tables_bytes: 120,
+        ..Limits::DEFAULT
+    };
+    let mut tables = StringTables::new(limits);
+    create(&mut tables, &"a".repeat(80), &[], Packing::default()).unwrap();
+    let err = create(&mut tables, &"b".repeat(80), &[], Packing::default()).unwrap_err();
+    assert!(
+        err.contains("bytes in all string tables exceed the limit of 120"),
+        "{err}"
+    );
+    assert_eq!(tables.len(), 1);
+    create(&mut tables, &"c".repeat(40), &[], Packing::default()).unwrap();
+    assert_eq!(tables.len(), 2);
+
+    // Oversized table name in a snapshot is rejected with a bounded diagnostic too.
+    let snap = string_table_snapshot(&[(&long_name, vec![])]);
+    let snap_err = apply(&mut tables, &snap).unwrap_err();
+    assert!(snap_err.contains("bytes in a table name"), "{snap_err}");
+    assert!(
+        snap_err.len() < 512,
+        "diagnostic must stay bounded: {snap_err}"
+    );
+}
+
 // --- snapshots ---
 
 fn apply(tables: &mut StringTables, bytes: &[u8]) -> Result<Vec<(String, usize)>, String> {

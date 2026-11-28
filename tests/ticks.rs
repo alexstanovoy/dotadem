@@ -1,9 +1,9 @@
 //! The numbering of ticks of a sequential reader and the ticks that end before each frame.
 
-use dotadem::{FrameKind, TickClock, TickEnd};
+use dotadem::{FrameKind, Limits, TickClock, TickEnd, TickError};
 
 fn ended(clock: &mut TickClock, kind: FrameKind, stored: Option<u32>) -> (i64, Vec<(i64, bool)>) {
-    let step = clock.frame(kind, stored);
+    let step = clock.frame(kind, stored).unwrap();
     (
         step.tick,
         step.ended
@@ -42,26 +42,93 @@ fn ticks_without_a_frame_are_synthetic_and_end_too() {
     ended(&mut clock, FrameKind::FileHeader, None);
     ended(&mut clock, FrameKind::SyncTick, Some(0));
     ended(&mut clock, FrameKind::Packet, Some(2));
+    let step = clock.frame(FrameKind::Packet, Some(5)).unwrap();
+    assert_eq!(step.ended.range(), 2..5);
+    assert_eq!(step.ended.len(), 3);
     assert_eq!(
-        ended(&mut clock, FrameKind::Packet, Some(5)),
-        (5, vec![(2, false), (3, true), (4, true)])
+        step.ended
+            .map(|TickEnd { tick, synthetic }| (tick, synthetic))
+            .collect::<Vec<_>>(),
+        vec![(2, false), (3, true), (4, true)]
     );
 }
 
 #[test]
-fn a_frame_that_stores_no_tick_or_an_old_one_starts_the_next_tick() {
+fn missing_tick_holds_clock_and_regressed_tick_errors_without_advancing() {
     let mut clock = TickClock::new();
     ended(&mut clock, FrameKind::FileHeader, None);
     ended(&mut clock, FrameKind::SyncTick, Some(0));
     ended(&mut clock, FrameKind::Packet, Some(4));
+
+    assert_eq!(ended(&mut clock, FrameKind::Packet, None), (4, vec![]));
+    assert_eq!(ended(&mut clock, FrameKind::Stop, None), (4, vec![]));
+
+    let err = clock.frame(FrameKind::Packet, Some(3)).unwrap_err();
     assert_eq!(
-        ended(&mut clock, FrameKind::Packet, None),
-        (5, vec![(4, false)])
+        err,
+        TickError::Regression {
+            current: 4,
+            stored: 3
+        }
     );
     assert_eq!(
-        ended(&mut clock, FrameKind::Packet, Some(3)),
-        (6, vec![(5, false)])
+        err.to_string(),
+        "frame tick 3 regressed before current tick 4"
     );
+
+    let neg = clock
+        .frame(FrameKind::Packet, Some(u32::MAX - 1))
+        .unwrap_err();
+    assert_eq!(
+        neg,
+        TickError::Regression {
+            current: 4,
+            stored: -2
+        }
+    );
+
+    // Clock remained at tick 4 after both errors.
+    assert_eq!(
+        ended(&mut clock, FrameKind::Packet, Some(6)),
+        (6, vec![(4, false), (5, true)])
+    );
+}
+
+#[test]
+fn forward_jump_above_limit_errors_without_fabricating_synthetic_ticks() {
+    let mut default_clock = TickClock::new();
+    ended(&mut default_clock, FrameKind::FileHeader, None);
+    ended(&mut default_clock, FrameKind::SyncTick, Some(0));
+    let huge = default_clock
+        .frame(FrameKind::Packet, Some(i32::MAX as u32))
+        .unwrap_err();
+    assert_eq!(
+        huge,
+        TickError::JumpTooLarge {
+            from: 0,
+            to: i64::from(i32::MAX),
+            limit: Limits::DEFAULT.max_tick_jump,
+        }
+    );
+    assert_eq!(
+        ended(&mut default_clock, FrameKind::Packet, Some(2)),
+        (2, vec![(0, false), (1, true)])
+    );
+
+    let limits = Limits {
+        max_tick_jump: 10,
+        ..Limits::DEFAULT
+    };
+    let mut bounded = TickClock::with_limits(limits);
+    ended(&mut bounded, FrameKind::FileHeader, None);
+    ended(&mut bounded, FrameKind::SyncTick, Some(0));
+    assert_eq!(bounded.frame(FrameKind::Packet, Some(10)).unwrap().tick, 10);
+    let err = bounded.frame(FrameKind::Packet, Some(21)).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "frame tick jumped from 10 to 21 (11 ticks), above the 10 limit"
+    );
+    assert_eq!(bounded.frame(FrameKind::Packet, Some(20)).unwrap().tick, 20);
 }
 
 #[test]

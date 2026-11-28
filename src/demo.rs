@@ -187,6 +187,12 @@ impl<'a> Demo<'a> {
         self.header
     }
 
+    /// The limits this reader runs under.
+    #[must_use]
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
     /// The frames of the file, in order, up to its end: a [`FrameKind::Stop`] frame is
     /// yielded like any other (a finished recording continues after it with the spawn-groups
     /// and file-info frames). Ends after the first error.
@@ -202,6 +208,74 @@ impl<'a> Demo<'a> {
     }
 }
 
+fn read_header_fields(
+    magic: [u8; 8],
+    mut read_u32: impl FnMut() -> std::result::Result<[u8; 4], Fault>,
+    end: usize,
+) -> std::result::Result<Header, Fault> {
+    if magic != MAGIC {
+        return Err(Fault::BadMagic { found: magic });
+    }
+    let file_info_offset = u32::from_le_bytes(read_u32()?);
+    let secondary_offset = u32::from_le_bytes(read_u32()?);
+    for (what, offset) in [
+        ("file info", file_info_offset),
+        ("secondary", secondary_offset),
+    ] {
+        if offset != 0 && !(HEADER_BYTES..end).contains(&(offset as usize)) {
+            return Err(Fault::BadOffset {
+                what,
+                offset,
+                first: HEADER_BYTES,
+                end,
+            });
+        }
+    }
+    Ok(Header {
+        file_info_offset,
+        secondary_offset,
+    })
+}
+
+fn check_frame_limit(index: u64, limits: &Limits) -> std::result::Result<(), Fault> {
+    if index >= limits.max_frames {
+        return Err(Fault::TooManyFrames {
+            limit: limits.max_frames,
+        });
+    }
+    Ok(())
+}
+
+fn check_payload_limit(size: u32, limits: &Limits) -> std::result::Result<usize, Fault> {
+    let size = usize::try_from(size).unwrap_or(usize::MAX);
+    if size > limits.max_payload_bytes {
+        return Err(Fault::PayloadTooLarge {
+            size: size as u64,
+            limit: limits.max_payload_bytes as u64,
+        });
+    }
+    Ok(size)
+}
+
+fn finish_frame<'a>(
+    command: u32,
+    tick: u32,
+    stored: Cow<'a, [u8]>,
+    limits: &Limits,
+) -> std::result::Result<Frame<'a>, Fault> {
+    let (kind, compressed) = FrameKind::from_command(command);
+    let payload = if compressed {
+        Cow::Owned(snappy::decompress(&stored, limits.max_decompressed_bytes)?)
+    } else {
+        stored
+    };
+    Ok(Frame {
+        kind,
+        tick: (tick != NO_TICK).then_some(tick),
+        payload,
+    })
+}
+
 fn parse_header(data: &[u8], limits: &Limits) -> std::result::Result<Header, Fault> {
     if data.len() > limits.max_file_bytes {
         return Err(Fault::FileTooLarge {
@@ -210,30 +284,8 @@ fn parse_header(data: &[u8], limits: &Limits) -> std::result::Result<Header, Fau
         });
     }
     let mut cursor = Cursor::new(data);
-    let magic = cursor.array::<8>("file header")?;
-    if magic != MAGIC {
-        return Err(Fault::BadMagic { found: magic });
-    }
-    let file_info_offset = u32::from_le_bytes(cursor.array("file header")?);
-    let secondary_offset = u32::from_le_bytes(cursor.array("file header")?);
-    for (what, offset) in [
-        ("file info", file_info_offset),
-        ("secondary", secondary_offset),
-    ] {
-        let inside = (HEADER_BYTES..data.len()).contains(&(offset as usize));
-        if offset != 0 && !inside {
-            return Err(Fault::BadOffset {
-                what,
-                offset,
-                first: HEADER_BYTES,
-                end: data.len(),
-            });
-        }
-    }
-    Ok(Header {
-        file_info_offset,
-        secondary_offset,
-    })
+    let magic = cursor.array("file header")?;
+    read_header_fields(magic, || cursor.array("file header"), data.len())
 }
 
 /// One frame of a demo.
@@ -260,38 +312,15 @@ pub struct Frames<'a> {
 
 impl<'a> Frames<'a> {
     fn read(&mut self) -> std::result::Result<Frame<'a>, Fault> {
-        if self.index >= self.limits.max_frames {
-            return Err(Fault::TooManyFrames {
-                limit: self.limits.max_frames,
-            });
-        }
+        check_frame_limit(self.index, &self.limits)?;
         let mut cursor = Cursor::new(&self.data[self.position..]);
         let command = cursor.varint32("frame command")?;
         let tick = cursor.varint32("frame tick")?;
-        let size = cursor.varint32("frame size")?;
-        let size = usize::try_from(size).unwrap_or(usize::MAX);
-        if size > self.limits.max_payload_bytes {
-            return Err(Fault::PayloadTooLarge {
-                size: size as u64,
-                limit: self.limits.max_payload_bytes as u64,
-            });
-        }
+        let size = check_payload_limit(cursor.varint32("frame size")?, &self.limits)?;
         let stored = cursor.take("frame payload", size)?;
-        let (kind, compressed) = FrameKind::from_command(command);
-        let payload = if compressed {
-            Cow::Owned(snappy::decompress(
-                stored,
-                self.limits.max_decompressed_bytes,
-            )?)
-        } else {
-            Cow::Borrowed(stored)
-        };
+        let frame = finish_frame(command, tick, Cow::Borrowed(stored), &self.limits)?;
         self.position += cursor.pos();
-        Ok(Frame {
-            kind,
-            tick: (tick != NO_TICK).then_some(tick),
-            payload,
-        })
+        Ok(frame)
     }
 }
 
@@ -399,18 +428,7 @@ impl<R: Read> DemoReader<R> {
     }
 
     fn read_payload(&mut self, size: usize) -> std::result::Result<Vec<u8>, Fault> {
-        if size > self.limits.max_payload_bytes {
-            return Err(Fault::PayloadTooLarge {
-                size: size as u64,
-                limit: self.limits.max_payload_bytes as u64,
-            });
-        }
-        let Some(end) = self.position.checked_add(size as u64) else {
-            return Err(Fault::FileTooLarge {
-                size: u64::MAX,
-                limit: self.limits.max_file_bytes as u64,
-            });
-        };
+        let end = self.position.saturating_add(size as u64);
         if end > self.limits.max_file_bytes as u64 {
             return Err(Fault::FileTooLarge {
                 size: end,
@@ -446,34 +464,18 @@ impl<R: Read> DemoReader<R> {
     }
 
     fn read_frame(&mut self, first_byte: u8) -> std::result::Result<Frame<'static>, Fault> {
-        if self.index >= self.limits.max_frames {
-            return Err(Fault::TooManyFrames {
-                limit: self.limits.max_frames,
-            });
-        }
+        check_frame_limit(self.index, &self.limits)?;
         let mut first = Some(first_byte);
         let command = varint("frame command", 32, || {
-            if let Some(byte) = first.take() {
-                Ok(byte)
-            } else {
-                self.read_byte("frame command")
-            }
+            first
+                .take()
+                .map_or_else(|| self.read_byte("frame command"), Ok)
         })? as u32;
         let tick = varint("frame tick", 32, || self.read_byte("frame tick"))? as u32;
-        let size = varint("frame size", 32, || self.read_byte("frame size"))?;
-        let size = usize::try_from(size).unwrap_or(usize::MAX);
+        let size = varint("frame size", 32, || self.read_byte("frame size"))? as u32;
+        let size = check_payload_limit(size, &self.limits)?;
         let stored = self.read_payload(size)?;
-        let (kind, compressed) = FrameKind::from_command(command);
-        let payload = if compressed {
-            snappy::decompress(&stored, self.limits.max_decompressed_bytes)?
-        } else {
-            stored
-        };
-        Ok(Frame {
-            kind,
-            tick: (tick != NO_TICK).then_some(tick),
-            payload: Cow::Owned(payload),
-        })
+        finish_frame(command, tick, Cow::Owned(stored), &self.limits)
     }
 }
 
@@ -482,6 +484,12 @@ impl<R> DemoReader<R> {
     #[must_use]
     pub fn header(&self) -> Header {
         self.header
+    }
+
+    /// The limits this reader runs under.
+    #[must_use]
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
     /// Consumes the reader, returning the underlying [`Read`] stream.
@@ -589,37 +597,11 @@ fn read_header<R: Read>(
     position: &mut u64,
     limits: &Limits,
 ) -> std::result::Result<Header, Fault> {
-    let magic = read_exact_array::<8, _>(reader, position, limits.max_file_bytes, "file header")?;
-    if magic != MAGIC {
-        return Err(Fault::BadMagic { found: magic });
-    }
-    let file_info_offset = u32::from_le_bytes(read_exact_array::<4, _>(
-        reader,
-        position,
-        limits.max_file_bytes,
-        "file header",
-    )?);
-    let secondary_offset = u32::from_le_bytes(read_exact_array::<4, _>(
-        reader,
-        position,
-        limits.max_file_bytes,
-        "file header",
-    )?);
-    for (what, offset) in [
-        ("file info", file_info_offset),
-        ("secondary", secondary_offset),
-    ] {
-        if offset != 0 && !(HEADER_BYTES..limits.max_file_bytes).contains(&(offset as usize)) {
-            return Err(Fault::BadOffset {
-                what,
-                offset,
-                first: HEADER_BYTES,
-                end: limits.max_file_bytes,
-            });
-        }
-    }
-    Ok(Header {
-        file_info_offset,
-        secondary_offset,
-    })
+    let limit = limits.max_file_bytes;
+    let magic = read_exact_array(reader, position, limit, "file header")?;
+    read_header_fields(
+        magic,
+        || read_exact_array(reader, position, limit, "file header"),
+        limit,
+    )
 }

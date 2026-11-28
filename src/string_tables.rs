@@ -22,6 +22,8 @@ use crate::snappy;
 
 /// The longest key a message can carry, as the game limits it.
 pub const MAX_KEY_BYTES: usize = 512;
+/// The longest table name accepted when creating or applying a string table.
+pub const MAX_TABLE_NAME_BYTES: usize = 256;
 /// How many keys back an entry can reuse the start of.
 const KEY_HISTORY_SIZE: usize = 32;
 const KEY_HISTORY_BITS: u32 = 5;
@@ -329,14 +331,27 @@ impl StringTables {
         on_entry: impl FnMut(&Table, usize),
     ) -> Result<(), StringTableError> {
         let name = message.name.unwrap_or_default();
-        let fail = |fault| StringTableError::new(format!("{name:?}"), fault);
+        check_table_name(name)?;
+        let fail = |fault| StringTableError::new(format_table_name(name), fault);
+        let next_bytes = self
+            .stored_bytes
+            .checked_add(name.len())
+            .filter(|&total| total <= self.limits.max_string_tables_bytes)
+            .ok_or_else(|| {
+                fail(Fault::StringTableLimit {
+                    what: "bytes in all string tables",
+                    limit: self.limits.max_string_tables_bytes as u64,
+                })
+            })?;
         let (table, data, count) = self.prepare(message).map_err(fail)?;
+        self.stored_bytes = next_bytes;
         self.tables.push(table);
         let id = self.tables.len() - 1;
         let result = self.decode(id, &data, count, on_entry);
         if result.is_err() {
             let table = self.tables.pop().expect("the table was pushed above");
-            self.stored_bytes -= table.entries.iter().map(Stored::cost).sum::<usize>();
+            let entry_bytes: usize = table.entries.iter().map(Stored::cost).sum();
+            self.stored_bytes -= table.name.len() + entry_bytes;
         }
         result
     }
@@ -455,6 +470,7 @@ impl StringTables {
         for snapshot_table in snapshot.tables() {
             let snapshot_table = snapshot_table.map_err(snapshot_error)?;
             let name = snapshot_table.table_name.unwrap_or_default();
+            check_table_name(name)?;
             let Some(id) = self.tables.iter().position(|table| &*table.name == name) else {
                 continue;
             };
@@ -540,6 +556,30 @@ impl StringTables {
         }
         Ok(())
     }
+}
+
+fn check_table_name(name: &str) -> Result<(), StringTableError> {
+    if name.len() > MAX_TABLE_NAME_BYTES {
+        return Err(StringTableError::new(
+            format_table_name(name),
+            Fault::StringTableLimit {
+                what: "bytes in a table name",
+                limit: MAX_TABLE_NAME_BYTES as u64,
+            },
+        ));
+    }
+    Ok(())
+}
+
+fn format_table_name(name: &str) -> String {
+    if name.len() <= MAX_TABLE_NAME_BYTES {
+        return format!("{name:?}");
+    }
+    let mut end = 64.min(name.len());
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{:?}...", &name[..end])
 }
 
 fn snapshot_error(error: MessageError) -> StringTableError {

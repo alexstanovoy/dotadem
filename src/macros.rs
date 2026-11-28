@@ -9,7 +9,12 @@ macro_rules! enumerations {
         $(#[$meta:meta])*
         mod $module:ident $(as $wrapper:ident)? = $enum_name:literal in $file:literal : $ty:ty {
             $($constant:ident = $value_name:literal = $value:literal),+ $(,)?
-        }
+        } $(extra {
+            $(
+                $(#[$extra_meta:meta])*
+                $extra_const:ident = $extra_value:literal
+            ),+ $(,)?
+        })?
     )+) => {
         $(
             $(#[$meta])*
@@ -18,8 +23,12 @@ macro_rules! enumerations {
                     #[doc = concat!("`", $value_name, "`.")]
                     pub const $constant: $ty = $value;
                 )+
+                $($(
+                    $(#[$extra_meta])*
+                    pub const $extra_const: $ty = $extra_value;
+                )+)?
 
-                enum_value_type!($enum_name, [$($constant),+] $(, $wrapper)?);
+                enum_value_type!($enum_name, [$($constant),+ $($(, $extra_const)+)?] $(, $wrapper)?);
 
                 /// The enumeration as the `.proto` file declares it.
                 pub const DEFINITION: $crate::definitions::EnumDefinition =

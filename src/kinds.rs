@@ -386,7 +386,7 @@ enumerations! {
         STAT_TRACKER_PLAYER = "DOTA_COMBATLOG_STAT_TRACKER_PLAYER" = 44,
     }
     /// Dota 2 unit orders.
-    mod unit_orders = "dotaunitorder_t" in "dota_commonmessages.proto": i32 {
+    mod unit_orders as UnitOrder = "dotaunitorder_t" in "dota_commonmessages.proto": i32 {
         NONE = "DOTA_UNIT_ORDER_NONE" = 0,
         MOVE_TO_POSITION = "DOTA_UNIT_ORDER_MOVE_TO_POSITION" = 1,
         MOVE_TO_TARGET = "DOTA_UNIT_ORDER_MOVE_TO_TARGET" = 2,
@@ -430,6 +430,10 @@ enumerations! {
         CAST_TOGGLE_ALT = "DOTA_UNIT_ORDER_CAST_TOGGLE_ALT" = 40,
         CONSUME_ITEM = "DOTA_UNIT_ORDER_CONSUME_ITEM" = 41,
         SET_ITEM_MARK_FOR_SELL = "DOTA_UNIT_ORDER_SET_ITEM_MARK_FOR_SELL" = 42,
+    } extra {
+        /// Interact order (lantern, Twin Gate, outpost), observed on the wire in build 6997
+        /// replays before appearing in the vendored `.proto` enum.
+        INTERACT = 43,
     }
     /// Sources of Dota 2 location pings.
     mod ping_sources as PingSource = "EPingSource" in "dota_commonmessages.proto": i32 {

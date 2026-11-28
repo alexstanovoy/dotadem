@@ -7,7 +7,10 @@ use std::borrow::Cow;
 use common::*;
 use dotadem::bits::BitReader;
 use dotadem::protobuf::{Field, Fields, MAX_GROUP_DEPTH, Value, bytes_field};
-use dotadem::{Error, Limits, NetMessage, PacketMessages, full_packet_messages, packet_messages};
+use dotadem::{
+    Demo, DemoMessage, DemoReader, Error, Limits, NetMessage, PacketMessages, Serializers,
+    full_packet_messages, packet_messages,
+};
 
 fn messages(payload: &[u8]) -> Vec<(u32, Vec<u8>)> {
     packet_messages(payload)
@@ -547,54 +550,80 @@ fn packet_ends_after_the_first_error() {
 }
 
 #[test]
-fn packet_message_larger_than_the_payload_limit_is_refused_before_it_is_read() {
-    let payload = packet_payload(&[(1, &[0; 100])]);
-    let limits = Limits {
-        max_payload_bytes: 99,
-        ..Limits::DEFAULT
-    };
-    let error = PacketMessages::new(&payload, limits)
-        .find_map(Result::err)
-        .unwrap();
-    assert_eq!(
-        error.to_string(),
-        "net message 0 at bit 0: payload is 100 bytes, above the 99 limit"
-    );
+fn packet_messages_enforce_payload_count_and_decompressed_limits() {
+    let big_msg = packet_payload(&[(1, &[0; 100])]);
+    let three_msgs = packet_payload(&[(1, b"a"), (2, b"b"), (3, b"c")]);
+    let cases: &[(&[u8], Limits, String)] = &[
+        (
+            &big_msg,
+            Limits {
+                max_payload_bytes: 99,
+                ..Limits::DEFAULT
+            },
+            "net message 0 at bit 0: payload is 100 bytes, above the 99 limit".into(),
+        ),
+        (
+            &three_msgs,
+            Limits {
+                max_net_messages: 2,
+                ..Limits::DEFAULT
+            },
+            "net message 2 at bit 44: more than 2 net messages".into(),
+        ),
+        (
+            &big_msg,
+            Limits {
+                max_decompressed_bytes: 50,
+                ..Limits::DEFAULT
+            },
+            format!(
+                "packet at byte 0: payload is {} bytes, above the 50 limit",
+                big_msg.len()
+            ),
+        ),
+    ];
+    for (payload, limits, expected) in cases {
+        let err = PacketMessages::new(payload, *limits)
+            .find_map(Result::err)
+            .unwrap();
+        assert_eq!(err.to_string(), *expected);
+    }
 }
 
 #[test]
-fn packet_with_more_messages_than_the_limit_fails_at_the_first_extra_one() {
-    let payload = packet_payload(&[(1, b"a"), (2, b"b"), (3, b"c")]);
-    let limits = Limits {
+fn typed_ingestion_propagates_small_limits_end_to_end() {
+    let three_msgs = packet_payload(&[(1, b"a"), (2, b"b"), (3, b"c")]);
+    let small = Limits {
         max_net_messages: 2,
+        max_symbols: 1,
         ..Limits::DEFAULT
     };
-    let results: Vec<_> = PacketMessages::new(&payload, limits).collect();
-    assert_eq!(results.len(), 3);
-    assert_eq!(
-        results[2].as_ref().unwrap_err().to_string(),
-        "net message 2 at bit 44: more than 2 net messages"
-    );
-}
+    let file = demo(&[frame(PACKET, 1, &three_msgs)]);
+    let parsed = Demo::parse_with_limits(&file, small).unwrap();
+    let streamed = DemoReader::with_limits(&file[..], small).unwrap();
+    assert_eq!(parsed.limits(), small);
+    assert_eq!(streamed.limits(), small);
+    for frame in [
+        parsed.frames().next().unwrap().unwrap(),
+        streamed.into_iter().next().unwrap().unwrap(),
+    ] {
+        let DemoMessage::Packet(packet) = frame.decode().unwrap() else {
+            panic!("expected packet");
+        };
+        let err = packet
+            .messages_with_limits(parsed.limits())
+            .find_map(Result::err)
+            .unwrap();
+        assert_eq!(
+            err.to_string(),
+            "net message 2 at bit 44: more than 2 net messages"
+        );
+    }
 
-#[test]
-fn packet_larger_than_the_decompressed_limit_is_refused() {
-    let payload = packet_payload(&[(1, &[0; 100])]);
-    let limits = Limits {
-        max_decompressed_bytes: 50,
-        ..Limits::DEFAULT
-    };
-    let error = PacketMessages::new(&payload, limits)
-        .next()
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        format!(
-            "packet at byte 0: payload is {} bytes, above the 50 limit",
-            payload.len()
-        )
-    );
+    let mut sb = SerializerBuilder::default();
+    sb.serializer("CA", vec![value("int32", "m_a")]);
+    let err = Serializers::from_bytes_with_limits(&sb.bytes(), &small).unwrap_err();
+    assert!(err.to_string().contains("symbols"), "{err}");
 }
 
 #[test]
@@ -638,4 +667,24 @@ fn full_packet_reads_the_packet_nested_in_its_second_field() {
 #[test]
 fn full_packet_without_a_packet_has_no_messages() {
     assert!(full_packet_messages(&field_bytes(1, b"x")).next().is_none());
+}
+
+#[test]
+fn bit_stream_enforces_decompressed_size_limit() {
+    let stream = net_stream(&[(1, &[0u8; 64])]);
+    let limits = Limits {
+        max_decompressed_bytes: 32,
+        ..Limits::DEFAULT
+    };
+    let error = PacketMessages::of_bit_stream(&stream, limits)
+        .next()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "packet at byte 0: payload is {} bytes, above the 32 limit",
+            stream.len()
+        )
+    );
 }

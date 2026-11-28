@@ -290,6 +290,12 @@ pub enum Fault {
         /// The limit.
         limit: u64,
     },
+    /// A string field did not terminate within the byte limit.
+    #[error("string field is not terminated within the {limit} byte limit")]
+    StringTooLong {
+        /// The limit.
+        limit: u64,
+    },
     /// A polymorphic pointer names an alternative it does not have.
     #[error("polymorphic pointer selects type {index}, but it has {types}")]
     PolymorphicIndex {

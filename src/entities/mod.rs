@@ -43,8 +43,12 @@
 //! # Ok(()) }
 //! ```
 //!
-//! Applying a packet entities message is atomic: when reading a message fails, the entities,
-//! baselines, and deferred queue are left as they were before it.
+//! Applying a single packet entities message is atomic: when reading or staging a message fails,
+//! live entities, baselines, events, and the deferred queue are left as they were before it. When
+//! a valid delta commits and triggers draining queued deferred deltas, each deferred delta commits
+//! atomically in order; if a deferred delta fails, earlier committed messages remain applied, the
+//! failing deferred delta leaves live state unchanged and stays queued, and callers should treat
+//! any parse error as terminal for the match.
 
 mod baselines;
 mod diff;
@@ -305,6 +309,7 @@ pub struct Event {
     /// The entity's class id.
     pub class_id: u32,
     changed: (u32, u32),
+    generation: u64,
 }
 
 /// Why a packet entities message could not be applied: which entity and bit of its data, and what
@@ -580,6 +585,7 @@ pub struct Entities {
     deferred: VecDeque<Deferred>,
     deferred_bytes: usize,
     events: Vec<Event>,
+    event_generation: u64,
     changed: Vec<FieldPath>,
     staged_changed: Vec<FieldPath>,
     ops: Vec<Op>,
@@ -612,6 +618,7 @@ impl Entities {
             deferred: VecDeque::new(),
             deferred_bytes: 0,
             events: Vec::new(),
+            event_generation: 0,
             changed: Vec::new(),
             staged_changed: Vec::new(),
             ops: Vec::new(),
@@ -727,10 +734,22 @@ impl Entities {
 
     /// The paths an [`EventKind::Updated`] event changed: for an update, the paths the message
     /// lists, in its order; for an entity created again under its old index and serial, the
-    /// values that differ from the ones before. Valid until the next message is applied.
+    /// values that differ from the ones before. Valid until the next message is applied; returns
+    /// an empty slice for a stale event from an earlier message or another [`Entities`] instance.
     #[must_use]
     pub fn changed_paths(&self, event: &Event) -> &[FieldPath] {
-        &self.changed[event.changed.0 as usize..event.changed.1 as usize]
+        if event.generation != self.event_generation {
+            return &[];
+        }
+        self.changed
+            .get(event.changed.0 as usize..event.changed.1 as usize)
+            .unwrap_or(&[])
+    }
+
+    fn clear_events(&mut self) {
+        self.events.clear();
+        self.changed.clear();
+        self.event_generation = self.event_generation.wrapping_add(1);
     }
 
     /// Applies a net message if it is about entities (`net_Tick` and `svc_PacketEntities`), and
@@ -746,8 +765,7 @@ impl Entities {
     ) -> Result<bool, EntityError> {
         match message {
             Message::Tick(tick) => {
-                self.events.clear();
-                self.changed.clear();
+                self.clear_events();
                 self.server_tick = tick.tick.unwrap_or(0);
             }
             Message::PacketEntities(packet) => self.apply(packet, tables)?,
@@ -760,7 +778,9 @@ impl Entities {
     /// `tables` holds the baselines of the classes.
     ///
     /// A delta from an update that has not been read yet waits for it, up to the limit, and is
-    /// applied after the message that makes the server tick pass it.
+    /// applied after the message that makes the server tick pass it. If a queued deferred delta
+    /// fails while draining after the triggering message has committed, earlier committed messages
+    /// stay applied and the failing deferred delta remains queued without mutating live state.
     ///
     /// # Errors
     ///
@@ -782,8 +802,7 @@ impl Entities {
                 && self.entities_tick.unwrap_or(0) < delta_from
             {
                 self.defer(body)?;
-                self.events.clear();
-                self.changed.clear();
+                self.clear_events();
                 return Ok(());
             }
         }
@@ -821,6 +840,7 @@ impl Entities {
         }
         if clear_events {
             self.events.clear();
+            self.event_generation = self.event_generation.wrapping_add(1);
             std::mem::swap(&mut self.changed, &mut staged_changed);
             staged_changed.clear();
         } else {
@@ -1286,6 +1306,7 @@ impl Entities {
             serial: target.serial,
             class_id: target.class_id,
             changed: (changed.start, changed.end),
+            generation: self.event_generation,
         });
     }
 }

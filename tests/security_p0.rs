@@ -732,3 +732,129 @@ fn failed_packets_are_transactional_for_updates_baselines_and_deferred() {
     d_world.apply_entries(Some(1), &[]).unwrap();
     assert_eq!(d_world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(42));
 }
+
+#[test]
+fn staged_replacement_blobs_respect_gross_entity_byte_budget() {
+    let mut world = world_with_limits(Limits {
+        max_entity_bytes: 1500,
+        ..Limits::DEFAULT
+    });
+    let blob_a = vec![0x11u8; 900];
+    world
+        .apply_entries(None, &[(0, thing(1, &[(BLOB, Val::Blob(&blob_a))]))])
+        .unwrap();
+    // Replacing 900-byte blob with another 900-byte blob holds both live (~1800 > 1500) during
+    // staging and must fail before commit without mutating entity 0.
+    let blob_b = vec![0x22u8; 900];
+    let err = world
+        .apply_entries(None, &[(0, upd(&[(BLOB, Val::Blob(&blob_b))]))])
+        .unwrap_err();
+    assert!(err.contains("more than 1500 bytes"), "{err}");
+    assert_eq!(
+        world.entities.get(0).unwrap().bytes(&fp(BLOB)),
+        Some(blob_a.as_slice())
+    );
+}
+
+#[test]
+fn stale_event_changed_paths_returns_empty_without_panicking() {
+    let mut world = world_with_limits(Limits::DEFAULT);
+    world
+        .apply_entries(None, &[(0, thing(1, &[(HEALTH, Val::Signed(1))]))])
+        .unwrap();
+    world
+        .apply_entries(
+            None,
+            &[(0, upd(&[(HEALTH, Val::Signed(2)), (MANA, Val::Float(3.0))]))],
+        )
+        .unwrap();
+    let stale_event = world.entities.events()[0];
+    assert_eq!(world.entities.changed_paths(&stale_event).len(), 2);
+    // Tick clears events/changed; querying the stale event must not panic.
+    world.set_tick(2);
+    assert!(world.entities.changed_paths(&stale_event).is_empty());
+    // A subsequent shorter update must not leak its paths through the stale event either.
+    world
+        .apply_entries(None, &[(0, upd(&[(HEALTH, Val::Signed(5))]))])
+        .unwrap();
+    assert!(world.entities.changed_paths(&stale_event).is_empty());
+}
+
+#[test]
+fn oversized_blob_exceeding_remaining_budget_fails_without_mutating_state() {
+    let mut world = world_with_limits(Limits {
+        max_entity_bytes: 512,
+        ..Limits::DEFAULT
+    });
+    world
+        .apply_entries(None, &[(0, thing(1, &[(HEALTH, Val::Signed(10))]))])
+        .unwrap();
+    let big = vec![0x5Au8; 1024];
+    let err = world
+        .apply_entries(None, &[(0, upd(&[(BLOB, Val::Blob(&big))]))])
+        .unwrap_err();
+    assert!(err.contains("more than 512 bytes"), "{err}");
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(10));
+    assert_eq!(world.entities.get(0).unwrap().get(&fp(BLOB)), None);
+}
+
+#[test]
+fn alternate_baselines_preserve_last_wins_with_large_and_duplicate_lists() {
+    let mut world = world_with_limits(Limits::DEFAULT);
+    create_baseline(
+        &mut world.tables,
+        &[
+            (THING, update_bytes(&[(HEALTH, Val::Signed(10))])),
+            (10, update_bytes(&[(HEALTH, Val::Signed(100))])),
+            (20, update_bytes(&[(HEALTH, Val::Signed(200))])),
+        ],
+    );
+    let mut pkt = world.packet();
+    // Populate 4,096 alternates plus duplicate overrides for entity 7 (1 -> 2 -> 1 -> 2).
+    pkt.alternate_baselines = (0..4096i32).map(|i| (i, 1)).collect();
+    pkt.alternate_baselines.push((7, 2));
+    pkt.alternate_baselines.push((9, -1));
+    let bytes = pkt.bytes(
+        &[(7, thing(1, &[])), (9, thing(1, &[])), (12, thing(1, &[]))],
+        &[],
+    );
+    world.apply(&bytes).unwrap();
+    assert_eq!(world.entities.get(7).unwrap().i32(&fp(HEALTH)), Some(200));
+    assert_eq!(world.entities.get(9).unwrap().i32(&fp(HEALTH)), Some(10));
+    assert_eq!(world.entities.get(12).unwrap().i32(&fp(HEALTH)), Some(100));
+}
+
+#[test]
+fn deferred_drain_failure_keeps_committed_prefix_and_preserves_queue_accounting() {
+    let mut world = world_with_limits(Limits {
+        max_deferred_packets: 2,
+        ..Limits::DEFAULT
+    });
+    world.set_tick(10);
+    world
+        .apply_entries(None, &[(0, thing(1, &[(HEALTH, Val::Signed(1))]))])
+        .unwrap();
+    // Queue two deferred deltas waiting for tick 12: first valid, second fails (MissingEntity 9).
+    world.set_tick(11);
+    world
+        .apply_entries(Some(12), &[(0, upd(&[(HEALTH, Val::Signed(2))]))])
+        .unwrap();
+    world
+        .apply_entries(Some(12), &[(9, upd(&[(HEALTH, Val::Signed(9))]))])
+        .unwrap();
+    // Triggering delta at tick 12 commits MANA=5.0, drains first deferred (HEALTH=2), fails on second.
+    world.set_tick(12);
+    let err = world
+        .apply_entries(Some(10), &[(0, upd(&[(MANA, Val::Float(5.0))]))])
+        .unwrap_err();
+    assert!(err.contains("does not exist"), "{err}");
+    let entity = world.entities.get(0).unwrap();
+    assert_eq!(entity.f32(&fp(MANA)), Some(5.0));
+    assert_eq!(entity.i32(&fp(HEALTH)), Some(2));
+    // Failing deferred entry stays queued cleanly and is cleared by a subsequent full packet.
+    world.set_tick(13);
+    world
+        .apply_entries(None, &[(0, thing(1, &[(HEALTH, Val::Signed(7))]))])
+        .unwrap();
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(7));
+}

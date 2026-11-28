@@ -73,8 +73,13 @@ impl<'a> PacketMessages<'a> {
     }
 
     /// The messages of a bit stream: the `data` field of a packet that is already decoded.
+    /// Enforces `limits.max_decompressed_bytes`, `limits.max_payload_bytes`, and
+    /// `limits.max_net_messages`.
     #[must_use]
     pub fn of_bit_stream(data: &'a [u8], limits: Limits) -> Self {
+        if let Err(error) = check_packet_len(data.len(), &limits) {
+            return Self::failed(error, limits);
+        }
         Self {
             state: State::Reading(BitReader::new(data)),
             limits,
@@ -98,17 +103,22 @@ impl<'a> PacketMessages<'a> {
     }
 }
 
-/// The field `number` of `message`, empty when it has none.
-fn nested<'a>(message: &'a [u8], number: u32, limits: &Limits) -> Result<&'a [u8]> {
-    if message.len() > limits.max_decompressed_bytes {
+fn check_packet_len(len: usize, limits: &Limits) -> Result<()> {
+    if len > limits.max_decompressed_bytes {
         return Err(Error::Packet {
             offset: 0,
             fault: Fault::PayloadTooLarge {
-                size: message.len() as u64,
+                size: len as u64,
                 limit: limits.max_decompressed_bytes as u64,
             },
         });
     }
+    Ok(())
+}
+
+/// The field `number` of `message`, empty when it has none.
+fn nested<'a>(message: &'a [u8], number: u32, limits: &Limits) -> Result<&'a [u8]> {
+    check_packet_len(message.len(), limits)?;
     bytes_field(message, number)
         .map(Option::unwrap_or_default)
         .map_err(|(offset, fault)| Error::Packet { offset, fault })

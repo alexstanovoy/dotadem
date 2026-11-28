@@ -158,7 +158,13 @@ impl<'a> Packet<'a> {
     /// The net messages in the packet's data, under [`Limits::DEFAULT`].
     #[must_use]
     pub fn messages(&self) -> PacketMessages<'a> {
-        PacketMessages::of_bit_stream(self.data.unwrap_or_default(), Limits::DEFAULT)
+        self.messages_with_limits(Limits::DEFAULT)
+    }
+
+    /// The net messages in the packet's data, under `limits`.
+    #[must_use]
+    pub fn messages_with_limits(&self, limits: Limits) -> PacketMessages<'a> {
+        PacketMessages::of_bit_stream(self.data.unwrap_or_default(), limits)
     }
 }
 

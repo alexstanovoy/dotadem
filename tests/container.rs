@@ -12,19 +12,25 @@ fn frames_of(file: &[u8]) -> Vec<Result<Frame<'_>, dotadem::Error>> {
     Demo::parse(file).unwrap().frames().collect()
 }
 
-fn first_frame_error(file: &[u8], limits: Limits) -> (String, String) {
-    let slice_err = Demo::parse_with_limits(file, limits)
+fn assert_frame_error_sequence(file: &[u8], limits: Limits, ok_count: usize, expected_err: &str) {
+    let slice_results: Vec<_> = Demo::parse_with_limits(file, limits)
         .unwrap()
         .frames()
-        .find_map(Result::err)
-        .expect("Demo::parse frame fails")
-        .to_string();
-    let stream_err = DemoReader::with_limits(file, limits)
-        .unwrap()
-        .find_map(Result::err)
-        .expect("DemoReader frame fails")
-        .to_string();
-    (slice_err, stream_err)
+        .collect();
+    let stream_results: Vec<_> = DemoReader::with_limits(file, limits).unwrap().collect();
+    for results in [slice_results.len(), stream_results.len()] {
+        assert_eq!(results, ok_count + 1);
+    }
+    assert!(slice_results[..ok_count].iter().all(Result::is_ok));
+    assert!(stream_results[..ok_count].iter().all(Result::is_ok));
+    assert_eq!(
+        slice_results[ok_count].as_ref().unwrap_err().to_string(),
+        expected_err
+    );
+    assert_eq!(
+        stream_results[ok_count].as_ref().unwrap_err().to_string(),
+        expected_err
+    );
 }
 
 #[test]
@@ -272,41 +278,45 @@ fn slice_and_stream_readers_report_identical_frame_corruption_errors() {
         &Snappy::declaring(8).literal(b"ab").copy2(6, 9).build(),
     )]);
 
-    for (file, expected) in [
+    for (file, ok_count, expected) in [
         (
             cut_cmd.as_slice(),
+            1,
             "frame 1 at byte 21: frame command needs 1 bytes but only 0 are left",
         ),
         (
             cut_payload.as_slice(),
+            0,
             "frame 0 at byte 16: frame payload needs 100 bytes but only 3 are left",
         ),
         (
             six_byte_size.as_slice(),
+            0,
             "frame 0 at byte 16: frame size varint does not fit in 32 bits",
         ),
         (
             over_u32_size.as_slice(),
+            0,
             "frame 0 at byte 16: frame size varint does not fit in 32 bits",
         ),
         (
             bad_snappy.as_slice(),
+            0,
             "frame 0 at byte 16: snappy copy at input byte 4 reaches 9 bytes back but only 2 are produced",
         ),
     ] {
-        let (slice_err, stream_err) = first_frame_error(file, Limits::DEFAULT);
-        assert_eq!(slice_err, expected);
-        assert_eq!(stream_err, expected);
+        assert_frame_error_sequence(file, Limits::DEFAULT, ok_count, expected);
     }
 
     let mut stop_after_err = demo(&[frame(PACKET, 1, b"ok")]);
     stop_after_err.extend([7, 1, 50]);
     stop_after_err.extend(frame(PACKET, 2, b"later"));
-    assert_eq!(frames_of(&stop_after_err).len(), 2);
-    let mut stream = DemoReader::new(&stop_after_err[..]).unwrap();
-    assert!(stream.next().unwrap().is_ok());
-    assert!(stream.next().unwrap().is_err());
-    assert!(stream.next().is_none());
+    assert_frame_error_sequence(
+        &stop_after_err,
+        Limits::DEFAULT,
+        1,
+        "frame 1 at byte 21: frame payload needs 50 bytes but only 8 are left",
+    );
 }
 
 #[test]
@@ -318,33 +328,31 @@ fn slice_and_stream_readers_enforce_identical_frame_limits() {
         3,
         &Snappy::declaring(70_000_000).literal(b"z").build(),
     );
-    let check = |file: &[u8], limits: Limits, expected: &str| {
-        let (slice_err, stream_err) = first_frame_error(file, limits);
-        assert_eq!(slice_err, expected);
-        assert_eq!(stream_err, expected);
-    };
     let default_msg = format!(
         "frame 2 at byte {offset}: compressed payload decompresses to 70000000 bytes, above the 67108864 limit"
     );
-    check(
+    assert_frame_error_sequence(
         &demo(&[first, second, hostile]),
         Limits::DEFAULT,
+        2,
         &default_msg,
     );
-    check(
+    assert_frame_error_sequence(
         &demo(&[frame(PACKET, 1, &[0; 200])]),
         Limits {
             max_payload_bytes: 100,
             ..Limits::DEFAULT
         },
+        0,
         "frame 0 at byte 16: payload is 200 bytes, above the 100 limit",
     );
-    check(
+    assert_frame_error_sequence(
         &demo(&[frame(PACKET | COMPRESSED, 1, &snappy_of(&[7; 64]))]),
         Limits {
             max_decompressed_bytes: 63,
             ..Limits::DEFAULT
         },
+        0,
         "frame 0 at byte 16: compressed payload decompresses to 64 bytes, above the 63 limit",
     );
     let l_frames = Limits {
@@ -356,20 +364,24 @@ fn slice_and_stream_readers_enforce_identical_frame_limits() {
         frame(PACKET, 2, b""),
         frame(PACKET, 3, b""),
     ]);
-    check(&three, l_frames, "frame 2 at byte 22: more than 2 frames");
+    assert_frame_error_sequence(
+        &three,
+        l_frames,
+        2,
+        "frame 2 at byte 22: more than 2 frames",
+    );
 
     let two = demo(&[frame(PACKET, 1, b""), frame(PACKET, 2, b"")]);
-    assert_eq!(
-        Demo::parse_with_limits(&two, l_frames)
-            .unwrap()
-            .frames()
-            .count(),
-        2
-    );
-    assert_eq!(
-        DemoReader::with_limits(&two[..], l_frames).unwrap().count(),
-        2
-    );
+    let slice_ok: Vec<_> = Demo::parse_with_limits(&two, l_frames)
+        .unwrap()
+        .frames()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let stream_ok: Vec<_> = DemoReader::with_limits(&two[..], l_frames)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!((slice_ok.len(), stream_ok.len()), (2, 2));
 }
 
 // --- Streaming DemoReader<R: Read> ---

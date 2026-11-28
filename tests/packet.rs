@@ -553,13 +553,14 @@ fn packet_ends_after_the_first_error() {
 fn packet_messages_enforce_payload_count_and_decompressed_limits() {
     let big_msg = packet_payload(&[(1, &[0; 100])]);
     let three_msgs = packet_payload(&[(1, b"a"), (2, b"b"), (3, b"c")]);
-    let cases: &[(&[u8], Limits, String)] = &[
+    let cases: &[(&[u8], Limits, usize, String)] = &[
         (
             &big_msg,
             Limits {
                 max_payload_bytes: 99,
                 ..Limits::DEFAULT
             },
+            0,
             "net message 0 at bit 0: payload is 100 bytes, above the 99 limit".into(),
         ),
         (
@@ -568,6 +569,7 @@ fn packet_messages_enforce_payload_count_and_decompressed_limits() {
                 max_net_messages: 2,
                 ..Limits::DEFAULT
             },
+            2,
             "net message 2 at bit 44: more than 2 net messages".into(),
         ),
         (
@@ -576,17 +578,21 @@ fn packet_messages_enforce_payload_count_and_decompressed_limits() {
                 max_decompressed_bytes: 50,
                 ..Limits::DEFAULT
             },
+            0,
             format!(
                 "packet at byte 0: payload is {} bytes, above the 50 limit",
                 big_msg.len()
             ),
         ),
     ];
-    for (payload, limits, expected) in cases {
-        let err = PacketMessages::new(payload, *limits)
-            .find_map(Result::err)
-            .unwrap();
-        assert_eq!(err.to_string(), *expected);
+    for (payload, limits, ok_count, expected) in cases {
+        let results: Vec<_> = PacketMessages::new(payload, *limits).collect();
+        assert_eq!(results.len(), ok_count + 1);
+        assert!(results[..*ok_count].iter().all(Result::is_ok));
+        assert_eq!(
+            results[*ok_count].as_ref().unwrap_err().to_string(),
+            *expected
+        );
     }
 }
 
@@ -607,23 +613,75 @@ fn typed_ingestion_propagates_small_limits_end_to_end() {
         parsed.frames().next().unwrap().unwrap(),
         streamed.into_iter().next().unwrap().unwrap(),
     ] {
+        assert_eq!(frame.limits(), small);
         let DemoMessage::Packet(packet) = frame.decode().unwrap() else {
             panic!("expected packet");
         };
-        let err = packet
-            .messages_with_limits(parsed.limits())
-            .find_map(Result::err)
-            .unwrap();
-        assert_eq!(
-            err.to_string(),
-            "net message 2 at bit 44: more than 2 net messages"
-        );
+        assert_eq!(packet.limits(), small);
+        for results in [
+            packet.messages().collect::<Vec<_>>(),
+            packet.messages_with_limits(small).collect::<Vec<_>>(),
+        ] {
+            assert_eq!(results.len(), 3);
+            assert!(results[..2].iter().all(Result::is_ok));
+            assert_eq!(
+                results[2].as_ref().unwrap_err().to_string(),
+                "net message 2 at bit 44: more than 2 net messages"
+            );
+        }
     }
 
     let mut sb = SerializerBuilder::default();
     sb.serializer("CA", vec![value("int32", "m_a")]);
     let err = Serializers::from_bytes_with_limits(&sb.bytes(), &small).unwrap_err();
     assert!(err.to_string().contains("symbols"), "{err}");
+}
+
+#[test]
+fn normal_typed_packet_messages_inherits_reader_limits() {
+    let two_msgs = packet_payload(&[(1, b""), (2, b"")]);
+    let full_payload = message(&[field_bytes(1, &[]), field_bytes(2, &two_msgs)]);
+    let one_msg = Limits {
+        max_net_messages: 1,
+        ..Limits::DEFAULT
+    };
+    let file = demo(&[
+        frame(PACKET, 1, &two_msgs),
+        frame(FULL_PACKET, 2, &full_payload),
+    ]);
+    let slice_frames: Vec<_> = Demo::parse_with_limits(&file, one_msg)
+        .unwrap()
+        .frames()
+        .map(Result::unwrap)
+        .collect();
+    let stream_frames: Vec<_> = DemoReader::with_limits(&file[..], one_msg)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for frames in [slice_frames, stream_frames] {
+        let DemoMessage::Packet(packet) = frames[0].decode().unwrap() else {
+            panic!("expected packet");
+        };
+        let results: Vec<_> = packet.messages().collect();
+        assert_eq!(results.len(), 2);
+        assert!(results[0].is_ok());
+        assert_eq!(
+            results[1].as_ref().unwrap_err().to_string(),
+            "net message 1 at bit 14: more than 1 net messages"
+        );
+
+        let DemoMessage::FullPacket(full) = frames[1].decode().unwrap() else {
+            panic!("expected full packet");
+        };
+        let nested = full.packet().unwrap().unwrap();
+        let results: Vec<_> = nested.messages().collect();
+        assert_eq!(results.len(), 2);
+        assert!(results[0].is_ok());
+        assert_eq!(
+            results[1].as_ref().unwrap_err().to_string(),
+            "net message 1 at bit 14: more than 1 net messages"
+        );
+    }
 }
 
 #[test]

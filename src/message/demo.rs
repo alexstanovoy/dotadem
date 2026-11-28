@@ -67,6 +67,7 @@ messages! { DEMO in "demo.proto";
     /// `DEM_Packet` and `DEM_SignonPacket`: net messages in a bit stream, see
     /// [`packet_messages`](crate::packet_messages).
     Packet<'a> = "CDemoPacket" {
+        with_limits: limits;
         optional { data: &'a [u8] = 3 }
     }
 
@@ -120,9 +121,10 @@ messages! { DEMO in "demo.proto";
     /// `DEM_FullPacket`: a snapshot of the string tables and a packet that brings all entities
     /// up to date.
     FullPacket<'a> = "CDemoFullPacket" {
+        with_limits: limits;
         message {
             string_table: StringTablesSnapshot = 1,
-            packet: Packet = 2,
+            packet: Packet = 2 propagate,
         }
     }
 
@@ -155,16 +157,24 @@ impl FileHeader<'_> {
 }
 
 impl<'a> Packet<'a> {
-    /// The net messages in the packet's data, under [`Limits::DEFAULT`].
+    /// The net messages in the packet's data, under this packet's active [`Limits`]
+    /// (inherited from [`Frame::decode`](crate::Frame::decode), or [`Limits::DEFAULT`] when
+    /// decoded directly).
     #[must_use]
     pub fn messages(&self) -> PacketMessages<'a> {
-        self.messages_with_limits(Limits::DEFAULT)
+        self.messages_with_limits(self.limits)
     }
 
     /// The net messages in the packet's data, under `limits`.
     #[must_use]
     pub fn messages_with_limits(&self, limits: Limits) -> PacketMessages<'a> {
         PacketMessages::of_bit_stream(self.data.unwrap_or_default(), limits)
+    }
+
+    /// The [`Limits`] profile attached to this packet.
+    #[must_use]
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 }
 

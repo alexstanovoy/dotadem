@@ -69,7 +69,7 @@ pub(super) fn unpack(key: u64) -> FieldPath {
 }
 
 /// The greatest key of the paths that start with the path of `key`: its descendants.
-fn subtree_end(key: u64) -> u64 {
+pub(super) fn subtree_end(key: u64) -> u64 {
     let mut depth = 0;
     while depth < MAX_DEPTH && (key >> SHIFTS[depth]) & ((1 << LEVEL_BITS[depth]) - 1) != 0 {
         depth += 1;

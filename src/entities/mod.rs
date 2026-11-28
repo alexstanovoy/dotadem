@@ -59,6 +59,9 @@ mod state;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TRACKER_ID: AtomicU64 = AtomicU64::new(1);
 
 use baselines::ClassBaseline;
 use diff::pointer_of;
@@ -309,6 +312,7 @@ pub struct Event {
     /// The entity's class id.
     pub class_id: u32,
     changed: (u32, u32),
+    tracker_id: u64,
     generation: u64,
 }
 
@@ -585,6 +589,7 @@ pub struct Entities {
     deferred: VecDeque<Deferred>,
     deferred_bytes: usize,
     events: Vec<Event>,
+    tracker_id: u64,
     event_generation: u64,
     changed: Vec<FieldPath>,
     staged_changed: Vec<FieldPath>,
@@ -618,6 +623,7 @@ impl Entities {
             deferred: VecDeque::new(),
             deferred_bytes: 0,
             events: Vec::new(),
+            tracker_id: NEXT_TRACKER_ID.fetch_add(1, Ordering::Relaxed),
             event_generation: 0,
             changed: Vec::new(),
             staged_changed: Vec::new(),
@@ -738,7 +744,7 @@ impl Entities {
     /// an empty slice for a stale event from an earlier message or another [`Entities`] instance.
     #[must_use]
     pub fn changed_paths(&self, event: &Event) -> &[FieldPath] {
-        if event.generation != self.event_generation {
+        if event.tracker_id != self.tracker_id || event.generation != self.event_generation {
             return &[];
         }
         self.changed
@@ -1306,6 +1312,7 @@ impl Entities {
             serial: target.serial,
             class_id: target.class_id,
             changed: (changed.start, changed.end),
+            tracker_id: self.tracker_id,
             generation: self.event_generation,
         });
     }

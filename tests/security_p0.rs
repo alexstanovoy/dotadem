@@ -858,3 +858,89 @@ fn deferred_drain_failure_keeps_committed_prefix_and_preserves_queue_accounting(
         .unwrap();
     assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(7));
 }
+
+fn poly_pointer_layout() -> (Serializers, Classes) {
+    let mut b = SerializerBuilder::default();
+    b.serializer("CInner", vec![value("int32", "m_val")]);
+    b.serializer("CAltA", vec![naming("CInner*", "m_ptr", "CInner")]);
+    b.serializer("CAltB", vec![naming("CInner*", "m_ptr", "CInner")]);
+    b.serializer(
+        "CHolder",
+        vec![Spec {
+            alternatives: vec![("CAltB", 0)],
+            ..naming("CBase*", "m_poly", "CAltA")
+        }],
+    );
+    let serializers = b.build();
+    let classes = classes_for(&serializers, &[(0, "CHolder")]);
+    (serializers, classes)
+}
+
+#[test]
+fn polymorphic_switch_with_nested_fixed_pointer_enforces_staging_budget() {
+    let (serializers, classes) = poly_pointer_layout();
+    let entry_size = std::mem::size_of::<u64>() + std::mem::size_of::<dotadem::Value>();
+    let create = EntityEntry::create(
+        0,
+        1,
+        &[(&[0], Val::Alt(Some(0))), (&[0, 0], Val::Flag(true))],
+    );
+    let switch = upd(&[(&[0], Val::Alt(Some(1))), (&[0, 0], Val::Flag(true))]);
+
+    // (a) Tight budget (2 live + 1 staged): switching alt + re-setting nested pointer stages 2.
+    let mut tight = EntityWorld::new(
+        serializers.clone(),
+        classes.clone(),
+        Limits {
+            max_entity_bytes: entry_size * 3,
+            ..Limits::DEFAULT
+        },
+        0,
+    );
+    tight.apply_entries(None, &[(0, create)]).unwrap();
+    let err = tight.apply_entries(None, &[(0, switch)]).unwrap_err();
+    assert!(err.contains("bytes"), "expected TooManyBytes, got: {err}");
+    assert_eq!(
+        tight.entities.get(0).unwrap().get(&fp(&[0])),
+        Some(&dotadem::Value::Pointer(Some(0)))
+    );
+
+    // (b) Ample budget (2 live + 2 staged): succeeds without panicking added_bytes <= staged_bytes.
+    let mut ample = EntityWorld::new(
+        serializers,
+        classes,
+        Limits {
+            max_entity_bytes: entry_size * 4,
+            ..Limits::DEFAULT
+        },
+        0,
+    );
+    ample.apply_entries(None, &[(0, create)]).unwrap();
+    ample.apply_entries(None, &[(0, switch)]).unwrap();
+    let entity = ample.entities.get(0).unwrap();
+    assert_eq!(
+        entity.get(&fp(&[0])),
+        Some(&dotadem::Value::Pointer(Some(1)))
+    );
+    assert_eq!(entity.bool(&fp(&[0, 0])), Some(true));
+}
+
+#[test]
+fn cross_tracker_event_changed_paths_returns_empty() {
+    let mut world_a = world_with_limits(Limits::DEFAULT);
+    let mut world_b = world_with_limits(Limits::DEFAULT);
+    world_a.apply_entries(None, &[(0, thing(1, &[]))]).unwrap();
+    world_b.apply_entries(None, &[(0, thing(1, &[]))]).unwrap();
+    world_a
+        .apply_entries(None, &[(0, upd(&[(HEALTH, Val::Signed(10))]))])
+        .unwrap();
+    world_b
+        .apply_entries(None, &[(0, upd(&[(MANA, Val::Float(2.0))]))])
+        .unwrap();
+    let event_a = world_a.entities.events()[0];
+    let event_b = world_b.entities.events()[0];
+    assert_eq!(world_a.entities.changed_paths(&event_a), &[fp(HEALTH)]);
+    assert_eq!(world_b.entities.changed_paths(&event_b), &[fp(MANA)]);
+    assert!(world_b.entities.changed_paths(&event_a).is_empty());
+    assert!(world_a.entities.changed_paths(&event_b).is_empty());
+}

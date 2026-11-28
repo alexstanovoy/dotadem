@@ -121,6 +121,15 @@ macro_rules! repeated_type {
     ($lifetime:lifetime, $ty:ty, packed) => { $crate::message::PackedVarints<$lifetime, $ty> };
 }
 
+macro_rules! message_decode_nested {
+    ($self:ident, $bytes:ident, $mty:ident) => {
+        $mty::decode($bytes)
+    };
+    ($self:ident, $bytes:ident, $mty:ident, propagate) => {
+        $mty::decode($bytes).map(|decoded| decoded.with_limits($self.limits))
+    };
+}
+
 /// Defines a decoder per protobuf message of one `.proto` file, and the constant `$list` that
 /// holds the definitions of them all. Optional scalars are read eagerly and may specify an
 /// alternate wire type with `as` or a default with `=>`. Repeated fields and nested messages
@@ -129,9 +138,10 @@ macro_rules! messages {
     ($list:ident in $file:literal; $(
         $(#[$meta:meta])*
         $name:ident $(<$lifetime:lifetime>)? = $proto:literal {
+            $(with_limits: $limits_field:ident;)?
             $(optional { $($field:ident $(as $fname:literal)? : $ty:ty $(as $wire:ty)? = $number:literal $(=> $default:expr)?),+ $(,)? })?
             $(repeated { $($rfield:ident $(as $rfname:literal)? : $rty:ty = $rnumber:literal $($packed:ident)?),+ $(,)? })?
-            $(message { $($mfield:ident $(as $mfname:literal)? : $mty:ident = $mnumber:literal),+ $(,)? })?
+            $(message { $($mfield:ident $(as $mfname:literal)? : $mty:ident = $mnumber:literal $($propagate:ident)?),+ $(,)? })?
             $(lazy { $($lfield:ident : $lty:ident = $lnumber:literal),+ $(,)? })?
             $(messages { $($sfield:ident $(as $sfname:literal)? : $sty:ident = $snumber:literal),+ $(,)? })?
         }
@@ -141,6 +151,7 @@ macro_rules! messages {
             #[derive(Clone, Copy, PartialEq)]
             pub struct $name$(<$lifetime>)? {
                 $(raw: &$lifetime [u8],)?
+                $($limits_field: $crate::Limits,)?
                 $($(
                     #[doc = concat!("`", proto_field_name!($field $(, $fname)?), "`.")]
                     pub $field: scalar_type!($ty $(, $default)?),
@@ -210,6 +221,7 @@ macro_rules! messages {
                     #[allow(unused_mut)]
                     let mut decoded = Self {
                         $(raw: { let message: &$lifetime [u8] = message; message },)?
+                        $($limits_field: $crate::Limits::DEFAULT,)?
                         $($( $field: scalar_value!(missing $(, $default)?), )+)?
                         $($( $mfield: None, )+)?
                     };
@@ -248,6 +260,13 @@ macro_rules! messages {
                     Ok(decoded)
                 }
 
+                $(
+                    pub(crate) fn with_limits(mut self, limits: $crate::Limits) -> Self {
+                        self.$limits_field = limits;
+                        self
+                    }
+                )?
+
                 $($(
                     #[doc = concat!("The values of `", stringify!($rfield), "`, in order.")]
                     #[must_use]
@@ -262,7 +281,9 @@ macro_rules! messages {
                     ///
                     /// When the nested message is malformed.
                     pub fn $mfield(&self) -> Result<Option<$mty<'a>>, $crate::message::MessageError> {
-                        self.$mfield.map($mty::decode).transpose()
+                        self.$mfield
+                            .map(|bytes| message_decode_nested!(self, bytes, $mty $(, $propagate)?))
+                            .transpose()
                     }
                 )+)?
                 $($(

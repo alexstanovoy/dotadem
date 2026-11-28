@@ -23,7 +23,7 @@ pub(super) struct Body<'a> {
     pub(super) updated_entries: u32,
     pub(super) has_pvs_vis_bits: bool,
     pub(super) entity_data: Cow<'a, [u8]>,
-    pub(super) alternate_baselines: Vec<(u32, Option<usize>)>,
+    pub(super) alternate_baselines: Box<[(u32, Option<usize>)]>,
     pub(super) delta_from: Option<u32>,
 }
 
@@ -58,12 +58,14 @@ impl<'a> Body<'a> {
             let entry = usize::try_from(alternate.baseline_index.unwrap_or(0)).ok();
             alternate_baselines.push((index, entry));
         }
-        // Keep the last assignment per entity index, sorted ascending for O(log N) lookups.
+        // Keep the last assignment per entity index, sorted and compacted so retained capacity
+        // matches the accounted slice length exactly.
         if alternate_baselines.len() > 1 {
             alternate_baselines.reverse();
             alternate_baselines.sort_by_key(|&(index, _)| index);
             alternate_baselines.dedup_by_key(|(index, _)| *index);
         }
+        let alternate_baselines = alternate_baselines.into_boxed_slice();
         Ok(Self {
             is_delta: packet.legacy_is_delta.unwrap_or(false),
             update_baseline: packet.update_baseline.unwrap_or(false),
@@ -150,5 +152,87 @@ impl Entities {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::net::PacketEntities;
+    use crate::{Classes, Limits, Serializers};
+
+    fn varint(mut value: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let low = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(low);
+                return out;
+            }
+            out.push(low | 0x80);
+        }
+    }
+
+    fn field_varint(number: u32, value: u64) -> Vec<u8> {
+        let mut out = varint(u64::from(number) << 3);
+        out.extend(varint(value));
+        out
+    }
+
+    fn field_bytes(number: u32, bytes: &[u8]) -> Vec<u8> {
+        let mut out = varint(u64::from(number) << 3 | 2);
+        out.extend(varint(bytes.len() as u64));
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    fn packet_with_alternates(alternates: &[(u64, u64)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(field_varint(3, 1));
+        out.extend(field_varint(6, 10));
+        for &(entity, baseline) in alternates {
+            let mut sub = field_varint(1, entity);
+            sub.extend(field_varint(2, baseline));
+            out.extend(field_bytes(15, &sub));
+        }
+        out
+    }
+
+    #[test]
+    fn deferred_alternate_baselines_compact_retained_capacity_within_budget() {
+        let serializers = Serializers::from_bytes(&[]).unwrap();
+        let classes = Classes::new(
+            &serializers,
+            &crate::message::demo::ClassInfo::decode(&[]).unwrap(),
+            1,
+        )
+        .unwrap();
+        let mut entities = Entities::with_limits(
+            serializers,
+            classes,
+            Limits {
+                max_deferred_bytes: 64,
+                ..Limits::DEFAULT
+            },
+        );
+        // 128 repeated assignments collapse to 1 exact-sized Box slice entry (<= 64 bytes).
+        let repeated = packet_with_alternates(&vec![(0, 1); 128]);
+        let body = Body::read(&PacketEntities::decode(&repeated).unwrap()).unwrap();
+        entities.defer(body).unwrap();
+        let kept = &entities.deferred[0].body.alternate_baselines;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0], (0, Some(1)));
+        assert_eq!(std::mem::size_of_val(&**kept), entities.deferred_bytes);
+        assert!(entities.deferred_bytes <= 64);
+
+        // 5 distinct entries exceed the remaining 64-byte deferred budget and fail.
+        let distinct = packet_with_alternates(&[(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]);
+        let body = Body::read(&PacketEntities::decode(&distinct).unwrap()).unwrap();
+        let err = entities.defer(body).unwrap_err();
+        assert!(matches!(
+            *err.fault,
+            EntityFault::TooManyDeferredBytes { limit: 64 }
+        ));
     }
 }

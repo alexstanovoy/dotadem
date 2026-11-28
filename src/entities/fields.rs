@@ -2,7 +2,7 @@
 
 use super::EntityFault;
 use super::state::{
-    Edits, Item, PreparedEdits, StagingReservation, State, Write, pack, value_bytes,
+    Edits, Item, PreparedEdits, StagingReservation, State, Write, pack, subtree_end, value_bytes,
 };
 use crate::bits::BitReader;
 use crate::decoder::{Decoder, MAX_BLOB_BYTES, Value};
@@ -100,6 +100,7 @@ fn decode_items(
     } = scratch;
     items.reserve(paths.len().min(MAX_SCRATCH_ITEMS));
     let mut previous: Option<(u64, FieldPath)> = None;
+    let mut dropped_until = 0u64;
     for (number, path) in paths.iter().enumerate() {
         let key = pack(path);
         if let Some((previous_key, previous_path)) = previous
@@ -129,7 +130,7 @@ fn decode_items(
         };
         let value = decode_bounded_value(&decoder, reader, number, *path, staged)?;
         let write = classify_write(field.kind(), value, number, path, key, alternatives)?;
-        staged.add(staged_write_bytes(state, key, &write))?;
+        staged.add(staged_write_bytes(state, key, &write, &mut dropped_until))?;
         items.push(Item {
             key,
             depth: path.depth(),
@@ -177,10 +178,11 @@ fn decode_bounded_value(
         })
 }
 
-fn staged_write_bytes(state: &State, key: u64, write: &Write) -> usize {
+fn staged_write_bytes(state: &State, key: u64, write: &Write, dropped_until: &mut u64) -> usize {
     match write {
         Write::Value(value) => value_bytes(value),
         Write::VectorLength(count) => {
+            *dropped_until = (*dropped_until).max(subtree_end(key));
             if *count > 0 || state.get_key(key).is_some() {
                 value_bytes(&Value::U32(*count))
             } else {
@@ -188,14 +190,26 @@ fn staged_write_bytes(state: &State, key: u64, write: &Write) -> usize {
             }
         }
         Write::Pointer(true) => {
-            if state.get_key(key).is_none() {
-                value_bytes(&Value::Bool(true))
-            } else {
+            if key > *dropped_until && state.get_key(key).is_some() {
                 0
+            } else {
+                value_bytes(&Value::Bool(true))
             }
         }
-        Write::Pointer(false) | Write::Alternative(None) => 0,
-        Write::Alternative(Some(alternative)) => value_bytes(&Value::Pointer(Some(*alternative))),
+        Write::Pointer(false) | Write::Alternative(None) => {
+            *dropped_until = (*dropped_until).max(subtree_end(key));
+            0
+        }
+        Write::Alternative(Some(alternative)) => {
+            let same = key > *dropped_until
+                && state.get_key(key) == Some(&Value::Pointer(Some(*alternative)));
+            if same {
+                0
+            } else {
+                *dropped_until = (*dropped_until).max(subtree_end(key));
+                value_bytes(&Value::Pointer(Some(*alternative)))
+            }
+        }
     }
 }
 

@@ -542,20 +542,24 @@ fn dump_classes(
 
 /// The serializers and classes once the send tables and the class info are read.
 fn layout(demo: &Demo<'_>) -> Result<(Serializers, Classes), Box<dyn std::error::Error>> {
+    let limits = demo.limits();
     let mut max_classes = None;
     let mut serializers = None;
     for frame in demo.frames() {
         let frame = frame?;
         match frame.decode()? {
             DemoMessage::SendTables(tables) => {
-                serializers = Some(Serializers::from_bytes(tables.serializer()?)?);
+                serializers = Some(Serializers::from_bytes_with_limits(
+                    tables.serializer()?,
+                    &limits,
+                )?);
             }
             DemoMessage::ClassInfo(info) => {
                 let serializers =
                     serializers.ok_or("the class info comes before the send tables")?;
                 let max_classes =
                     max_classes.ok_or("the class info comes before the server info")?;
-                let classes = Classes::new(&serializers, &info, max_classes)?;
+                let classes = Classes::with_limits(&serializers, &info, max_classes, &limits)?;
                 return Ok((serializers, classes));
             }
             DemoMessage::Packet(packet) => {

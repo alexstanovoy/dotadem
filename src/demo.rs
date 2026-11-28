@@ -273,6 +273,7 @@ fn finish_frame<'a>(
         kind,
         tick: (tick != NO_TICK).then_some(tick),
         payload,
+        limits: *limits,
     })
 }
 
@@ -289,7 +290,7 @@ fn parse_header(data: &[u8], limits: &Limits) -> std::result::Result<Header, Fau
 }
 
 /// One frame of a demo.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Frame<'a> {
     /// What the payload is.
     pub kind: FrameKind,
@@ -298,7 +299,24 @@ pub struct Frame<'a> {
     /// The payload, a protobuf message: borrowed from the file when it was stored as is, owned
     /// when it was decompressed.
     pub payload: Cow<'a, [u8]>,
+    pub(crate) limits: Limits,
 }
+
+impl Frame<'_> {
+    /// The [`Limits`] profile of the reader that yielded this frame.
+    #[must_use]
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+}
+
+impl PartialEq for Frame<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.tick == other.tick && self.payload == other.payload
+    }
+}
+
+impl Eq for Frame<'_> {}
 
 /// The frames of a demo, see [`Demo::frames`].
 #[derive(Clone, Debug)]

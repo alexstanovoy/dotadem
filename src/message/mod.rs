@@ -18,7 +18,7 @@ use std::marker::PhantomData;
 use crate::bytes::Cursor;
 use crate::error::Fault;
 use crate::protobuf::{self, Fields, Value};
-use crate::{Frame, FrameKind, NetMessage, kinds};
+use crate::{Frame, FrameKind, Limits, NetMessage, kinds};
 
 /// A malformed message: which one, where in its bytes and what is wrong with them.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -419,12 +419,25 @@ pub enum DemoMessage<'a> {
 }
 
 impl<'a> DemoMessage<'a> {
-    /// Decodes the payload of a frame of `kind`.
+    /// Decodes the payload of a frame of `kind` under [`Limits::DEFAULT`].
     ///
     /// # Errors
     ///
     /// When the payload is malformed.
     pub fn decode(kind: FrameKind, payload: &'a [u8]) -> Result<Self, MessageError> {
+        Self::decode_with_limits(kind, payload, Limits::DEFAULT)
+    }
+
+    /// Decodes the payload of a frame of `kind`, propagating `limits` into decoded packets.
+    ///
+    /// # Errors
+    ///
+    /// When the payload is malformed.
+    pub fn decode_with_limits(
+        kind: FrameKind,
+        payload: &'a [u8],
+        limits: Limits,
+    ) -> Result<Self, MessageError> {
         Ok(match kind {
             FrameKind::FileHeader => Self::FileHeader(demo::FileHeader::decode(payload)?),
             FrameKind::FileInfo => Self::FileInfo(demo::FileInfo::decode(payload)?),
@@ -435,9 +448,11 @@ impl<'a> DemoMessage<'a> {
                 Self::StringTables(demo::StringTablesSnapshot::decode(payload)?)
             }
             FrameKind::Packet | FrameKind::SignonPacket => {
-                Self::Packet(demo::Packet::decode(payload)?)
+                Self::Packet(demo::Packet::decode(payload)?.with_limits(limits))
             }
-            FrameKind::FullPacket => Self::FullPacket(demo::FullPacket::decode(payload)?),
+            FrameKind::FullPacket => {
+                Self::FullPacket(demo::FullPacket::decode(payload)?.with_limits(limits))
+            }
             FrameKind::SpawnGroups => Self::SpawnGroups(demo::SpawnGroups::decode(payload)?),
             other => Self::Other(other),
         })
@@ -445,13 +460,14 @@ impl<'a> DemoMessage<'a> {
 }
 
 impl<'a> Frame<'a> {
-    /// Decodes the payload; see [`DemoMessage::decode`].
+    /// Decodes the payload, propagating this frame's [`Limits`] into decoded packets;
+    /// see [`DemoMessage::decode_with_limits`].
     ///
     /// # Errors
     ///
     /// When the payload is malformed.
     pub fn decode(&'a self) -> Result<DemoMessage<'a>, MessageError> {
-        DemoMessage::decode(self.kind, &self.payload)
+        DemoMessage::decode_with_limits(self.kind, &self.payload, self.limits)
     }
 }
 

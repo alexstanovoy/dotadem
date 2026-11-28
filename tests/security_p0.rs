@@ -944,3 +944,95 @@ fn cross_tracker_event_changed_paths_returns_empty() {
     assert!(world_b.entities.changed_paths(&event_a).is_empty());
     assert!(world_a.entities.changed_paths(&event_b).is_empty());
 }
+
+fn vector_pointer_layout() -> (Serializers, Classes) {
+    let mut b = SerializerBuilder::default();
+    b.serializer("CInner", vec![value("int32", "m_val")]);
+    b.serializer("CElem", vec![naming("CInner*", "m_ptr", "CInner")]);
+    b.serializer(
+        "CContainer",
+        vec![naming("CUtlVector< CElem >", "m_vec", "CElem")],
+    );
+    let serializers = b.build();
+    let classes = classes_for(&serializers, &[(0, "CContainer")]);
+    (serializers, classes)
+}
+
+#[test]
+fn vector_length_repeat_keeps_in_range_pointer_within_staging_budget() {
+    let (serializers, classes) = vector_pointer_layout();
+    let entry_size = std::mem::size_of::<u64>() + std::mem::size_of::<dotadem::Value>();
+    let mut world = EntityWorld::new(
+        serializers,
+        classes,
+        Limits {
+            max_entity_bytes: entry_size * 3,
+            ..Limits::DEFAULT
+        },
+        0,
+    );
+    let create = EntityEntry::create(
+        0,
+        1,
+        &[(&[0], Val::Unsigned(1)), (&[0, 0, 0], Val::Flag(true))],
+    );
+    let repeat = upd(&[(&[0], Val::Unsigned(1)), (&[0, 0, 0], Val::Flag(true))]);
+    world.apply_entries(None, &[(0, create)]).unwrap();
+    world.apply_entries(None, &[(0, repeat)]).unwrap();
+    let entity = world.entities.get(0).unwrap();
+    assert_eq!(entity.vector_length(&fp(&[0])), 1);
+    assert_eq!(entity.bool(&fp(&[0, 0, 0])), Some(true));
+}
+
+#[test]
+fn vector_shrink_charges_only_dropped_tail_children_in_staging_budget() {
+    let (serializers, classes) = vector_pointer_layout();
+    let entry_size = std::mem::size_of::<u64>() + std::mem::size_of::<dotadem::Value>();
+    let create = EntityEntry::create(
+        0,
+        1,
+        &[
+            (&[0], Val::Unsigned(2)),
+            (&[0, 0, 0], Val::Flag(true)),
+            (&[0, 1, 0], Val::Flag(true)),
+        ],
+    );
+    let make_world = |cap_entries: usize| {
+        let mut world = EntityWorld::new(
+            serializers.clone(),
+            classes.clone(),
+            Limits {
+                max_entity_bytes: entry_size * cap_entries,
+                ..Limits::DEFAULT
+            },
+            0,
+        );
+        world.apply_entries(None, &[(0, create)]).unwrap();
+        world
+    };
+
+    // Shrinking 2 -> 1 while keeping child 0 stages only the length replacement (3 live + 1).
+    let mut kept = make_world(4);
+    let shrink_keep = upd(&[(&[0], Val::Unsigned(1)), (&[0, 0, 0], Val::Flag(true))]);
+    kept.apply_entries(None, &[(0, shrink_keep)]).unwrap();
+    let entity = kept.entities.get(0).unwrap();
+    assert_eq!(entity.vector_length(&fp(&[0])), 1);
+    assert_eq!(entity.bool(&fp(&[0, 0, 0])), Some(true));
+    assert_eq!(entity.bool(&fp(&[0, 1, 0])), None);
+
+    // Shrinking 2 -> 1 and writing dropped tail child 1 stages 2 entries (3 live + 2 > 4).
+    let mut tight = make_world(4);
+    let shrink_tail = upd(&[(&[0], Val::Unsigned(1)), (&[0, 1, 0], Val::Flag(true))]);
+    let err = tight.apply_entries(None, &[(0, shrink_tail)]).unwrap_err();
+    assert!(err.contains("bytes"), "expected TooManyBytes, got: {err}");
+    assert_eq!(tight.entities.get(0).unwrap().vector_length(&fp(&[0])), 2);
+
+    // With 5-entry budget (3 live + 2 staged), the same shrink + tail write commits cleanly.
+    let mut ample = make_world(5);
+    ample.apply_entries(None, &[(0, shrink_tail)]).unwrap();
+    assert_eq!(ample.entities.get(0).unwrap().vector_length(&fp(&[0])), 1);
+    assert_eq!(
+        ample.entities.get(0).unwrap().bool(&fp(&[0, 1, 0])),
+        Some(true)
+    );
+}

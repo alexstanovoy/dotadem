@@ -1,9 +1,7 @@
 //! Reading one entity update: the list of field paths, then the value of each.
 
 use super::EntityFault;
-use super::state::{
-    Edits, Item, PreparedEdits, StagingReservation, State, Write, pack, subtree_end, value_bytes,
-};
+use super::state::{Edits, Item, PreparedEdits, StagingReservation, State, Write, pack};
 use crate::bits::BitReader;
 use crate::decoder::{Decoder, MAX_BLOB_BYTES, Value};
 use crate::error::Fault;
@@ -11,7 +9,6 @@ use crate::field_path::{FieldPath, MAX_DEPTH, MAX_INDEX, read_field_paths};
 use crate::serializers::{FieldKind, SerializerId, Serializers};
 
 /// Cap retained scratch buffer capacities so a single large update does not park megabytes.
-const MAX_SCRATCH_ITEMS: usize = 512;
 const MAX_SCRATCH_ALTERNATIVES: usize = 64;
 
 /// The buffers an update is read with, kept between updates so that reading does not allocate.
@@ -19,7 +16,6 @@ const MAX_SCRATCH_ALTERNATIVES: usize = 64;
 pub(super) struct Scratch {
     /// The paths of the update just read, which stay for the event that lists them.
     pub(super) paths: Vec<FieldPath>,
-    items: Vec<Item>,
     /// The alternatives polymorphic pointers were set to earlier in the update: the state does
     /// not have them yet. Sorted strictly ascending by packed key.
     alternatives: Vec<(u64, Option<u32>)>,
@@ -38,11 +34,7 @@ impl Scratch {
     }
 
     fn trim(&mut self) {
-        self.items.clear();
         self.alternatives.clear();
-        if self.items.capacity() > MAX_SCRATCH_ITEMS {
-            self.items = Vec::new();
-        }
         if self.alternatives.capacity() > MAX_SCRATCH_ALTERNATIVES {
             self.alternatives = Vec::new();
         }
@@ -68,18 +60,23 @@ pub(super) fn stage_update(
     scratch: &mut Scratch,
 ) -> Result<PreparedEdits, EntityFault> {
     scratch.paths.clear();
-    scratch.items.clear();
     scratch.alternatives.clear();
     read_field_paths(reader, &mut scratch.paths).map_err(EntityFault::Bits)?;
     let mut staged = StagingReservation::new(state.budget());
-    if let Err(error) = decode_items(serializers, root, reader, state, scratch, &mut staged) {
+    let mut edits = scratch.recycled_edits.pop().unwrap_or_default();
+    if let Err(error) = decode_items(
+        serializers,
+        root,
+        reader,
+        state,
+        scratch,
+        &mut edits,
+        &mut staged,
+    ) {
         scratch.trim();
         return Err(error);
     }
-    let edits = scratch.recycled_edits.pop().unwrap_or_default();
-    let prepared = state
-        .prepare_apply(&mut scratch.items, edits, staged)
-        .map_err(Into::into);
+    let prepared = edits.prepare(state, staged).map_err(Into::into);
     scratch.trim();
     prepared
 }
@@ -90,17 +87,16 @@ fn decode_items(
     reader: &mut BitReader<'_>,
     state: &State,
     scratch: &mut Scratch,
+    edits: &mut Edits,
     staged: &mut StagingReservation,
 ) -> Result<(), EntityFault> {
     let Scratch {
         paths,
-        items,
         alternatives,
         ..
     } = scratch;
-    items.reserve(paths.len().min(MAX_SCRATCH_ITEMS));
     let mut previous: Option<(u64, FieldPath)> = None;
-    let mut dropped_until = 0u64;
+    let mut position = 0;
     for (number, path) in paths.iter().enumerate() {
         let key = pack(path);
         if let Some((previous_key, previous_path)) = previous
@@ -130,12 +126,12 @@ fn decode_items(
         };
         let value = decode_bounded_value(&decoder, reader, number, *path, staged)?;
         let write = classify_write(field.kind(), value, number, path, key, alternatives)?;
-        staged.add(staged_write_bytes(state, key, &write, &mut dropped_until))?;
-        items.push(Item {
+        let item = Item {
             key,
             depth: path.depth(),
             write,
-        });
+        };
+        state.stage_item(item, &mut position, edits, staged)?;
     }
     Ok(())
 }
@@ -176,41 +172,6 @@ fn decode_bounded_value(
                 fault: other,
             },
         })
-}
-
-fn staged_write_bytes(state: &State, key: u64, write: &Write, dropped_until: &mut u64) -> usize {
-    match write {
-        Write::Value(value) => value_bytes(value),
-        Write::VectorLength(count) => {
-            *dropped_until = (*dropped_until).max(subtree_end(key));
-            if *count > 0 || state.get_key(key).is_some() {
-                value_bytes(&Value::U32(*count))
-            } else {
-                0
-            }
-        }
-        Write::Pointer(true) => {
-            if key > *dropped_until && state.get_key(key).is_some() {
-                0
-            } else {
-                value_bytes(&Value::Bool(true))
-            }
-        }
-        Write::Pointer(false) | Write::Alternative(None) => {
-            *dropped_until = (*dropped_until).max(subtree_end(key));
-            0
-        }
-        Write::Alternative(Some(alternative)) => {
-            let same = key > *dropped_until
-                && state.get_key(key) == Some(&Value::Pointer(Some(*alternative)));
-            if same {
-                0
-            } else {
-                *dropped_until = (*dropped_until).max(subtree_end(key));
-                value_bytes(&Value::Pointer(Some(*alternative)))
-            }
-        }
-    }
 }
 
 fn classify_write(

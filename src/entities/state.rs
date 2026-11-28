@@ -69,7 +69,7 @@ pub(super) fn unpack(key: u64) -> FieldPath {
 }
 
 /// The greatest key of the paths that start with the path of `key`: its descendants.
-pub(super) fn subtree_end(key: u64) -> u64 {
+fn subtree_end(key: u64) -> u64 {
     let mut depth = 0;
     while depth < MAX_DEPTH && (key >> SHIFTS[depth]) & ((1 << LEVEL_BITS[depth]) - 1) != 0 {
         depth += 1;
@@ -308,21 +308,53 @@ impl State {
         &self.budget
     }
 
-    /// Stages `items` against `self` and keeps gross staged bytes reserved until commit or drop.
-    /// Call [`PreparedEdits::commit`] to apply infallibly, or drop it to release the reservation.
-    pub(super) fn prepare_apply(
+    /// Stages one ascending `item` into `edits`, reserving its exact gross byte cost first.
+    pub(super) fn stage_item(
         &self,
-        items: &mut Vec<Item>,
-        mut edits: Edits,
-        staged: StagingReservation,
-    ) -> Result<PreparedEdits, OverBudget> {
-        debug_assert!(items.windows(2).all(|pair| pair[0].key < pair[1].key));
-        let mut position = 0;
-        for item in items.drain(..) {
-            position += self.keys[position..].partition_point(|&key| key < item.key);
-            self.edit(item, position, &mut edits);
+        item: Item,
+        position: &mut usize,
+        edits: &mut Edits,
+        staged: &mut StagingReservation,
+    ) -> Result<(), OverBudget> {
+        *position += self.keys[*position..].partition_point(|&key| key < item.key);
+        let pos = *position;
+        let key = item.key;
+        match item.write {
+            Write::Value(value) => {
+                staged.add(value_bytes(&value))?;
+                self.put(pos, key, value, edits);
+            }
+            Write::VectorLength(count) => {
+                let live = self.live_at(pos, key, edits);
+                if live || count > 0 {
+                    let value = Value::U32(count);
+                    staged.add(value_bytes(&value))?;
+                    self.put(pos, key, value, edits);
+                }
+                self.drop_below(pos, key, item.depth, count, false, edits);
+            }
+            Write::Pointer(true) => {
+                if !self.live_at(pos, key, edits) {
+                    let value = Value::Bool(true);
+                    staged.add(value_bytes(&value))?;
+                    self.put(pos, key, value, edits);
+                }
+            }
+            Write::Pointer(false) | Write::Alternative(None) => {
+                self.drop_below(pos, key, item.depth, 0, true, edits);
+            }
+            Write::Alternative(Some(alternative)) => {
+                let same = self.live_at(pos, key, edits)
+                    && self.values[pos] == Value::Pointer(Some(alternative));
+                if !same {
+                    let value = Value::Pointer(Some(alternative));
+                    staged.add(value_bytes(&value))?;
+                    self.drop_below(pos, key, item.depth, 0, false, edits);
+                    self.put(pos, key, value, edits);
+                }
+            }
         }
-        edits.prepare(self, staged)
+        Ok(())
     }
 
     /// Whether the value at `position` is stored under `key` and is not about to be dropped.
@@ -363,36 +395,6 @@ impl State {
         let from = position + self.keys[position..].partition_point(|&other| other < start);
         let to = from + self.keys[from..].partition_point(|&other| other <= subtree_end(key));
         edits.drop(from..to);
-    }
-
-    fn edit(&self, item: Item, position: usize, edits: &mut Edits) {
-        let key = item.key;
-        match item.write {
-            Write::Value(value) => self.put(position, key, value, edits),
-            Write::VectorLength(count) => {
-                let live = self.live_at(position, key, edits);
-                if live || count > 0 {
-                    self.put(position, key, Value::U32(count), edits);
-                }
-                self.drop_below(position, key, item.depth, count, false, edits);
-            }
-            Write::Pointer(true) => {
-                if !self.live_at(position, key, edits) {
-                    self.put(position, key, Value::Bool(true), edits);
-                }
-            }
-            Write::Pointer(false) | Write::Alternative(None) => {
-                self.drop_below(position, key, item.depth, 0, true, edits);
-            }
-            Write::Alternative(Some(alternative)) => {
-                let same = self.live_at(position, key, edits)
-                    && self.values[position] == Value::Pointer(Some(alternative));
-                if !same {
-                    self.drop_below(position, key, item.depth, 0, false, edits);
-                    self.put(position, key, Value::Pointer(Some(alternative)), edits);
-                }
-            }
-        }
     }
 }
 
@@ -447,7 +449,7 @@ impl Edits {
     }
 
     /// Reserves net value growth and transfers gross staged byte reservations into [`PreparedEdits`].
-    fn prepare(
+    pub(super) fn prepare(
         self,
         state: &State,
         staged: StagingReservation,
@@ -481,7 +483,7 @@ impl Edits {
             state.budget.reserve(reserved_values, 0)?;
         }
         let staged_bytes = staged.into_bytes();
-        debug_assert!(added_bytes <= staged_bytes);
+        debug_assert_eq!(added_bytes, staged_bytes);
         if let Some(excess) = staged_bytes.checked_sub(added_bytes)
             && excess > 0
         {

@@ -22,6 +22,7 @@ pub mod kinds;
 pub mod limits;
 pub mod message;
 pub mod modifiers;
+pub mod name_hash;
 mod packet;
 pub mod protobuf;
 pub mod quantized;
@@ -46,6 +47,7 @@ pub use game_events::{
 };
 pub use limits::Limits;
 pub use message::{DemoMessage, Message, MessageError};
+pub use name_hash::{resource_id, soundevent_hash};
 pub use packet::{NetMessage, PacketMessages, full_packet_messages, packet_messages};
 pub use serializers::{Classes, Serializers};
 pub use string_tables::{StringTableError, StringTables};

@@ -12,6 +12,7 @@ pub mod demo;
 pub mod dota;
 pub mod net;
 pub mod particles;
+pub mod sound;
 
 use std::marker::PhantomData;
 
@@ -414,6 +415,16 @@ pub enum DemoMessage<'a> {
     FullPacket(demo::FullPacket<'a>),
     /// `DEM_SpawnGroups`.
     SpawnGroups(demo::SpawnGroups<'a>),
+    /// A server sound event started.
+    SoundEventStart(sound::SoundEventStart<'a>),
+    /// A server sound event stopped by GUID.
+    SoundEventStop(sound::SoundEventStop),
+    /// A server sound event stopped by name hash.
+    SoundEventStopHash(sound::SoundEventStopHash),
+    /// A server sound event's parameters changed.
+    SoundEventParams(sound::SoundEventParams<'a>),
+    /// Fields of a server sound-library stack changed.
+    SoundEventStackFields(sound::SoundEventStackFields<'a>),
     /// A kind this crate has no decoder for.
     Other(FrameKind),
 }
@@ -551,6 +562,16 @@ pub enum Message<'a> {
     ChatMessage(dota::ChatMessage<'a>),
     /// A particle system change.
     ParticleManager(particles::ParticleManager<'a>),
+    /// A server sound event started.
+    SoundEventStart(sound::SoundEventStart<'a>),
+    /// A server sound event stopped by GUID.
+    SoundEventStop(sound::SoundEventStop),
+    /// A server sound event stopped by name hash.
+    SoundEventStopHash(sound::SoundEventStopHash),
+    /// A server sound event's parameters changed.
+    SoundEventParams(sound::SoundEventParams<'a>),
+    /// Fields of a server sound-library stack changed.
+    SoundEventStackFields(sound::SoundEventStackFields<'a>),
     /// A kind this crate has no decoder for.
     Other(u32),
 }
@@ -589,6 +610,21 @@ impl<'a> Message<'a> {
             }
             kinds::base_user_messages::PARTICLE_MANAGER => {
                 Self::ParticleManager(particles::ParticleManager::decode(payload)?)
+            }
+            kinds::base_game_events::SOS_START_SOUND_EVENT => {
+                Self::SoundEventStart(sound::SoundEventStart::decode(payload)?)
+            }
+            kinds::base_game_events::SOS_STOP_SOUND_EVENT => {
+                Self::SoundEventStop(sound::SoundEventStop::decode(payload)?)
+            }
+            kinds::base_game_events::SOS_STOP_SOUND_EVENT_HASH => {
+                Self::SoundEventStopHash(sound::SoundEventStopHash::decode(payload)?)
+            }
+            kinds::base_game_events::SOS_SET_SOUND_EVENT_PARAMS => {
+                Self::SoundEventParams(sound::SoundEventParams::decode(payload)?)
+            }
+            kinds::base_game_events::SOS_SET_LIBRARY_STACK_FIELDS => {
+                Self::SoundEventStackFields(sound::SoundEventStackFields::decode(payload)?)
             }
             other => return dota::decode_message(other, payload),
         })

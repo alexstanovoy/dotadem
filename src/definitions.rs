@@ -59,6 +59,7 @@ pub fn messages() -> impl Iterator<Item = &'static MessageDefinition> {
         net::NETWORK_BASE_TYPES,
         net::NET_MESSAGES,
         net::GAME_EVENTS,
+        crate::message::sound::SOUND_EVENTS,
         dota::DOTA_COMMON_MESSAGES,
         dota::DOTA_SHARED_ENUMS,
         dota::DOTA_USER_MESSAGES,

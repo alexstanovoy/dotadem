@@ -1155,3 +1155,70 @@ fn active_modifiers_reject_malformed_writes_and_out_of_capacity_slots() {
     update_slot(Some(&[0x08]));
     update_slot(None);
 }
+
+#[test]
+fn replace_snapshot_supports_shrinking_and_renaming_atomically() {
+    let mut tables = with_entries();
+    assert_eq!(keys(tables.by_name("t").unwrap()), ["a", "b", "c"]);
+
+    // Seek backwards to a snapshot with fewer entries and a different key.
+    let smaller = string_table_snapshot(&[
+        ("t", vec![snapshot_item("x", Some(b"1"))]),
+        ("unknown", vec![snapshot_item("z", Some(b"9"))]),
+    ]);
+    let snap = StringTablesSnapshot::decode(&smaller).unwrap();
+    let mut seen = Vec::new();
+    tables
+        .replace_snapshot(&snap, |table, index| {
+            seen.push((table.name().to_owned(), index));
+        })
+        .unwrap();
+    assert_eq!(seen, [("t".to_owned(), 0)]);
+    let table = tables.by_name("t").unwrap();
+    assert_eq!(keys(table), ["x"]);
+    assert_eq!(values(table), [Some(b"1".to_vec())]);
+    assert_eq!(table.index_of(b"a"), None);
+    assert_eq!(table.index_of(b"x"), Some(0));
+
+    // Seek forward to more entries.
+    let larger = string_table_snapshot(&[(
+        "t",
+        vec![
+            snapshot_item("x", Some(b"10")),
+            snapshot_item("y", Some(b"20")),
+            snapshot_item("z", None),
+        ],
+    )]);
+    let snap = StringTablesSnapshot::decode(&larger).unwrap();
+    tables.replace_snapshot(&snap, |_, _| {}).unwrap();
+    let table = tables.by_name("t").unwrap();
+    assert_eq!(keys(table), ["x", "y", "z"]);
+    assert_eq!(
+        values(table),
+        [Some(b"10".to_vec()), Some(b"20".to_vec()), Some(Vec::new())]
+    );
+
+    // An over-limit replacement fails atomically without altering the existing table.
+    let mut tight = StringTables::new(Limits {
+        max_string_table_entries: 2,
+        ..Limits::DEFAULT
+    });
+    create(
+        &mut tight,
+        "t",
+        &[entry("a", b"1"), entry("b", b"2")],
+        Packing::default(),
+    )
+    .unwrap();
+    let too_big = string_table_snapshot(&[(
+        "t",
+        vec![
+            snapshot_item("x", Some(b"1")),
+            snapshot_item("y", Some(b"2")),
+            snapshot_item("z", Some(b"3")),
+        ],
+    )]);
+    let snap = StringTablesSnapshot::decode(&too_big).unwrap();
+    assert!(tight.replace_snapshot(&snap, |_, _| {}).is_err());
+    assert_eq!(keys(tight.by_name("t").unwrap()), ["a", "b"]);
+}

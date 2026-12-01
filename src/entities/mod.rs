@@ -517,6 +517,9 @@ pub enum EntityFault {
         /// The limit.
         limit: usize,
     },
+    /// A full snapshot method received a delta packet entities message.
+    #[error("a snapshot cannot be applied from a delta packet entities message")]
+    DeltaSnapshot,
 }
 
 impl From<state::OverBudget> for EntityFault {
@@ -541,6 +544,7 @@ struct Target {
 /// every decision was taken on the entities as the message found them and committing is infallible.
 #[derive(Debug)]
 enum Op {
+    ClearBaselines,
     SwitchBaselines {
         from: usize,
     },
@@ -758,6 +762,18 @@ impl Entities {
         self.event_generation = self.event_generation.wrapping_add(1);
     }
 
+    /// Drops all live entities, per-entity baselines, cached class baselines, deferred deltas,
+    /// and pending events, keeping the serializers, class table, and limits.
+    pub fn clear(&mut self) {
+        self.slots.fill_with(|| None);
+        self.entity_baselines.fill_with(|| [None, None]);
+        self.class_baselines.clear();
+        self.entities_tick = None;
+        self.deferred.clear();
+        self.deferred_bytes = 0;
+        self.clear_events();
+    }
+
     /// Applies a net message if it is about entities (`net_Tick` and `svc_PacketEntities`), and
     /// gives `false` for any other.
     ///
@@ -780,13 +796,18 @@ impl Entities {
         Ok(true)
     }
 
-    /// Applies a packet entities message, read in the tick of the last `net_Tick` message.
+    /// Applies a packet entities message. Uses `packet.server_tick` when present, falling back to
+    /// the tick of the last `net_Tick` message; when `packet.server_tick` is present and the
+    /// message is accepted, [`server_tick`](Self::server_tick) is updated to match.
     /// `tables` holds the baselines of the classes.
     ///
     /// A delta from an update that has not been read yet waits for it, up to the limit, and is
     /// applied after the message that makes the server tick pass it. If a queued deferred delta
     /// fails while draining after the triggering message has committed, earlier committed messages
     /// stay applied and the failing deferred delta remains queued without mutating live state.
+    ///
+    /// For jumping to a `DEM_FullPacket` snapshot (where entities absent from the snapshot must
+    /// be removed), use [`apply_snapshot`](Self::apply_snapshot).
     ///
     /// # Errors
     ///
@@ -798,28 +819,65 @@ impl Entities {
         tables: &StringTables,
     ) -> Result<(), EntityError> {
         let body = Body::read(packet)?;
+        let tick = packet.server_tick.unwrap_or(self.server_tick);
         if body.is_delta {
-            if body.delta_from == Some(self.server_tick) {
-                return Err(EntityError::new(EntityFault::SelfReferentialDelta {
-                    tick: self.server_tick,
-                }));
+            if body.delta_from == Some(tick) {
+                return Err(EntityError::new(EntityFault::SelfReferentialDelta { tick }));
             }
             if let Some(delta_from) = body.delta_from
                 && self.entities_tick.unwrap_or(0) < delta_from
             {
-                self.defer(body)?;
+                self.defer(body, tick)?;
+                if packet.server_tick.is_some() {
+                    self.server_tick = tick;
+                }
                 self.clear_events();
                 return Ok(());
             }
         }
-        let tick = self.server_tick;
-        self.process(&body, tables, tick, true)?;
+        self.process(&body, tables, tick, true, false)?;
+        if packet.server_tick.is_some() {
+            self.server_tick = tick;
+        }
         if !body.is_delta {
             self.deferred.clear();
             self.deferred_bytes = 0;
             return Ok(());
         }
         self.drain_deferred(tables)
+    }
+
+    /// Replaces the entire live entity set from a non-delta snapshot (`DEM_FullPacket`), removing
+    /// any previously live entity absent from `packet` and clearing stale per-entity baselines
+    /// and deferred deltas. Call [`StringTables::replace_snapshot`] with the full packet's string
+    /// table snapshot first so class baselines match the snapshot tick.
+    ///
+    /// Applying a snapshot is atomic: on error, live entities, baselines, events, and deferred
+    /// deltas are left untouched. On success, [`events`](Self::events) contains `Created`/
+    /// `Entered`/`Updated` for entities in the snapshot and `Left`/`Deleted` for previously live
+    /// entities absent from it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EntityFault::DeltaSnapshot`] if `packet` is a delta message, or any entity
+    /// decoding error as in [`apply`](Self::apply).
+    pub fn apply_snapshot(
+        &mut self,
+        packet: &PacketEntities<'_>,
+        tables: &StringTables,
+    ) -> Result<(), EntityError> {
+        let body = Body::read(packet)?;
+        if body.is_delta {
+            return Err(EntityError::new(EntityFault::DeltaSnapshot));
+        }
+        let tick = packet.server_tick.unwrap_or(self.server_tick);
+        self.process(&body, tables, tick, true, true)?;
+        if packet.server_tick.is_some() {
+            self.server_tick = tick;
+        }
+        self.deferred.clear();
+        self.deferred_bytes = 0;
+        Ok(())
     }
 
     /// Reads and applies one message as of `tick`. On error, live entity state and events are
@@ -830,14 +888,20 @@ impl Entities {
         tables: &StringTables,
         tick: u32,
         clear_events: bool,
+        replace: bool,
     ) -> Result<(), EntityError> {
         let generation = self.invalidate_baselines(tables);
         self.ops.clear();
         let changed_base = if clear_events { 0 } else { self.changed.len() };
         let mut staged_changed = std::mem::take(&mut self.staged_changed);
-        if let Err(error) =
-            self.read_message(body, tables, generation, changed_base, &mut staged_changed)
-        {
+        if let Err(error) = self.read_message(
+            body,
+            tables,
+            generation,
+            changed_base,
+            &mut staged_changed,
+            replace,
+        ) {
             // Dropping `self.ops` releases every staged budget reservation automatically.
             self.ops.clear();
             staged_changed.clear();
@@ -872,12 +936,17 @@ impl Entities {
         generation: u64,
         changed_base: usize,
         staged_changed: &mut Vec<FieldPath>,
+        replace: bool,
     ) -> Result<(), EntityError> {
+        if replace {
+            self.ops.push(Op::ClearBaselines);
+        }
         if body.update_baseline {
             self.ops.push(Op::SwitchBaselines {
                 from: body.baseline,
             });
         }
+        let mut seen = [0u64; MAX_ENTITIES / 64];
         let mut reader = BitReader::new(&body.entity_data);
         let mut index: i64 = -1;
         // Indices ascend, so there are at most `MAX_ENTITIES` entries.
@@ -891,10 +960,18 @@ impl Entities {
                 staged_changed,
                 &mut reader,
                 &mut index,
+                replace,
+                &mut seen,
             )
             .map_err(|error| error.at_bit(start))?;
         }
-        if body.is_delta && reader.bits_left() > DELETIONS_MIN_BITS {
+        if replace {
+            for slot_idx in 0..MAX_ENTITIES {
+                if seen[slot_idx / 64] & (1u64 << (slot_idx % 64)) == 0 {
+                    self.queue_delete(slot_idx as u32);
+                }
+            }
+        } else if body.is_delta && reader.bits_left() > DELETIONS_MIN_BITS {
             self.read_deletions(&mut reader)?;
         }
         Ok(())
@@ -911,6 +988,8 @@ impl Entities {
         staged_changed: &mut Vec<FieldPath>,
         reader: &mut BitReader<'_>,
         index: &mut i64,
+        replace: bool,
+        seen: &mut [u64; MAX_ENTITIES / 64],
     ) -> Result<(), EntityError> {
         *index += i64::from(reader.read_ubitvar().map_err(EntityError::bits)?) + 1;
         let slot = u32::try_from(*index)
@@ -920,6 +999,9 @@ impl Entities {
         let kind = reader
             .read_bits(2)
             .map_err(|fault| EntityError::bits(fault).at(slot))?;
+        if replace && kind != DELETE {
+            seen[slot as usize / 64] |= 1u64 << (slot % 64);
+        }
         match kind {
             CREATE => self.read_create(
                 body,
@@ -929,6 +1011,7 @@ impl Entities {
                 staged_changed,
                 reader,
                 slot,
+                replace,
             ),
             UPDATE => self.read_update(body, changed_base, staged_changed, reader, slot),
             LEAVE => {
@@ -995,6 +1078,7 @@ impl Entities {
         staged_changed: &mut Vec<FieldPath>,
         reader: &mut BitReader<'_>,
         index: u32,
+        replace: bool,
     ) -> Result<(), EntityError> {
         let class_id = reader
             .read_bits(self.classes.id_bits())
@@ -1021,11 +1105,11 @@ impl Entities {
             self.ops.push(Op::Leave(old));
             self.ops.push(Op::Delete(old));
         }
-        // Only a surviving entity (Recreate) inherits its previous alternate baseline, and only
-        // within the same StringTables generation.
+        // Only a surviving sequential Recreate inherits its previous alternate baseline within the
+        // same StringTables generation; a full snapshot replacement starts fresh from the snapshot.
         let alternate_entry = match body.alternate_baseline_for(index) {
             Some(entry) => entry,
-            None if same => self.slots[index as usize]
+            None if same && !replace => self.slots[index as usize]
                 .as_ref()
                 .and_then(|entity| entity.alternate_baseline)
                 .filter(|&(gen_id, _)| gen_id == generation)
@@ -1163,6 +1247,11 @@ impl Entities {
     fn run(&mut self, ops: &mut Vec<Op>, body: &Body<'_>, generation: u64) {
         for op in ops.drain(..) {
             match op {
+                Op::ClearBaselines => {
+                    for kept in &mut self.entity_baselines {
+                        *kept = [None, None];
+                    }
+                }
                 Op::SwitchBaselines { from } => {
                     for kept in &mut self.entity_baselines {
                         kept[1 - from] = kept[from].clone();

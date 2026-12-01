@@ -655,6 +655,7 @@ pub struct PacketBuilder {
     pub baseline: i32,
     pub pvs_bits: bool,
     pub updated_entries: Option<i32>,
+    pub server_tick: Option<u32>,
     pub alternate_baselines: Vec<(i32, i32)>,
     pub id_bits: u32,
     pub spawn_group: u32,
@@ -668,6 +669,7 @@ impl PacketBuilder {
             baseline: 0,
             pvs_bits: false,
             updated_entries: None,
+            server_tick: None,
             alternate_baselines: Vec::new(),
             id_bits,
             spawn_group,
@@ -703,6 +705,9 @@ impl PacketBuilder {
             fields.push(field_varint(6, from as i64 as u64));
         }
         fields.push(field_bytes(7, &data));
+        if let Some(tick) = self.server_tick {
+            fields.push(field_varint(12, u64::from(tick)));
+        }
         if self.pvs_bits {
             fields.push(field_varint(16, 1));
         }

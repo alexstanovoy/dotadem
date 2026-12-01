@@ -921,3 +921,125 @@ fn a_polymorphic_pointer_that_selects_an_alternative_it_does_not_have_is_an_erro
         "entities, entity 0 (CHolder) at bit 0: path 0 (0): polymorphic pointer selects type 2, but it has 2"
     );
 }
+
+#[test]
+fn apply_snapshot_removes_absent_entities_and_is_atomic_on_error() {
+    let mut world = world();
+    let mut first = packet();
+    first.server_tick = Some(100);
+    first.update_baseline = true;
+    apply(
+        &mut world,
+        &first.bytes(
+            &[
+                (0, thing(1, &[(HEALTH, Signed(10))])),
+                (1, thing(2, &[(HEALTH, Signed(20))])),
+                (2, thing(3, &[(HEALTH, Signed(30))])),
+            ],
+            &[],
+        ),
+    )
+    .unwrap();
+    assert_eq!(world.entities.server_tick(), 100);
+    assert_eq!(world.entities.iter().count(), 3);
+
+    // Seeking to a snapshot that only has entity 0 (updated) and entity 4 (new) deletes 1 & 2.
+    let mut seek = packet();
+    seek.server_tick = Some(500);
+    let seek_bytes = seek.bytes(
+        &[
+            (0, thing(1, &[(HEALTH, Signed(99))])),
+            (4, thing(5, &[(HEALTH, Signed(40))])),
+        ],
+        &[],
+    );
+    world
+        .entities
+        .apply_snapshot(
+            &dotadem::message::net::PacketEntities::decode(&seek_bytes).unwrap(),
+            &world.tables,
+        )
+        .unwrap();
+    assert_eq!(world.entities.server_tick(), 500);
+    assert!(world.entities.get(0).is_some());
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(99));
+    assert!(world.entities.get(1).is_none());
+    assert!(world.entities.get(2).is_none());
+    assert_eq!(world.entities.get(4).unwrap().i32(&fp(HEALTH)), Some(40));
+    assert_eq!(world.entities.iter().count(), 2);
+    assert_eq!(
+        events(&world),
+        [
+            (EventKind::Updated, 0, 1),
+            (EventKind::Created, 4, 5),
+            (EventKind::Entered, 4, 5),
+            (EventKind::Left, 1, 2),
+            (EventKind::Deleted, 1, 2),
+            (EventKind::Left, 2, 3),
+            (EventKind::Deleted, 2, 3),
+        ]
+    );
+
+    // A delta packet is rejected by apply_snapshot without mutating live entities.
+    let mut delta = delta_packet();
+    delta.delta_from = Some(500);
+    delta.server_tick = Some(502);
+    let delta_bytes = delta.bytes(&[(0, update(&[(HEALTH, Signed(50))]))], &[]);
+    let err = world
+        .entities
+        .apply_snapshot(
+            &dotadem::message::net::PacketEntities::decode(&delta_bytes).unwrap(),
+            &world.tables,
+        )
+        .unwrap_err();
+    assert!(matches!(*err.fault, dotadem::EntityFault::DeltaSnapshot));
+    assert_eq!(world.entities.server_tick(), 500);
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(99));
+
+    // A malformed snapshot leaves live state intact.
+    let bad = packet().bytes(&[(0, Entry::create(99, 1, &[]))], &[]);
+    assert!(
+        world
+            .entities
+            .apply_snapshot(
+                &dotadem::message::net::PacketEntities::decode(&bad).unwrap(),
+                &world.tables
+            )
+            .is_err()
+    );
+    assert_eq!(world.entities.iter().count(), 2);
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(99));
+
+    // Clear wipes all live entities and events.
+    world.entities.clear();
+    assert_eq!(world.entities.iter().count(), 0);
+    assert!(world.entities.events().is_empty());
+}
+
+#[test]
+fn apply_uses_packet_server_tick_without_net_tick_messages() {
+    let mut world = world();
+    let mut first = packet();
+    first.server_tick = Some(720);
+    apply(
+        &mut world,
+        &first.bytes(&[(0, thing(1, &[(HEALTH, Signed(10))]))], &[]),
+    )
+    .unwrap();
+    assert_eq!(world.entities.server_tick(), 720);
+
+    // Apply >20 consecutive deltas without sending Message::Tick: packet.server_tick advances
+    // server_tick and entities_tick so deltas commit immediately instead of hitting TooManyDeferred.
+    for step in 1..=25u32 {
+        let mut delta = delta_packet();
+        delta.delta_from = Some((720 + (step - 1) * 2) as i32);
+        delta.server_tick = Some(720 + step * 2);
+        apply(
+            &mut world,
+            &delta.bytes(&[(0, update(&[(HEALTH, Signed(10 + step as i32))]))], &[]),
+        )
+        .unwrap();
+    }
+    assert_eq!(world.entities.server_tick(), 770);
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(35));
+}

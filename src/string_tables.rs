@@ -296,6 +296,147 @@ impl StringTables {
         Ok(true)
     }
 
+    /// Replaces the contents of every existing table named in `snapshot` (`DEM_StringTables` or
+    /// `DEM_FullPacket.string_table`) with the snapshot's entries, supporting both forward and
+    /// backward seeks where a table may shrink or rename entries. Tables named by `snapshot` that
+    /// do not exist in `self` are skipped, and existing tables not named by `snapshot` are kept.
+    ///
+    /// Staged before committing: on error, all tables, byte accounting, and generation remain
+    /// unchanged. On success, increments the table generation so downstream baseline caches
+    /// invalidate, then calls `on_entry` for every entry of every replaced table in snapshot
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// When the snapshot protobuf is malformed or any table name, key, value, entry count, or
+    /// aggregate byte count exceeds [`Limits`].
+    pub fn replace_snapshot(
+        &mut self,
+        snapshot: &StringTablesSnapshot<'_>,
+        mut on_entry: impl FnMut(&Table, usize),
+    ) -> Result<(), StringTableError> {
+        struct StagedTable {
+            entries: Vec<Stored>,
+            first_index_of: HashMap<Box<[u8]>, usize>,
+            cost: usize,
+        }
+
+        let mut staged: Vec<Option<StagedTable>> =
+            std::iter::repeat_with(|| None).take(self.tables.len()).collect();
+        let mut order: Vec<usize> = Vec::new();
+        let mut next_stored_bytes = self.stored_bytes;
+        let mut next_revision = self.revision;
+        let value_limit = self.limits.max_string_table_value_bytes;
+        let entry_limit = self.limits.max_string_table_entries;
+        let total_limit = self.limits.max_string_tables_bytes;
+
+        for snapshot_table in snapshot.tables() {
+            let snapshot_table = snapshot_table.map_err(snapshot_error)?;
+            let name = snapshot_table.table_name.unwrap_or_default();
+            check_table_name(name)?;
+            let Some(id) = self.tables.iter().position(|table| &*table.name == name) else {
+                continue;
+            };
+            let table_label = format!("{:?}", self.tables[id].name);
+            let fail = |fault| StringTableError::new(table_label.clone(), fault);
+
+            let prev_cost = match &staged[id] {
+                Some(prev) => prev.cost,
+                None => self.tables[id].entries.iter().map(Stored::cost).sum(),
+            };
+            let base_bytes = next_stored_bytes - prev_cost;
+            let mut entries = Vec::new();
+            let mut first_index_of = HashMap::new();
+            let mut table_cost = 0usize;
+
+            for item in snapshot_table.items() {
+                let item = item.map_err(snapshot_error)?;
+                if entries.len() >= entry_limit {
+                    return Err(fail(Fault::StringTableLimit {
+                        what: "entries in a table",
+                        limit: entry_limit as u64,
+                    }));
+                }
+                let key = item.str.unwrap_or_default().as_bytes();
+                if key.len() > MAX_KEY_BYTES {
+                    return Err(fail(Fault::StringTableLimit {
+                        what: "bytes in a key",
+                        limit: MAX_KEY_BYTES as u64,
+                    }));
+                }
+                let data = item.data.unwrap_or_default();
+                if data.len() > value_limit {
+                    return Err(fail(Fault::StringTableLimit {
+                        what: "bytes in a value",
+                        limit: value_limit as u64,
+                    }));
+                }
+                let item_cost = ENTRY_OVERHEAD_BYTES
+                    .checked_add(key.len())
+                    .and_then(|n| n.checked_add(data.len()))
+                    .ok_or_else(|| {
+                        fail(Fault::StringTableLimit {
+                            what: "bytes in all string tables",
+                            limit: total_limit as u64,
+                        })
+                    })?;
+                table_cost = table_cost.checked_add(item_cost).ok_or_else(|| {
+                    fail(Fault::StringTableLimit {
+                        what: "bytes in all string tables",
+                        limit: total_limit as u64,
+                    })
+                })?;
+                let candidate_total = base_bytes
+                    .checked_add(table_cost)
+                    .filter(|&total| total <= total_limit)
+                    .ok_or_else(|| {
+                        fail(Fault::StringTableLimit {
+                            what: "bytes in all string tables",
+                            limit: total_limit as u64,
+                        })
+                    })?;
+                let _ = candidate_total;
+
+                next_revision = next_revision.wrapping_add(1);
+                let index = entries.len();
+                let key_box: Box<[u8]> = key.into();
+                first_index_of.entry(key_box.clone()).or_insert(index);
+                entries.push(Stored {
+                    key: key_box,
+                    value: Some(data.into()),
+                    revision: next_revision,
+                });
+            }
+
+            next_stored_bytes = base_bytes + table_cost;
+            if staged[id].is_none() {
+                order.push(id);
+            }
+            staged[id] = Some(StagedTable {
+                entries,
+                first_index_of,
+                cost: table_cost,
+            });
+        }
+
+        if !order.is_empty() {
+            for &id in &order {
+                let replacement = staged[id].take().expect("staged table exists");
+                self.tables[id].entries = replacement.entries;
+                self.tables[id].first_index_of = replacement.first_index_of;
+            }
+            self.stored_bytes = next_stored_bytes;
+            self.revision = next_revision;
+            self.generation = self.generation.wrapping_add(1);
+            for id in order {
+                for index in 0..self.tables[id].entries.len() {
+                    on_entry(&self.tables[id], index);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Applies a decoded net message if it is about string tables (creation, update, clearing),
     /// and gives `false` for any other.
     ///

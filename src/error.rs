@@ -324,6 +324,20 @@ pub enum Fault {
         /// The error message from the underlying reader.
         message: String,
     },
+    /// A count field is negative where a non-negative count is required.
+    #[error("{what} is {value}, a count cannot be negative")]
+    NegativeCount {
+        /// Which count field was negative.
+        what: &'static str,
+        /// The negative value.
+        value: i32,
+    },
+    /// An entity index is outside the valid entity slot range.
+    #[error("entity index {index} is outside the valid slot range")]
+    InvalidEntityIndex {
+        /// The out-of-range index.
+        index: i64,
+    },
 }
 
 /// Everything that can go wrong reading a demo. Every input is an untrusted file, so a malformed

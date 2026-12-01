@@ -8,7 +8,8 @@ use dotadem::message::demo;
 use dotadem::{DemoMessage, FrameKind, MessageError};
 use libfuzzer_sys::fuzz_target;
 
-const KINDS: [FrameKind; 11] = [
+const KINDS: [FrameKind; 19] = [
+    FrameKind::Stop,
     FrameKind::FileHeader,
     FrameKind::FileInfo,
     FrameKind::SyncTick,
@@ -17,9 +18,16 @@ const KINDS: [FrameKind; 11] = [
     FrameKind::StringTables,
     FrameKind::Packet,
     FrameKind::SignonPacket,
-    FrameKind::FullPacket,
-    FrameKind::SpawnGroups,
     FrameKind::ConsoleCmd,
+    FrameKind::CustomData,
+    FrameKind::CustomDataCallbacks,
+    FrameKind::UserCmd,
+    FrameKind::FullPacket,
+    FrameKind::SaveGame,
+    FrameKind::SpawnGroups,
+    FrameKind::AnimationData,
+    FrameKind::AnimationHeader,
+    FrameKind::Recovery,
 ];
 
 fn walk<T>(elements: impl Iterator<Item = Result<T, MessageError>>, bound: usize) -> usize {
@@ -61,6 +69,7 @@ fuzz_target!(|data: &[u8]| {
         DemoMessage::FileInfo(info) => {
             if let Ok(Some(game)) = info.game_info() {
                 let _ = game.dota();
+                let _ = game.cs();
             }
         }
         DemoMessage::SendTables(tables) => {
@@ -76,6 +85,9 @@ fuzz_target!(|data: &[u8]| {
         }
         DemoMessage::StringTables(snapshot) => walk_snapshot(&snapshot, bound),
         DemoMessage::Packet(packet) => walk_packet(&packet, bound),
+        DemoMessage::CustomDataCallbacks(cbs) => {
+            walk(cbs.save_id(), bound);
+        }
         DemoMessage::FullPacket(full) => {
             if let Ok(Some(snapshot)) = full.string_table() {
                 walk_snapshot(&snapshot, bound);
@@ -86,6 +98,17 @@ fuzz_target!(|data: &[u8]| {
         }
         DemoMessage::SpawnGroups(groups) => {
             walk(groups.msgs(), bound);
+            for msg in groups.messages().flatten() {
+                assert!(msg.payload.len() <= bound);
+                let _ = msg.decode();
+            }
+        }
+        DemoMessage::Recovery(rec) => {
+            let _ = rec.initial_spawn_group();
+            for msg in rec.messages().flatten() {
+                assert!(msg.payload.len() <= bound);
+                let _ = msg.decode();
+            }
         }
         _ => {}
     }

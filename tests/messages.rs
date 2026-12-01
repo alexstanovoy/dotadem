@@ -1071,3 +1071,132 @@ fn match_metadata_match_details_and_econ_item_decode() {
     assert_eq!(attrs[0].def_index, Some(211));
     assert_eq!(attrs[0].value, Some(7));
 }
+
+#[test]
+fn spawn_groups_recovery_non_transmitted_and_vbkv_decode() {
+    use dotadem::message::net::{
+        GameSessionConfiguration, NonTransmittedEntities, NonTransmittedEntity,
+    };
+    use dotadem::{Fault, KeyValueEvent, Limits, VbkvError, VbkvReader};
+
+    // SpawnGroups::messages & Recovery::messages parse embedded bit streams under propagated limits.
+    let sg_load = message(&[text(1, "maps/dota.vpk"), field_varint(4, 9)]);
+    let sg_tick = message(&[field_varint(1, 9), field_varint(2, 120)]);
+    let stream1 = net_stream(&[(net_messages::SPAWN_GROUP_LOAD, &sg_load)]);
+    let stream2 = net_stream(&[(net_messages::SPAWN_GROUP_SET_CREATION_TICK, &sg_tick)]);
+    let sg_frame = message(&[field_bytes(3, &stream1), field_bytes(3, &stream2)]);
+    let DemoMessage::SpawnGroups(groups) =
+        DemoMessage::decode_with_limits(FrameKind::SpawnGroups, &sg_frame, Limits::DEFAULT)
+            .unwrap()
+    else {
+        panic!("expected SpawnGroups");
+    };
+    let raw_msgs: Vec<_> = groups.messages().collect::<Result<Vec<_>, _>>().unwrap();
+    let decoded: Vec<_> = raw_msgs.iter().map(|m| m.decode().unwrap()).collect();
+    assert!(matches!(decoded[0], Message::SpawnGroupLoad(m) if m.spawngrouphandle == Some(9)));
+    assert!(
+        matches!(decoded[1], Message::SpawnGroupSetCreationTick(m) if m.tickcount == Some(120))
+    );
+
+    let rec_frame = field_bytes(2, &stream1);
+    let DemoMessage::Recovery(rec) =
+        DemoMessage::decode_with_limits(FrameKind::Recovery, &rec_frame, Limits::DEFAULT).unwrap()
+    else {
+        panic!("expected Recovery");
+    };
+    let rec_raw: Vec<_> = rec.messages().collect::<Result<Vec<_>, _>>().unwrap();
+    let rec_msgs: Vec<_> = rec_raw.iter().map(|m| m.decode().unwrap()).collect();
+    assert!(
+        matches!(rec_msgs[0], Message::SpawnGroupLoad(m) if m.worldname == Some("maps/dota.vpk"))
+    );
+
+    // NonTransmittedEntities::headers() decodes bit-packed (delta_ubitvar, present_bit) entries.
+    // Encode two entries: (delta=5 -> index 5, present=true) and (delta=2 -> index 8, present=false).
+    // ubitvar(5) = 6 bits (00_0101), bit(1) = 1 -> 7 bits: 0b1_000101
+    // ubitvar(2) = 6 bits (00_0010), bit(0) = 0 -> 7 bits: 0b0_000010
+    // Packed LSB-first into 14 bits:
+    let bits_val: u16 = 0b00_0101 | (1 << 6) | (0b00_0010 << 7);
+    let nt_data = bits_val.to_le_bytes();
+    let nt_bytes = message(&[field_varint(1, 2), field_bytes(2, &nt_data)]);
+    let nt = NonTransmittedEntities::decode(&nt_bytes).unwrap();
+    let headers: Vec<_> = nt.headers().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(
+        headers,
+        [
+            NonTransmittedEntity {
+                entity_index: 5,
+                present: true,
+            },
+            NonTransmittedEntity {
+                entity_index: 8,
+                present: false,
+            },
+        ]
+    );
+
+    // Negative header_count reports NegativeCount and ends fused.
+    let neg_bytes = field_varint(1, (-1i32) as u64);
+    let neg_nt = NonTransmittedEntities::decode(&neg_bytes).unwrap();
+    let mut neg_iter = neg_nt.headers();
+    assert!(matches!(
+        neg_iter.next().unwrap().unwrap_err(),
+        Fault::NegativeCount { value: -1, .. }
+    ));
+    assert!(neg_iter.next().is_none());
+
+    // VBKV decoding on GameSessionConfiguration::key_values().
+    let mut vbkv = Vec::new();
+    vbkv.extend_from_slice(b"VBKV");
+    vbkv.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+    vbkv.push(0x00); // BeginSection "options"
+    vbkv.extend_from_slice(b"options\0");
+    vbkv.push(0x01); // String "levelname" = "dota"
+    vbkv.extend_from_slice(b"levelname\0dota\0");
+    vbkv.push(0x02); // I32 "mode" = 22
+    vbkv.extend_from_slice(b"mode\0");
+    vbkv.extend_from_slice(&22i32.to_le_bytes());
+    vbkv.push(0x07); // U64 "lobby" = 9876543210
+    vbkv.extend_from_slice(b"lobby\0");
+    vbkv.extend_from_slice(&9_876_543_210u64.to_le_bytes());
+    vbkv.push(0x0b); // EndSection "options"
+    vbkv.push(0x0b); // Root terminator
+
+    let cfg_bytes = field_bytes(14, &vbkv);
+    let cfg = GameSessionConfiguration::decode(&cfg_bytes).unwrap();
+    let reader = cfg.key_values().unwrap().unwrap();
+    assert_eq!(reader.crc32(), 0x1234_5678);
+    let events: Vec<_> = reader.collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(
+        events,
+        [
+            KeyValueEvent::BeginSection { name: "options" },
+            KeyValueEvent::String {
+                name: "levelname",
+                value: "dota",
+            },
+            KeyValueEvent::I32 {
+                name: "mode",
+                value: 22,
+            },
+            KeyValueEvent::U64 {
+                name: "lobby",
+                value: 9_876_543_210,
+            },
+            KeyValueEvent::EndSection,
+        ]
+    );
+
+    assert!(matches!(
+        VbkvReader::new(b"NOPE1234"),
+        Err(VbkvError::BadMagic { .. })
+    ));
+    let mut trailing = vbkv.clone();
+    trailing.push(0x99);
+    let mut bad_iter = VbkvReader::new(&trailing).unwrap();
+    let last = bad_iter.by_ref().find(Result::is_err).unwrap();
+    assert!(matches!(
+        last,
+        Err(VbkvError::TrailingBytes { remaining: 1, .. })
+    ));
+    assert!(bad_iter.next().is_none());
+}

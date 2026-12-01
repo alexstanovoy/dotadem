@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::iter::FusedIterator;
 
 use crate::bytes::{Cursor, varint};
@@ -206,6 +206,61 @@ impl<'a> Demo<'a> {
             failed: false,
         }
     }
+
+    /// Reads a single frame starting at byte `offset` in the demo without scanning earlier
+    /// frames. Useful for jumping directly to [`Header::file_info_offset`],
+    /// [`Header::secondary_offset`], or a saved `DEM_FullPacket` offset.
+    ///
+    /// # Errors
+    ///
+    /// When `offset` is outside `HEADER_BYTES..file_len`, or the frame at `offset` is malformed
+    /// or exceeds [`Limits`].
+    pub fn frame_at(&self, offset: usize) -> Result<Frame<'a>> {
+        if !(HEADER_BYTES..self.data.len()).contains(&offset) {
+            return Err(Error::Header {
+                fault: Fault::BadOffset {
+                    what: "frame",
+                    offset: u32::try_from(offset).unwrap_or(u32::MAX),
+                    first: HEADER_BYTES,
+                    end: self.data.len(),
+                },
+            });
+        }
+        let mut cursor = Cursor::new(&self.data[offset..]);
+        read_frame_from_cursor(&mut cursor, &self.limits).map_err(|fault| Error::Frame {
+            index: 0,
+            offset,
+            fault,
+        })
+    }
+
+    /// Reads the frame at [`Header::file_info_offset`] (typically `DEM_FileInfo`) directly,
+    /// returning `Ok(None)` when `file_info_offset` is `0` (an unfinished recording).
+    ///
+    /// # Errors
+    ///
+    /// When the frame at `file_info_offset` is malformed or exceeds [`Limits`].
+    pub fn file_info_frame(&self) -> Result<Option<Frame<'a>>> {
+        if self.header.file_info_offset == 0 {
+            return Ok(None);
+        }
+        self.frame_at(self.header.file_info_offset as usize)
+            .map(Some)
+    }
+
+    /// Reads the frame at [`Header::secondary_offset`] (typically `DEM_SpawnGroups`) directly,
+    /// returning `Ok(None)` when `secondary_offset` is `0`.
+    ///
+    /// # Errors
+    ///
+    /// When the frame at `secondary_offset` is malformed or exceeds [`Limits`].
+    pub fn secondary_frame(&self) -> Result<Option<Frame<'a>>> {
+        if self.header.secondary_offset == 0 {
+            return Ok(None);
+        }
+        self.frame_at(self.header.secondary_offset as usize)
+            .map(Some)
+    }
 }
 
 fn read_header_fields(
@@ -328,15 +383,22 @@ pub struct Frames<'a> {
     failed: bool,
 }
 
+fn read_frame_from_cursor<'a>(
+    cursor: &mut Cursor<'a>,
+    limits: &Limits,
+) -> std::result::Result<Frame<'a>, Fault> {
+    let command = cursor.varint32("frame command")?;
+    let tick = cursor.varint32("frame tick")?;
+    let size = check_payload_limit(cursor.varint32("frame size")?, limits)?;
+    let stored = cursor.take("frame payload", size)?;
+    finish_frame(command, tick, Cow::Borrowed(stored), limits)
+}
+
 impl<'a> Frames<'a> {
     fn read(&mut self) -> std::result::Result<Frame<'a>, Fault> {
         check_frame_limit(self.index, &self.limits)?;
         let mut cursor = Cursor::new(&self.data[self.position..]);
-        let command = cursor.varint32("frame command")?;
-        let tick = cursor.varint32("frame tick")?;
-        let size = check_payload_limit(cursor.varint32("frame size")?, &self.limits)?;
-        let stored = cursor.take("frame payload", size)?;
-        let frame = finish_frame(command, tick, Cow::Borrowed(stored), &self.limits)?;
+        let frame = read_frame_from_cursor(&mut cursor, &self.limits)?;
         self.position += cursor.pos();
         Ok(frame)
     }
@@ -366,6 +428,9 @@ impl<'a> Iterator for Frames<'a> {
 
 impl FusedIterator for Frames<'_> {}
 
+/// Maximum retained capacity of `DemoReader`'s reusable compressed-payload scratch buffer.
+const MAX_RETAINED_SCRATCH_BYTES: usize = 256 * 1024;
+
 /// A streaming Source 2 demo reader over any [`Read`], its header checked.
 ///
 /// Unlike [`Demo`], which borrows the whole file in memory, `DemoReader` reads one frame at a
@@ -384,6 +449,7 @@ pub struct DemoReader<R> {
     index: u64,
     limits: Limits,
     done: bool,
+    scratch: Vec<u8>,
 }
 
 impl<R: Read> DemoReader<R> {
@@ -415,6 +481,7 @@ impl<R: Read> DemoReader<R> {
             index: 0,
             limits,
             done: false,
+            scratch: Vec::new(),
         })
     }
 
@@ -447,7 +514,11 @@ impl<R: Read> DemoReader<R> {
         })
     }
 
-    fn read_payload(&mut self, size: usize) -> std::result::Result<Vec<u8>, Fault> {
+    fn read_payload_into(
+        &mut self,
+        size: usize,
+        out: &mut Vec<u8>,
+    ) -> std::result::Result<(), Fault> {
         let end = self.position.saturating_add(size as u64);
         if end > self.limits.max_file_bytes as u64 {
             return Err(Fault::FileTooLarge {
@@ -455,15 +526,19 @@ impl<R: Read> DemoReader<R> {
                 limit: self.limits.max_file_bytes as u64,
             });
         }
-        // Cap initial allocation so a truncated stream declaring a large payload cannot
+        // Cap initial reservation so a truncated stream declaring a large payload cannot
         // force a multi-megabyte allocation before hitting EOF.
         const INITIAL_CAP: usize = 64 * 1024;
-        let mut out = Vec::with_capacity(size.min(INITIAL_CAP));
+        out.clear();
+        let reserve = size.min(INITIAL_CAP);
+        if out.capacity() < reserve {
+            out.reserve(reserve - out.len());
+        }
         let mut remaining = size;
-        let mut scratch = [0u8; 8192];
+        let mut buf = [0u8; 8192];
         while remaining > 0 {
-            let to_read = remaining.min(scratch.len());
-            match self.reader.read(&mut scratch[..to_read]) {
+            let to_read = remaining.min(buf.len());
+            match self.reader.read(&mut buf[..to_read]) {
                 Ok(0) => {
                     return Err(Fault::Truncated {
                         what: "frame payload",
@@ -472,7 +547,7 @@ impl<R: Read> DemoReader<R> {
                     });
                 }
                 Ok(n) => {
-                    out.extend_from_slice(&scratch[..n]);
+                    out.extend_from_slice(&buf[..n]);
                     remaining -= n;
                     self.position = self.position.saturating_add(n as u64);
                 }
@@ -480,7 +555,7 @@ impl<R: Read> DemoReader<R> {
                 Err(err) => return Err(io_fault(err)),
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     fn read_frame(&mut self, first_byte: u8) -> std::result::Result<Frame<'static>, Fault> {
@@ -494,8 +569,63 @@ impl<R: Read> DemoReader<R> {
         let tick = varint("frame tick", 32, || self.read_byte("frame tick"))? as u32;
         let size = varint("frame size", 32, || self.read_byte("frame size"))? as u32;
         let size = check_payload_limit(size, &self.limits)?;
-        let stored = self.read_payload(size)?;
-        finish_frame(command, tick, Cow::Owned(stored), &self.limits)
+        let (kind, compressed) = FrameKind::from_command(command);
+        let payload = if compressed {
+            let mut scratch = std::mem::take(&mut self.scratch);
+            let read_result = self.read_payload_into(size, &mut scratch);
+            let decompressed = read_result
+                .and_then(|()| snappy::decompress(&scratch, self.limits.max_decompressed_bytes));
+            scratch.clear();
+            if scratch.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+                scratch.shrink_to(MAX_RETAINED_SCRATCH_BYTES);
+            }
+            self.scratch = scratch;
+            Cow::Owned(decompressed?)
+        } else {
+            let mut out = Vec::new();
+            self.read_payload_into(size, &mut out)?;
+            Cow::Owned(out)
+        };
+        Ok(Frame {
+            kind,
+            tick: (tick != NO_TICK).then_some(tick),
+            payload,
+            limits: self.limits,
+        })
+    }
+}
+
+impl<R: Read + Seek> DemoReader<R> {
+    /// Seeks the underlying stream to byte `offset` so the next call to [`Iterator::next`] reads
+    /// the frame beginning there (for example [`Header::file_info_offset`],
+    /// [`Header::secondary_offset`], or a saved `DEM_FullPacket` offset).
+    ///
+    /// The frame counter is preserved across seeks so [`Limits::max_frames`] cannot be bypassed.
+    ///
+    /// # Errors
+    ///
+    /// When `offset` is inside the file header (`< HEADER_BYTES`), exceeds `max_file_bytes`, or
+    /// the underlying seek fails.
+    pub fn seek_to_offset(&mut self, offset: u64) -> Result<()> {
+        if offset < HEADER_BYTES as u64 || offset > self.limits.max_file_bytes as u64 {
+            return Err(Error::Header {
+                fault: Fault::BadOffset {
+                    what: "seek",
+                    offset: u32::try_from(offset).unwrap_or(u32::MAX),
+                    first: HEADER_BYTES,
+                    end: self.limits.max_file_bytes,
+                },
+            });
+        }
+        let landed = self
+            .reader
+            .seek(SeekFrom::Start(offset))
+            .map_err(|err| Error::Header {
+                fault: io_fault(err),
+            })?;
+        self.position = landed;
+        self.done = false;
+        Ok(())
     }
 }
 
@@ -510,6 +640,18 @@ impl<R> DemoReader<R> {
     #[must_use]
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// Current byte offset in the stream (the start of the next frame to be read).
+    #[must_use]
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// Number of frames read so far from this reader.
+    #[must_use]
+    pub fn frame_index(&self) -> u64 {
+        self.index
     }
 
     /// Consumes the reader, returning the underlying [`Read`] stream.

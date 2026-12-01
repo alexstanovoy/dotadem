@@ -30,6 +30,7 @@ pub mod serializers;
 pub mod snappy;
 pub mod string_tables;
 pub mod ticks;
+pub mod vbkv;
 
 pub use combat_log::{
     BufferedCombatLogEntries, CombatLogBuffer, CombatLogBulkData, CombatLogEntries, CombatLogEntry,
@@ -51,8 +52,9 @@ pub use modifiers::{
     ActiveModifiersError, ActiveModifiersTable, ModifierEntry, ModifierEntryType, ModifierInstance,
     ModifierKey,
 };
-pub use name_hash::{resource_id, soundevent_hash};
+pub use name_hash::{resource_id, soundevent_hash, string_token};
 pub use packet::{NetMessage, PacketMessages, full_packet_messages, packet_messages};
 pub use serializers::{Classes, Serializers};
 pub use string_tables::{StringTableError, StringTables};
 pub use ticks::{FrameTick, TickClock, TickEnd, TickEnds, TickError};
+pub use vbkv::{KeyValueEvent, VbkvError, VbkvReader};

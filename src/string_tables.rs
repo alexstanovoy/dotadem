@@ -16,7 +16,8 @@ use crate::bits::BitReader;
 use crate::error::Fault;
 use crate::limits::Limits;
 use crate::message::demo::{SnapshotTable, StringTablesSnapshot};
-use crate::message::net::{CreateStringTable, UpdateStringTable};
+use crate::message::match_data::EconItem;
+use crate::message::net::{CreateStringTable, PlayerInfo, UpdateStringTable};
 use crate::message::{DemoMessage, Message, MessageError};
 use crate::snappy;
 
@@ -305,6 +306,63 @@ impl StringTables {
     #[must_use]
     pub fn cooldown_name(&self, index: usize) -> Option<&str> {
         self.key_str("CooldownNames", index)
+    }
+
+    /// Decodes a `"userinfo"` string-table slot as [`PlayerInfo`] (`CMsgPlayerInfo`).
+    /// Returns `None` if the table or slot is absent or carries no payload bytes.
+    pub fn player_info(&self, index: usize) -> Option<Result<PlayerInfo<'_>, MessageError>> {
+        let value = self
+            .by_name("userinfo")?
+            .get(index)?
+            .value
+            .filter(|bytes| !bytes.is_empty())?;
+        Some(PlayerInfo::decode(value))
+    }
+
+    /// Iterates non-empty `"userinfo"` entries as `(slot_index, Result<PlayerInfo, MessageError>)`.
+    pub fn player_infos(
+        &self,
+    ) -> impl Iterator<Item = (usize, Result<PlayerInfo<'_>, MessageError>)> + '_ {
+        self.by_name("userinfo")
+            .into_iter()
+            .flat_map(Table::entries)
+            .filter_map(|entry| {
+                let bytes = entry.value.filter(|bytes| !bytes.is_empty())?;
+                Some((entry.index, PlayerInfo::decode(bytes)))
+            })
+    }
+
+    /// Decodes an `"EconItems"` string-table slot as [`EconItem`] (`CSOEconItem`).
+    /// Returns `None` if the table or slot is absent or carries no payload bytes.
+    pub fn econ_item(&self, index: usize) -> Option<Result<EconItem<'_>, MessageError>> {
+        let value = self
+            .by_name("EconItems")?
+            .get(index)?
+            .value
+            .filter(|bytes| !bytes.is_empty())?;
+        Some(EconItem::decode(value))
+    }
+
+    /// Iterates non-empty `"EconItems"` entries as `(slot_index, Result<EconItem, MessageError>)`.
+    pub fn econ_items(
+        &self,
+    ) -> impl Iterator<Item = (usize, Result<EconItem<'_>, MessageError>)> + '_ {
+        self.by_name("EconItems")
+            .into_iter()
+            .flat_map(Table::entries)
+            .filter_map(|entry| {
+                let bytes = entry.value.filter(|bytes| !bytes.is_empty())?;
+                Some((entry.index, EconItem::decode(bytes)))
+            })
+    }
+
+    /// Reads the server's query port (`"QueryPort"`) from the `"server_query_info"` string table,
+    /// when present as a 4-byte little-endian unsigned integer.
+    #[must_use]
+    pub fn query_port(&self) -> Option<u32> {
+        let value = self.by_name("server_query_info")?.value_of(b"QueryPort")?;
+        let bytes: [u8; 4] = value.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
     }
 
     /// Drops every table (`svc_ClearAllStringTables`); the next one created has id 0.

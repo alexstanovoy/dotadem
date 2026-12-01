@@ -1,5 +1,9 @@
 use dotadem::kinds::base_game_events::*;
-use dotadem::{Message, resource_id, soundevent_hash};
+use dotadem::message::sound::{
+    PARAM_PUBLIC_POSITION, PARAM_PUBLIC_VOLUME_ATTEN, PARAM_TYPE_FLOAT, PARAM_TYPE_VECTOR3,
+    PackedParams,
+};
+use dotadem::{Fault, Message, resource_id, soundevent_hash, string_token};
 
 #[test]
 fn hashes_match_source2_vectors_and_ascii_case() {
@@ -13,6 +17,12 @@ fn hashes_match_source2_vectors_and_ascii_case() {
     );
     assert_eq!(soundevent_hash("General.GameStart"), 0x0a64_1389);
     assert_eq!(soundevent_hash("general.gamestart"), 0x0a64_1389);
+    assert_eq!(string_token("public.position"), PARAM_PUBLIC_POSITION);
+    assert_eq!(string_token("Public.Position"), PARAM_PUBLIC_POSITION);
+    assert_eq!(
+        string_token("public.volume_atten"),
+        PARAM_PUBLIC_VOLUME_ATTEN
+    );
 }
 
 #[test]
@@ -56,4 +66,49 @@ fn sound_messages_decode_with_their_wire_types() {
     assert_eq!(stack.stack_hash, Some(0x0403_0201));
     assert_eq!(stack.packed_fields, Some(&[18][..]));
     assert!(Message::decode(SOS_START_SOUND_EVENT, &[16, 1]).is_err());
+}
+
+#[test]
+fn packed_sound_params_decode_position_volume_and_reject_truncation() {
+    let mut packed = Vec::new();
+    // public.position: vec3 [100.0, -250.5, 128.0]
+    packed.extend_from_slice(&PARAM_PUBLIC_POSITION.to_le_bytes());
+    packed.push(PARAM_TYPE_VECTOR3);
+    packed.extend_from_slice(&12u16.to_le_bytes());
+    packed.extend_from_slice(&100.0f32.to_le_bytes());
+    packed.extend_from_slice(&(-250.5f32).to_le_bytes());
+    packed.extend_from_slice(&128.0f32.to_le_bytes());
+    // public.volume_atten: f32 0.75
+    packed.extend_from_slice(&PARAM_PUBLIC_VOLUME_ATTEN.to_le_bytes());
+    packed.push(PARAM_TYPE_FLOAT);
+    packed.extend_from_slice(&4u16.to_le_bytes());
+    packed.extend_from_slice(&0.75f32.to_le_bytes());
+
+    let mut msg = vec![42, packed.len() as u8];
+    msg.extend_from_slice(&packed);
+    let Message::SoundEventStart(start) = Message::decode(SOS_START_SOUND_EVENT, &msg).unwrap()
+    else {
+        panic!("expected start");
+    };
+    assert_eq!(start.position(), Some([100.0, -250.5, 128.0]));
+    let params: Vec<_> = start.params().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(params.len(), 2);
+    assert_eq!(params[0].name_hash, PARAM_PUBLIC_POSITION);
+    assert_eq!(params[0].param_type, PARAM_TYPE_VECTOR3);
+    assert_eq!(params[0].as_vec3(), Some([100.0, -250.5, 128.0]));
+    assert_eq!(params[1].name_hash, PARAM_PUBLIC_VOLUME_ATTEN);
+    assert_eq!(params[1].param_type, PARAM_TYPE_FLOAT);
+    assert_eq!(params[1].as_f32(), Some(0.75));
+
+    // Truncated value ends iteration after the error and is fused.
+    let mut bad = packed.clone();
+    bad.truncate(bad.len() - 1);
+    let mut iter = PackedParams::new(&bad);
+    assert!(iter.next().unwrap().is_ok());
+    assert!(matches!(
+        iter.next().unwrap().unwrap_err(),
+        Fault::Truncated { .. }
+    ));
+    assert!(iter.next().is_none());
+    assert!(iter.next().is_none());
 }

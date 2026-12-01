@@ -627,12 +627,16 @@ impl<'a> DemoMessage<'a> {
                 Self::FullPacket(demo::FullPacket::decode(payload)?.with_limits(limits))
             }
             FrameKind::SaveGame => Self::SaveGame(demo::SaveGame::decode(payload)?),
-            FrameKind::SpawnGroups => Self::SpawnGroups(demo::SpawnGroups::decode(payload)?),
+            FrameKind::SpawnGroups => {
+                Self::SpawnGroups(demo::SpawnGroups::decode(payload)?.with_limits(limits))
+            }
             FrameKind::AnimationData => Self::AnimationData(demo::AnimationData::decode(payload)?),
             FrameKind::AnimationHeader => {
                 Self::AnimationHeader(demo::AnimationHeader::decode(payload)?)
             }
-            FrameKind::Recovery => Self::Recovery(demo::Recovery::decode(payload)?),
+            FrameKind::Recovery => {
+                Self::Recovery(demo::Recovery::decode(payload)?.with_limits(limits))
+            }
             other => Self::Other(other),
         })
     }

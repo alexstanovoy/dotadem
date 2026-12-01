@@ -1,8 +1,10 @@
 //! The messages of demo frames.
 
-use crate::error::Fault;
-use crate::message::{Fixed64, MessageError, Sint32};
-use crate::{Limits, PacketMessages};
+use std::iter::FusedIterator;
+
+use crate::error::{Error, Fault, Result};
+use crate::message::{Fixed64, MessageError, Repeated, Sint32};
+use crate::{Limits, NetMessage, PacketMessages};
 
 messages! { DEMO in "demo.proto";
     /// `DEM_FileHeader`: the first frame, which says what recorded the file.
@@ -155,8 +157,9 @@ messages! { DEMO in "demo.proto";
     /// `DEM_Stop`: end-of-playback marker.
     Stop<'a> = "CDemoStop" {}
 
-    /// `DEM_SpawnGroups`: the net messages that load the spawn groups, one message each.
+    /// `DEM_SpawnGroups`: the net messages that load the spawn groups, one bit stream per entry.
     SpawnGroups<'a> = "CDemoSpawnGroups" {
+        with_limits: limits;
         repeated { msgs: &'a [u8] = 3 }
     }
 
@@ -170,6 +173,7 @@ messages! { DEMO in "demo.proto";
 
     /// `DEM_Recovery`: spawn-group recovery metadata emitted during recording.
     Recovery<'a> = "CDemoRecovery" {
+        with_limits: limits;
         optional { spawn_group_message: &'a [u8] = 2 }
         message { initial_spawn_group: InitialSpawnGroupEntry = 1 }
     }
@@ -292,5 +296,98 @@ impl<'a> SendTables<'a> {
         cursor
             .take("serializer", len)
             .map_err(|fault| MessageError::new(name, cursor.pos(), fault))
+    }
+}
+
+/// Flattened iterator over the net messages embedded in [`SpawnGroups::msgs`]. Ends after the
+/// first error.
+#[derive(Clone, Debug)]
+pub struct SpawnGroupMessages<'a> {
+    chunks: Repeated<'a, &'a [u8]>,
+    current: Option<PacketMessages<'a>>,
+    limits: Limits,
+    failed: bool,
+}
+
+impl<'a> Iterator for SpawnGroupMessages<'a> {
+    type Item = Result<NetMessage<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            if let Some(current) = &mut self.current {
+                if let Some(item) = current.next() {
+                    if item.is_err() {
+                        self.failed = true;
+                    }
+                    return Some(item);
+                }
+                self.current = None;
+            }
+            match self.chunks.next()? {
+                Ok(chunk) => {
+                    self.current = Some(PacketMessages::of_bit_stream(chunk, self.limits));
+                }
+                Err(err) => {
+                    self.failed = true;
+                    return Some(Err(Error::Packet {
+                        offset: err.offset,
+                        fault: err.fault,
+                    }));
+                }
+            }
+        }
+    }
+}
+
+impl FusedIterator for SpawnGroupMessages<'_> {}
+
+impl<'a> SpawnGroups<'a> {
+    /// Iterates the embedded spawn-group net messages (`net_SpawnGroup_Load`,
+    /// `net_SpawnGroup_ManifestUpdate`, `net_SpawnGroup_SetCreationTick`, etc.) across all entries
+    /// of `msgs`, under this frame's active [`Limits`].
+    #[must_use]
+    pub fn messages(&self) -> SpawnGroupMessages<'a> {
+        self.messages_with_limits(self.limits)
+    }
+
+    /// As [`Self::messages`], under `limits`.
+    #[must_use]
+    pub fn messages_with_limits(&self, limits: Limits) -> SpawnGroupMessages<'a> {
+        SpawnGroupMessages {
+            chunks: self.msgs(),
+            current: None,
+            limits,
+            failed: false,
+        }
+    }
+
+    /// The [`Limits`] profile attached to this spawn-groups frame.
+    #[must_use]
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+}
+
+impl<'a> Recovery<'a> {
+    /// Iterates the embedded spawn-group net messages in `spawn_group_message`, under this frame's
+    /// active [`Limits`].
+    #[must_use]
+    pub fn messages(&self) -> PacketMessages<'a> {
+        self.messages_with_limits(self.limits)
+    }
+
+    /// As [`Self::messages`], under `limits`.
+    #[must_use]
+    pub fn messages_with_limits(&self, limits: Limits) -> PacketMessages<'a> {
+        PacketMessages::of_bit_stream(self.spawn_group_message.unwrap_or_default(), limits)
+    }
+
+    /// The [`Limits`] profile attached to this recovery frame.
+    #[must_use]
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 }

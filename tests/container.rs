@@ -500,3 +500,65 @@ fn demo_reader_propagates_io_errors_and_exposes_inner_reader() {
     assert!(failing.next().is_none());
     assert_eq!(failing.into_inner().pos, 16);
 }
+
+#[test]
+fn random_access_frame_at_file_info_and_reader_seek() {
+    use dotadem::HEADER_BYTES;
+    use dotadem::kinds::demo_commands;
+
+    let f0 = frame(demo_commands::FILE_HEADER as u32, NO_TICK, b"hdr");
+    let f1_offset = (HEADER_BYTES + f0.len()) as u32;
+    let f1 = frame(
+        (demo_commands::SPAWN_GROUPS | demo_commands::IS_COMPRESSED) as u32,
+        10,
+        &snappy_of(b"spawngroups"),
+    );
+    let f2_offset = f1_offset + f1.len() as u32;
+    let f2 = frame(
+        (demo_commands::FILE_INFO | demo_commands::IS_COMPRESSED) as u32,
+        20,
+        &snappy_of(b"fileinfo"),
+    );
+    let bytes = demo_with_offsets(f2_offset, f1_offset, &[f0, f1, f2]);
+
+    let parsed = Demo::parse(&bytes).unwrap();
+    let info_frame = parsed.file_info_frame().unwrap().unwrap();
+    assert_eq!(info_frame.kind, FrameKind::FileInfo);
+    assert_eq!(info_frame.tick, Some(20));
+    assert_eq!(info_frame.payload.as_ref(), b"fileinfo");
+
+    let sec_frame = parsed.secondary_frame().unwrap().unwrap();
+    assert_eq!(sec_frame.kind, FrameKind::SpawnGroups);
+    assert_eq!(sec_frame.payload.as_ref(), b"spawngroups");
+
+    // Out-of-range offset is rejected cleanly.
+    assert!(parsed.frame_at(0).is_err());
+    assert!(parsed.frame_at(bytes.len()).is_err());
+
+    // DemoReader tracks position/frame_index, reuses compressed scratch, and seeks safely.
+    let mut reader = DemoReader::new(io::Cursor::new(&bytes)).unwrap();
+    assert_eq!(reader.position(), HEADER_BYTES as u64);
+    assert_eq!(reader.frame_index(), 0);
+    let first = reader.next().unwrap().unwrap();
+    assert_eq!(first.kind, FrameKind::FileHeader);
+    assert_eq!(reader.position(), u64::from(f1_offset));
+    assert_eq!(reader.frame_index(), 1);
+
+    // Jump straight to file_info_offset, read it, then jump back to secondary_offset.
+    reader.seek_to_offset(u64::from(f2_offset)).unwrap();
+    assert_eq!(reader.position(), u64::from(f2_offset));
+    let jumped = reader.next().unwrap().unwrap();
+    assert_eq!(jumped.kind, FrameKind::FileInfo);
+    assert_eq!(jumped.payload.as_ref(), b"fileinfo");
+    assert!(reader.next().is_none());
+
+    // Seeking backwards resets EOF while keeping frame_index monotonic (cannot bypass max_frames).
+    reader.seek_to_offset(u64::from(f1_offset)).unwrap();
+    let back = reader.next().unwrap().unwrap();
+    assert_eq!(back.kind, FrameKind::SpawnGroups);
+    assert_eq!(back.payload.as_ref(), b"spawngroups");
+    assert_eq!(reader.frame_index(), 3);
+
+    // Invalid seek offset inside header is rejected.
+    assert!(reader.seek_to_offset(4).is_err());
+}

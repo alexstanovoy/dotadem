@@ -1400,3 +1400,51 @@ fn active_modifiers_empty_slice_clears_slot_and_sync_handles_shrinking_snapshots
     ));
     assert_eq!(live.get(1).unwrap().key.serial_num, 20);
 }
+
+#[test]
+fn string_table_typed_userinfo_econ_items_and_query_port_helpers() {
+    let mut tables = StringTables::default();
+    let mut steamid_field = vec![(4u8 << 3) | 1];
+    steamid_field.extend_from_slice(&76_561_198_000_000_001u64.to_le_bytes());
+    let pi = message(&[
+        text(1, "Alice"),
+        steamid_field,
+        field_varint(3, 7),
+        field_varint(5, 0),
+    ]);
+    create(
+        &mut tables,
+        "userinfo",
+        &[entry("0", &pi), entry("1", &[])],
+        Packing::default(),
+    )
+    .unwrap();
+    let alice = tables.player_info(0).unwrap().unwrap();
+    assert_eq!(alice.name, Some("Alice"));
+    assert_eq!(alice.steamid, Some(76561198000000001));
+    assert_eq!(alice.userid, Some(7));
+    assert!(tables.player_info(1).is_none());
+    assert_eq!(tables.player_infos().count(), 1);
+
+    let econ = message(&[field_varint(1, 555), field_varint(4, 1234)]);
+    create(
+        &mut tables,
+        "EconItems",
+        &[entry("0", &econ)],
+        Packing::default(),
+    )
+    .unwrap();
+    let item = tables.econ_item(0).unwrap().unwrap();
+    assert_eq!(item.id, Some(555));
+    assert_eq!(item.def_index, Some(1234));
+    assert_eq!(tables.econ_items().count(), 1);
+
+    create(
+        &mut tables,
+        "server_query_info",
+        &[entry("QueryPort", &27015u32.to_le_bytes())],
+        Packing::default(),
+    )
+    .unwrap();
+    assert_eq!(tables.query_port(), Some(27015));
+}

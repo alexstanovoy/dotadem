@@ -1,5 +1,12 @@
 //! The net messages of packets.
 
+use std::iter::FusedIterator;
+
+use crate::bits::BitReader;
+use crate::entities::MAX_ENTITIES;
+use crate::error::Fault;
+use crate::vbkv::{VbkvError, VbkvReader};
+
 pub use crate::kinds::{
     prefetch_types::PrefetchResourceType, signon_states::SignonState,
     split_screen_types::SplitScreenMessageType, voice_data_formats::VoiceDataFormat,
@@ -825,5 +832,127 @@ messages! { GAME_EVENTS in "gameevents.proto";
             passthrough: i32 = 5,
         }
         messages { keys: GameEventKey = 3 }
+    }
+}
+
+/// One entry decoded from [`NonTransmittedEntities`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NonTransmittedEntity {
+    /// Entity slot index (`0..MAX_ENTITIES`).
+    pub entity_index: u32,
+    /// `true` when the entity enters or is present in the non-transmitted set; `false` when it
+    /// leaves the non-transmitted set.
+    pub present: bool,
+}
+
+/// Bounded iterator over bit-packed headers inside [`NonTransmittedEntities`]. Ends after the
+/// first error.
+#[derive(Clone, Debug)]
+pub struct NonTransmittedHeaders<'a> {
+    reader: BitReader<'a>,
+    remaining: usize,
+    index: i64,
+    error: Option<Fault>,
+    failed: bool,
+}
+
+impl<'a> NonTransmittedHeaders<'a> {
+    fn new(header_count: i32, data: &'a [u8]) -> Self {
+        let (remaining, error) = if header_count < 0 {
+            (
+                0,
+                Some(Fault::NegativeCount {
+                    what: "header_count",
+                    value: header_count,
+                }),
+            )
+        } else {
+            (header_count as usize, None)
+        };
+        Self {
+            reader: BitReader::new(data),
+            remaining,
+            index: -1,
+            error,
+            failed: false,
+        }
+    }
+}
+
+impl Iterator for NonTransmittedHeaders<'_> {
+    type Item = Result<NonTransmittedEntity, Fault>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        if let Some(err) = self.error.take() {
+            self.failed = true;
+            return Some(Err(err));
+        }
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        let delta = match self.reader.read_ubitvar() {
+            Ok(delta) => delta,
+            Err(fault) => {
+                self.failed = true;
+                return Some(Err(fault));
+            }
+        };
+        let present = match self.reader.read_bit() {
+            Ok(bit) => bit,
+            Err(fault) => {
+                self.failed = true;
+                return Some(Err(fault));
+            }
+        };
+        self.index += i64::from(delta) + 1;
+        if !(0..MAX_ENTITIES as i64).contains(&self.index) {
+            self.failed = true;
+            return Some(Err(Fault::InvalidEntityIndex { index: self.index }));
+        }
+        Some(Ok(NonTransmittedEntity {
+            entity_index: self.index as u32,
+            present,
+        }))
+    }
+}
+
+impl FusedIterator for NonTransmittedHeaders<'_> {}
+
+impl<'a> NonTransmittedEntities<'a> {
+    /// Iterates the bit-packed `(entity_index, present)` headers carried by this message.
+    #[must_use]
+    pub fn headers(&self) -> NonTransmittedHeaders<'a> {
+        NonTransmittedHeaders::new(
+            self.header_count.unwrap_or(0),
+            self.data.unwrap_or_default(),
+        )
+    }
+}
+
+impl<'a> GameSessionConfiguration<'a> {
+    /// Parses the Valve Binary KeyValues (`VBKV`) payload in `data`, if present.
+    #[must_use]
+    pub fn key_values(&self) -> Option<Result<VbkvReader<'a>, VbkvError>> {
+        self.data.map(VbkvReader::new)
+    }
+}
+
+impl<'a> CmdKeyValues<'a> {
+    /// Parses the Valve Binary KeyValues (`VBKV`) payload in `data`, if present.
+    #[must_use]
+    pub fn key_values(&self) -> Option<Result<VbkvReader<'a>, VbkvError>> {
+        self.data.map(VbkvReader::new)
+    }
+}
+
+impl<'a> Menu<'a> {
+    /// Parses the Valve Binary KeyValues (`VBKV`) payload in `menu_key_values`, if present.
+    #[must_use]
+    pub fn key_values(&self) -> Option<Result<VbkvReader<'a>, VbkvError>> {
+        self.menu_key_values.map(VbkvReader::new)
     }
 }

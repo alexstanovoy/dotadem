@@ -42,11 +42,8 @@ pub fn resource_id(path: &str) -> u64 {
     (u64::from(first) << 32) | u64::from(second)
 }
 
-/// Hashes a sound-event name with MurmurHash2 and the Source 2 sound seed.
-/// ASCII case is folded.
-#[must_use]
-pub fn soundevent_hash(name: &str) -> u32 {
-    let mut hash = 0x5352_4332 ^ name.len() as u32;
+fn murmur2(name: &str, seed: u32) -> u32 {
+    let mut hash = seed ^ name.len() as u32;
     let (chunks, tail) = name.as_bytes().as_chunks::<4>();
     for chunk in chunks {
         hash = hash.wrapping_mul(MIX_MULTIPLIER) ^ mix(word(chunk));
@@ -56,4 +53,19 @@ pub fn soundevent_hash(name: &str) -> u32 {
     }
     hash = (hash ^ (hash >> 13)).wrapping_mul(MIX_MULTIPLIER);
     hash ^ (hash >> 15)
+}
+
+/// Hashes a sound-event name with MurmurHash2 and the Source 2 sound seed (`0x5352_4332`).
+/// ASCII case is folded.
+#[must_use]
+pub fn soundevent_hash(name: &str) -> u32 {
+    murmur2(name, 0x5352_4332)
+}
+
+/// Hashes a Source 2 string token (`CUtlStringToken`, such as sound-event parameter names like
+/// `"public.position"`) with MurmurHash2 and the Source 2 string-token seed (`0x3141_5926`).
+/// ASCII case is folded.
+#[must_use]
+pub fn string_token(name: &str) -> u32 {
+    murmur2(name, 0x3141_5926)
 }

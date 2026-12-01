@@ -78,10 +78,7 @@ impl<'a> Fields<'a> {
         &mut self,
     ) -> Option<Result<(usize, Field<'a>), (usize, Fault)>> {
         let offset = self.offset();
-        Some(match self.next()? {
-            Ok(field) => Ok((offset, field)),
-            Err(fault) => Err((offset, fault)),
-        })
+        Some(self.next()?.map(|f| (offset, f)).map_err(|e| (offset, e)))
     }
 
     fn read(&mut self) -> Result<Option<Field<'a>>, Fault> {
@@ -197,16 +194,17 @@ pub fn bytes_field(message: &[u8], number: u32) -> Result<Option<&[u8]>, (usize,
         }
         match field.value {
             Value::Bytes(bytes) => found = Some(bytes),
-            other => return Err((offset, unexpected(number, other.wire_type()))),
+            other => {
+                return Err((
+                    offset,
+                    Fault::ProtobufUnexpectedWireType {
+                        field: number,
+                        found: other.wire_type(),
+                        expected: LENGTH_DELIMITED,
+                    },
+                ));
+            }
         }
     }
     Ok(found)
-}
-
-fn unexpected(field: u32, found: u8) -> Fault {
-    Fault::ProtobufUnexpectedWireType {
-        field,
-        found,
-        expected: LENGTH_DELIMITED,
-    }
 }

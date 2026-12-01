@@ -178,14 +178,35 @@ pub enum Value {
     Pointer(Option<u32>),
 }
 
+macro_rules! value_getters {
+    ($($(#[$meta:meta])* $name:ident -> $variant:ident ($ret:ty);)+) => {
+        $(
+            $(#[$meta])*
+            #[must_use]
+            pub fn $name(&self) -> Option<$ret> {
+                match *self {
+                    Self::$variant(value) => Some(value),
+                    _ => None,
+                }
+            }
+        )+
+    };
+}
+
 impl Value {
-    /// The boolean, if the value is one.
-    #[must_use]
-    pub fn as_bool(&self) -> Option<bool> {
-        match *self {
-            Self::Bool(flag) => Some(flag),
-            _ => None,
-        }
+    value_getters! {
+        /// The boolean, if the value is one.
+        as_bool -> Bool(bool);
+        /// The float, if the value is one.
+        as_f32 -> F32(f32);
+        /// The components of a two-dimensional vector, if the value is one.
+        as_vector2 -> Vector2([f32; 2]);
+        /// The components of a vector or angle triple, if the value is one.
+        as_vector3 -> Vector3([f32; 3]);
+        /// The components of a four-dimensional vector or quaternion, if the value is one.
+        as_vector4 -> Vector4([f32; 4]);
+        /// The selected alternative of a polymorphic pointer, if the value is one.
+        as_pointer -> Pointer(Option<u32>);
     }
 
     /// The value as an `i32`, if it is an integer that fits.
@@ -238,51 +259,6 @@ impl Value {
             Self::I64(number) => u64::try_from(number).ok(),
             Self::U32(number) => Some(number.into()),
             Self::I32(number) => u64::try_from(number).ok(),
-            _ => None,
-        }
-    }
-
-    /// The float, if the value is one.
-    #[must_use]
-    pub fn as_f32(&self) -> Option<f32> {
-        match *self {
-            Self::F32(number) => Some(number),
-            _ => None,
-        }
-    }
-
-    /// The components of a two-dimensional vector, if the value is one.
-    #[must_use]
-    pub fn as_vector2(&self) -> Option<[f32; 2]> {
-        match *self {
-            Self::Vector2(components) => Some(components),
-            _ => None,
-        }
-    }
-
-    /// The components of a vector or angle triple, if the value is one.
-    #[must_use]
-    pub fn as_vector3(&self) -> Option<[f32; 3]> {
-        match *self {
-            Self::Vector3(components) => Some(components),
-            _ => None,
-        }
-    }
-
-    /// The components of a four-dimensional vector or quaternion, if the value is one.
-    #[must_use]
-    pub fn as_vector4(&self) -> Option<[f32; 4]> {
-        match *self {
-            Self::Vector4(components) => Some(components),
-            _ => None,
-        }
-    }
-
-    /// The selected alternative of a polymorphic pointer, if the value is one.
-    #[must_use]
-    pub fn as_pointer(&self) -> Option<Option<u32>> {
-        match *self {
-            Self::Pointer(alternative) => Some(alternative),
             _ => None,
         }
     }
@@ -512,17 +488,7 @@ impl Decoder {
             "HSequence" => Ok(Self::MinusOne),
             "GameTime_t" => Ok(Self::Float(FloatDecoder::NoScale)),
             "BloodType" => Ok(Self::Unsigned(8)),
-            "uint8"
-            | "uint16"
-            | "uint32"
-            | "CUtlStringToken"
-            | "CHandle"
-            | "CEntityHandle"
-            | "CGameSceneNodeHandle"
-            | "CBaseVRHandAttachmentHandle"
-            | "Color"
-            | "color32" => Ok(Self::VarUnsigned32),
-            // Enumerations and 32-bit integer aliases declared under engine-specific names.
+            // Unsigned 8/16/32-bit ints, handles, colors, enumerations, and 32-bit aliases.
             _ => Ok(Self::VarUnsigned32),
         }
     }
@@ -606,17 +572,14 @@ fn decode_string(reader: &mut BitReader<'_>, strict: bool) -> Result<Value, Faul
 
 fn decode_blob(reader: &mut BitReader<'_>, max_blob_bytes: usize) -> Result<Value, Fault> {
     let size = reader.read_truncated_varint32()?;
-    if size as usize > MAX_BLOB_BYTES {
-        return Err(Fault::BlobTooLarge {
-            size: size.into(),
-            limit: MAX_BLOB_BYTES as u64,
-        });
-    }
-    if size as usize > max_blob_bytes {
-        return Err(Fault::BlobTooLarge {
-            size: size.into(),
-            limit: max_blob_bytes as u64,
-        });
+    // Check MAX_BLOB_BYTES first so callers can distinguish hard limit vs remaining budget.
+    for limit in [MAX_BLOB_BYTES, max_blob_bytes] {
+        if size as usize > limit {
+            return Err(Fault::BlobTooLarge {
+                size: size.into(),
+                limit: limit as u64,
+            });
+        }
     }
     Ok(Value::Blob(Arc::from(
         reader.read_bytes(size as usize)?.as_ref(),

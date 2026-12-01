@@ -59,17 +59,15 @@ impl<'a> PacketMessages<'a> {
     /// The messages of the packet `payload`, under `limits`.
     #[must_use]
     pub fn new(payload: &'a [u8], limits: Limits) -> Self {
-        Self::start(payload, limits)
+        Self::from_result(nested(payload, PACKET_DATA_FIELD, &limits), limits)
     }
 
     /// The messages of the packet in the full packet `payload`, under `limits`.
     #[must_use]
     pub fn in_full_packet(payload: &'a [u8], limits: Limits) -> Self {
-        let packet = match nested(payload, FULL_PACKET_PACKET_FIELD, &limits) {
-            Ok(packet) => packet,
-            Err(error) => return Self::failed(error, limits),
-        };
-        Self::start(packet, limits)
+        let data = nested(payload, FULL_PACKET_PACKET_FIELD, &limits)
+            .and_then(|packet| nested(packet, PACKET_DATA_FIELD, &limits));
+        Self::from_result(data, limits)
     }
 
     /// The messages of a bit stream: the `data` field of a packet that is already decoded.
@@ -77,26 +75,16 @@ impl<'a> PacketMessages<'a> {
     /// `limits.max_net_messages`.
     #[must_use]
     pub fn of_bit_stream(data: &'a [u8], limits: Limits) -> Self {
-        if let Err(error) = check_packet_len(data.len(), &limits) {
-            return Self::failed(error, limits);
-        }
-        Self {
-            state: State::Reading(BitReader::new(data)),
-            limits,
-            index: 0,
-        }
+        Self::from_result(check_packet_len(data.len(), &limits).map(|()| data), limits)
     }
 
-    fn start(packet: &'a [u8], limits: Limits) -> Self {
-        match nested(packet, PACKET_DATA_FIELD, &limits) {
-            Ok(data) => Self::of_bit_stream(data, limits),
-            Err(error) => Self::failed(error, limits),
-        }
-    }
-
-    fn failed(error: Error, limits: Limits) -> Self {
+    fn from_result(data: Result<&'a [u8]>, limits: Limits) -> Self {
+        let state = match data {
+            Ok(data) => State::Reading(BitReader::new(data)),
+            Err(error) => State::Failed(error),
+        };
         Self {
-            state: State::Failed(error),
+            state,
             limits,
             index: 0,
         }

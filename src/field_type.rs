@@ -139,15 +139,15 @@ impl FieldType {
                 limit: MAX_TYPE_NAME_LEN,
             });
         }
-        Self::parse_at(name, 0)
-    }
-
-    fn parse_at(name: &str, depth: usize) -> Result<Self, FieldTypeError> {
         if name.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
             return Err(FieldTypeError::LineBreak {
                 name: name.to_owned(),
             });
         }
+        Self::parse_at(name, 0)
+    }
+
+    fn parse_at(name: &str, depth: usize) -> Result<Self, FieldTypeError> {
         if depth > MAX_DEPTH {
             return Err(FieldTypeError::TooDeep {
                 name: name.to_owned(),
@@ -201,30 +201,30 @@ impl FieldType {
         if self.count.is_none() {
             return Ok(None);
         }
-        Self::parse(&self.to_string_with(false)).map(Some)
+        let mut without_count = String::new();
+        let _ = self.fmt_with(&mut without_count, false);
+        Self::parse(&without_count).map(Some)
     }
 
-    fn to_string_with(&self, count: bool) -> String {
-        let mut name = String::from(&*self.base);
+    fn fmt_with(&self, out: &mut impl std::fmt::Write, count: bool) -> std::fmt::Result {
+        out.write_str(&self.base)?;
         if let Some(generic) = &self.generic {
-            name.push_str("< ");
-            name.push_str(&generic.to_string_with(true));
-            name.push_str(" >");
+            out.write_str("< ")?;
+            generic.fmt_with(out, true)?;
+            out.write_str(" >")?;
         }
         if self.pointer {
-            name.push('*');
+            out.write_char('*')?;
         }
         if let (true, Some(element_count)) = (count, &self.count) {
-            name.push('[');
-            name.push_str(element_count);
-            name.push(']');
+            write!(out, "[{element_count}]")?;
         }
-        name
+        Ok(())
     }
 }
 
 impl std::fmt::Display for FieldType {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.to_string_with(true))
+        self.fmt_with(formatter, true)
     }
 }

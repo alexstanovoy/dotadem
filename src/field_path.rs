@@ -176,6 +176,11 @@ impl Running {
         Ok(())
     }
 
+    fn pop_to_root(&mut self, delta: u32) -> Result<(), Fault> {
+        self.last = 0;
+        self.add(delta)
+    }
+
     fn snapshot(&self) -> Result<FieldPath, Fault> {
         // The components are in range except the starting -1 of a path nothing has moved yet.
         let mut components = [0u16; MAX_DEPTH];
@@ -241,6 +246,34 @@ fn push_levels(
     Ok(())
 }
 
+#[inline]
+fn push_packed(reader: &mut BitReader<'_>, path: &mut Running, bits: u32) -> Result<(), Fault> {
+    path.add(reader.read_bits(bits)? + 2)?;
+    path.down()?;
+    path.add(reader.read_bits(bits)? + 1)
+}
+
+fn push_after(
+    reader: &mut BitReader<'_>,
+    path: &mut Running,
+    delta: u32,
+    levels: u32,
+    index: fn(&mut BitReader<'_>) -> Result<u32, Fault>,
+) -> Result<(), Fault> {
+    path.add(delta)?;
+    push_levels(reader, path, levels, index)
+}
+
+fn push_delta_n(
+    reader: &mut BitReader<'_>,
+    path: &mut Running,
+    levels: u32,
+    index: fn(&mut BitReader<'_>) -> Result<u32, Fault>,
+) -> Result<(), Fault> {
+    let delta = reader.read_ubitvar()?.saturating_add(2);
+    push_after(reader, path, delta, levels, index)
+}
+
 impl FieldOp {
     /// Moves `path` by the op, reading the op's operands from `reader`.
     fn run(self, reader: &mut BitReader<'_>, path: &mut Running) -> Result<(), Fault> {
@@ -275,56 +308,24 @@ impl FieldOp {
                 path.down()?;
                 path.add(count(reader)? + 1)
             }
-            PushOneLeftDeltaNRightNonZeroPack6Bits => {
-                path.add(reader.read_bits(3)? + 2)?;
-                path.down()?;
-                path.add(reader.read_bits(3)? + 1)
-            }
-            PushOneLeftDeltaNRightNonZeroPack8Bits => {
-                path.add(reader.read_bits(4)? + 2)?;
-                path.down()?;
-                path.add(reader.read_bits(4)? + 1)
-            }
+            PushOneLeftDeltaNRightNonZeroPack6Bits => push_packed(reader, path, 3),
+            PushOneLeftDeltaNRightNonZeroPack8Bits => push_packed(reader, path, 4),
             PushTwoLeftDeltaZero => push_levels(reader, path, 2, read_count),
             PushTwoPack5LeftDeltaZero => push_levels(reader, path, 2, read_five_bits),
             PushThreeLeftDeltaZero => push_levels(reader, path, 3, read_count),
             PushThreePack5LeftDeltaZero => push_levels(reader, path, 3, read_five_bits),
-            PushTwoLeftDeltaOne => {
-                path.add(1)?;
-                push_levels(reader, path, 2, read_count)
-            }
-            PushTwoPack5LeftDeltaOne => {
-                path.add(1)?;
-                push_levels(reader, path, 2, read_five_bits)
-            }
-            PushThreeLeftDeltaOne => {
-                path.add(1)?;
-                push_levels(reader, path, 3, read_count)
-            }
-            PushThreePack5LeftDeltaOne => {
-                path.add(1)?;
-                push_levels(reader, path, 3, read_five_bits)
-            }
-            PushTwoLeftDeltaN => {
-                path.add(reader.read_ubitvar()?.saturating_add(2))?;
-                push_levels(reader, path, 2, read_count)
-            }
-            PushTwoPack5LeftDeltaN => {
-                path.add(reader.read_ubitvar()?.saturating_add(2))?;
-                push_levels(reader, path, 2, read_five_bits)
-            }
-            PushThreeLeftDeltaN => {
-                path.add(reader.read_ubitvar()?.saturating_add(2))?;
-                push_levels(reader, path, 3, read_count)
-            }
-            PushThreePack5LeftDeltaN => {
-                path.add(reader.read_ubitvar()?.saturating_add(2))?;
-                push_levels(reader, path, 3, read_five_bits)
-            }
+            PushTwoLeftDeltaOne => push_after(reader, path, 1, 2, read_count),
+            PushTwoPack5LeftDeltaOne => push_after(reader, path, 1, 2, read_five_bits),
+            PushThreeLeftDeltaOne => push_after(reader, path, 1, 3, read_count),
+            PushThreePack5LeftDeltaOne => push_after(reader, path, 1, 3, read_five_bits),
+            PushTwoLeftDeltaN => push_delta_n(reader, path, 2, read_count),
+            PushTwoPack5LeftDeltaN => push_delta_n(reader, path, 2, read_five_bits),
+            PushThreeLeftDeltaN => push_delta_n(reader, path, 3, read_count),
+            PushThreePack5LeftDeltaN => push_delta_n(reader, path, 3, read_five_bits),
             PushN => {
                 let levels = reader.read_ubitvar()?;
-                path.add(reader.read_ubitvar()?)?;
-                push_levels(reader, path, levels, read_count)
+                let delta = reader.read_ubitvar()?;
+                push_after(reader, path, delta, levels, read_count)
             }
             PushNAndNonTopographical => {
                 read_changes(reader, path, |reader| Ok(read_signed(reader)? + 1))?;
@@ -339,22 +340,10 @@ impl FieldOp {
                 path.up(1)?;
                 path.add(count(reader)? + 1)
             }
-            PopAllButOnePlusOne => {
-                path.up(path.last as u32)?;
-                path.add(1)
-            }
-            PopAllButOnePlusN => {
-                path.up(path.last as u32)?;
-                path.add(count(reader)? + 1)
-            }
-            PopAllButOnePlusNPack3Bits => {
-                path.up(path.last as u32)?;
-                path.add(reader.read_bits(3)? + 1)
-            }
-            PopAllButOnePlusNPack6Bits => {
-                path.up(path.last as u32)?;
-                path.add(reader.read_bits(6)? + 1)
-            }
+            PopAllButOnePlusOne => path.pop_to_root(1),
+            PopAllButOnePlusN => path.pop_to_root(count(reader)? + 1),
+            PopAllButOnePlusNPack3Bits => path.pop_to_root(reader.read_bits(3)? + 1),
+            PopAllButOnePlusNPack6Bits => path.pop_to_root(reader.read_bits(6)? + 1),
             PopNPlusOne => {
                 path.up(count(reader)?)?;
                 path.add(1)

@@ -36,28 +36,6 @@ pub struct Quantized {
     multiplier: f32,
 }
 
-/// The bits a number needs, as the game counts them (one more than the highest set bit for
-/// numbers that have one).
-fn bits_needed(mut number: i64) -> u32 {
-    if number == 0 {
-        return 0;
-    }
-    let mut bits = 32;
-    for (limit, shift) in [
-        (0xFFFF, 16),
-        (0xFF_FFFF, 8),
-        (0xFFF_FFFF, 4),
-        (0x3FFF_FFFF, 2),
-        (0x7FFF_FFFF, 1),
-    ] {
-        if number <= limit {
-            bits -= shift;
-            number <<= shift;
-        }
-    }
-    bits
-}
-
 /// What the flags amount to for a range, before the range is adjusted: zero as a flag is only
 /// kept when zero is strictly inside the range, and is otherwise the rounding of an end.
 fn effective_flags(mut flags: u8, min: f32, max: f32) -> u8 {
@@ -138,8 +116,8 @@ impl Quantized {
         if declared & ENCODE_INTEGERS_EXACTLY != 0 {
             // The game computes the span as minimum minus maximum, so the span is 1 unless the range is
             // reversed, and the integer range two numbers wide.
-            let span = i64::from((min as i32).wrapping_sub(max as i32)).max(1);
-            let true_range = 1i32.wrapping_shl(bits_needed(span));
+            let span = (min as i32).wrapping_sub(max as i32).max(1) as u32;
+            let true_range = 1i32.wrapping_shl(u32::BITS - span.leading_zeros());
             let mut needed = bits;
             while 1i32.wrapping_shl(needed) < true_range {
                 needed += 1;

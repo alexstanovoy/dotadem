@@ -31,21 +31,18 @@ macro_rules! field_ops {
             /// The op's name.
             #[must_use]
             pub fn name(self) -> &'static str {
-                match self {
-                    $(FieldOp::$variant => $name,)+
-                }
+                NAMES[self as usize]
             }
 
             /// How often the op is used, as far as the Huffman tree is concerned (ops the game
             /// never uses count as 1).
             #[must_use]
             pub fn weight(self) -> u32 {
-                match self {
-                    $(FieldOp::$variant => $weight,)+
-                }
+                WEIGHTS[self as usize]
             }
         }
 
+        const NAMES: [&str; FieldOp::ALL.len()] = [$($name,)+];
         const WEIGHTS: [u32; FieldOp::ALL.len()] = [$($weight,)+];
     };
     (@count) => { 0 };
@@ -112,6 +109,8 @@ struct Tree {
     /// For each value of the next 8 bits: the bits a code of at most that length takes in the low
     /// byte and its op above it, or 0 in the low byte and the node the walk goes on from above.
     lookup: [u16; 1 << LOOKUP_BITS],
+    /// Precomputed `(bits, length)` code for each op.
+    codes: [(u64, u32); OPS],
     /// The longest code, in bits.
     longest: u32,
 }
@@ -123,9 +122,8 @@ const fn before(weights: &[u32], a: usize, b: usize) -> bool {
 const fn build() -> Tree {
     // Node numbers: the ops first, then the internal nodes in the order they are made.
     let mut weight = [0u32; OPS + INTERNAL];
-    let mut left = [usize::MAX; OPS + INTERNAL];
-    let mut right = [usize::MAX; OPS + INTERNAL];
     let mut waiting = [false; OPS + INTERNAL];
+    let mut children = [[0 as Child; 2]; INTERNAL];
     let mut op = 0;
     while op < OPS {
         weight[op] = if WEIGHTS[op] > 1 { WEIGHTS[op] } else { 1 };
@@ -134,7 +132,7 @@ const fn build() -> Tree {
     }
     let mut made = OPS;
     while made < OPS + INTERNAL {
-        let mut taken = [usize::MAX; 2];
+        let mut sum = 0;
         let mut round = 0;
         while round < 2 {
             let mut best = usize::MAX;
@@ -146,34 +144,20 @@ const fn build() -> Tree {
                 node += 1;
             }
             waiting[best] = false;
-            taken[round] = best;
+            sum += weight[best];
+            children[made - OPS][round] = if best < OPS {
+                -(best as Child) - 1
+            } else {
+                (best - OPS) as Child
+            };
             round += 1;
         }
-        left[made] = taken[0];
-        right[made] = taken[1];
-        weight[made] = weight[taken[0]] + weight[taken[1]];
+        weight[made] = sum;
         waiting[made] = true;
         made += 1;
     }
 
-    let mut children = [[0 as Child; 2]; INTERNAL];
-    let mut node = 0;
-    while node < INTERNAL {
-        let sides = [left[OPS + node], right[OPS + node]];
-        let mut side = 0;
-        while side < 2 {
-            children[node][side] = if sides[side] < OPS {
-                -(sides[side] as Child) - 1
-            } else {
-                (sides[side] - OPS) as Child
-            };
-            side += 1;
-        }
-        node += 1;
-    }
-
     let mut lookup = [0u16; 1 << LOOKUP_BITS];
-    let mut longest = 0;
     let mut value = 0;
     while value < lookup.len() {
         let mut at = ROOT;
@@ -194,22 +178,27 @@ const fn build() -> Tree {
         }
         value += 1;
     }
-    // The depth of every leaf, by walking down from the root with a stack of (node, depth).
-    let mut stack = [(0usize, 0u32); INTERNAL + 1];
+
+    // Walk down from the root to record every leaf's code and the longest depth.
+    let mut codes = [(0u64, 0u32); OPS];
+    let mut longest = 0;
+    let mut stack = [(0usize, 0u64, 0u32); INTERNAL + 1];
     let mut top = 1;
-    stack[0] = (ROOT, 0);
+    stack[0] = (ROOT, 0, 0);
     while top > 0 {
         top -= 1;
-        let (at, depth) = stack[top];
+        let (at, code, depth) = stack[top];
         let mut side = 0;
         while side < 2 {
             let child = children[at][side];
+            let next = code | (side as u64) << depth;
             if child < 0 {
+                codes[(-child - 1) as usize] = (next, depth + 1);
                 if depth + 1 > longest {
                     longest = depth + 1;
                 }
             } else {
-                stack[top] = (child as usize, depth + 1);
+                stack[top] = (child as usize, next, depth + 1);
                 top += 1;
             }
             side += 1;
@@ -218,6 +207,7 @@ const fn build() -> Tree {
     Tree {
         children,
         lookup,
+        codes,
         longest,
     }
 }
@@ -239,26 +229,7 @@ impl FieldOp {
     /// first), and how many there are.
     #[must_use]
     pub fn code(self) -> (u64, u32) {
-        // Walk down from the root, remembering the path to each op, until this op is found.
-        let mut stack = [(ROOT, 0u64, 0u32); INTERNAL + 1];
-        let mut top = 1;
-        while top > 0 {
-            top -= 1;
-            let (at, code, length) = stack[top];
-            for side in 0..2 {
-                let child = TREE.children[at][side];
-                let next = code | (side as u64) << length;
-                if child < 0 {
-                    if (-child - 1) as usize == self as usize {
-                        return (next, length + 1);
-                    }
-                } else {
-                    stack[top] = (child as usize, next, length + 1);
-                    top += 1;
-                }
-            }
-        }
-        unreachable!("every op is a leaf of the tree")
+        TREE.codes[self as usize]
     }
 
     /// Reads the next op from the stream.

@@ -44,18 +44,8 @@ pub fn decompress(input: &[u8], limit: usize) -> Result<Vec<u8>, Fault> {
         let tag = cursor.u8("snappy tag")?;
         let (len, offset) = match tag & 0b11 {
             0b00 => {
-                let len = literal_len(&mut cursor, tag)?;
-                let room = declared - output.len();
-                if len > room as u64 {
-                    return Err(Fault::SnappyOverrun {
-                        at,
-                        len,
-                        room,
-                        declared,
-                    });
-                }
-                // `len <= room <= declared`: it fits a usize.
-                output.extend_from_slice(cursor.take("snappy literal", len as usize)?);
+                let len = check_room(at, literal_len(&mut cursor, tag)?, output.len(), declared)?;
+                output.extend_from_slice(cursor.take("snappy literal", len)?);
                 continue;
             }
             0b01 => {
@@ -96,6 +86,21 @@ fn literal_len(cursor: &mut Cursor<'_>, tag: u8) -> Result<u64, Fault> {
     Ok(u64::from(u32::from_le_bytes(bytes)) + 1)
 }
 
+#[inline]
+fn check_room(at: usize, len: u64, produced: usize, declared: usize) -> Result<usize, Fault> {
+    let room = declared - produced;
+    if len > room as u64 {
+        return Err(Fault::SnappyOverrun {
+            at,
+            len,
+            room,
+            declared,
+        });
+    }
+    // `len <= room <= declared`: it fits a usize.
+    Ok(len as usize)
+}
+
 /// Appends `len` bytes starting `offset` bytes before the end of `output`; the source may
 /// overlap what is being written (offset below length repeats a pattern).
 fn copy(
@@ -115,17 +120,9 @@ fn copy(
             produced: output.len(),
         });
     }
-    let room = declared - output.len();
-    if len > room as u64 {
-        return Err(Fault::SnappyOverrun {
-            at,
-            len,
-            room,
-            declared,
-        });
-    }
-    // Both fit usize: `offset <= output.len()` and `len <= room`.
-    let (len, offset) = (len as usize, offset as usize);
+    let len = check_room(at, len, output.len(), declared)?;
+    // `offset <= output.len()`: it fits a usize.
+    let offset = offset as usize;
     let start = output.len() - offset;
     if offset == 1 {
         output.resize(output.len() + len, output[start]);

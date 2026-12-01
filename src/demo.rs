@@ -19,121 +19,74 @@ const COMPRESSED_FLAG: u32 = command::IS_COMPRESSED as u32;
 /// A command of all ones is `DEM_Error` (-1); no real file holds one, and it carries no flag.
 const ERROR_COMMAND: u32 = command::ERROR as u32;
 
-/// The kind of a frame (`EDemoCommands`). New kinds Valve adds read as [`FrameKind::Unknown`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum FrameKind {
-    /// `DEM_Error`, -1.
-    Error,
-    /// `DEM_Stop`, 0.
-    Stop,
-    /// `DEM_FileHeader`, 1.
-    FileHeader,
-    /// `DEM_FileInfo`, 2.
-    FileInfo,
-    /// `DEM_SyncTick`, 3.
-    SyncTick,
-    /// `DEM_SendTables`, 4.
-    SendTables,
-    /// `DEM_ClassInfo`, 5.
-    ClassInfo,
-    /// `DEM_StringTables`, 6.
-    StringTables,
-    /// `DEM_Packet`, 7.
-    Packet,
-    /// `DEM_SignonPacket`, 8.
-    SignonPacket,
-    /// `DEM_ConsoleCmd`, 9.
-    ConsoleCmd,
-    /// `DEM_CustomData`, 10.
-    CustomData,
-    /// `DEM_CustomDataCallbacks`, 11.
-    CustomDataCallbacks,
-    /// `DEM_UserCmd`, 12.
-    UserCmd,
-    /// `DEM_FullPacket`, 13.
-    FullPacket,
-    /// `DEM_SaveGame`, 14.
-    SaveGame,
-    /// `DEM_SpawnGroups`, 15.
-    SpawnGroups,
-    /// `DEM_AnimationData`, 16.
-    AnimationData,
-    /// `DEM_AnimationHeader`, 17.
-    AnimationHeader,
-    /// `DEM_Recovery`, 18.
-    Recovery,
-    /// A command this crate does not know, without the compression bit.
-    Unknown(u32),
+macro_rules! frame_kinds {
+    ($($variant:ident = $const_name:ident, $doc:literal;)+) => {
+        /// The kind of a frame (`EDemoCommands`). New kinds Valve adds read as [`FrameKind::Unknown`].
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
+        pub enum FrameKind {
+            $(
+                #[doc = $doc]
+                $variant,
+            )+
+            /// A command this crate does not know, without the compression bit.
+            Unknown(u32),
+        }
+
+        impl FrameKind {
+            /// The kind a frame's command holds and whether the command says the payload is compressed.
+            #[must_use]
+            pub fn from_command(command: u32) -> (Self, bool) {
+                if command == ERROR_COMMAND {
+                    return (Self::Error, false);
+                }
+                let compressed = command & COMPRESSED_FLAG != 0;
+                (Self::from_code(command & !COMPRESSED_FLAG), compressed)
+            }
+
+            /// The kind with `EDemoCommands` value `code`.
+            #[must_use]
+            pub fn from_code(code: u32) -> Self {
+                match code as i32 {
+                    $(command::$const_name => Self::$variant,)+
+                    _ => Self::Unknown(code),
+                }
+            }
+
+            /// The `EDemoCommands` value, as an unsigned number (`DEM_Error` is `u32::MAX`).
+            #[must_use]
+            pub fn code(self) -> u32 {
+                let code = match self {
+                    $(Self::$variant => command::$const_name,)+
+                    Self::Unknown(code) => return code,
+                };
+                code as u32
+            }
+        }
+    };
 }
 
-impl FrameKind {
-    /// The kind a frame's command holds and whether the command says the payload is compressed.
-    #[must_use]
-    pub fn from_command(command: u32) -> (Self, bool) {
-        if command == ERROR_COMMAND {
-            return (Self::Error, false);
-        }
-        let compressed = command & COMPRESSED_FLAG != 0;
-        (Self::from_code(command & !COMPRESSED_FLAG), compressed)
-    }
-
-    /// The kind with `EDemoCommands` value `code`.
-    #[must_use]
-    pub fn from_code(code: u32) -> Self {
-        match code as i32 {
-            command::ERROR => Self::Error,
-            command::STOP => Self::Stop,
-            command::FILE_HEADER => Self::FileHeader,
-            command::FILE_INFO => Self::FileInfo,
-            command::SYNC_TICK => Self::SyncTick,
-            command::SEND_TABLES => Self::SendTables,
-            command::CLASS_INFO => Self::ClassInfo,
-            command::STRING_TABLES => Self::StringTables,
-            command::PACKET => Self::Packet,
-            command::SIGNON_PACKET => Self::SignonPacket,
-            command::CONSOLE_CMD => Self::ConsoleCmd,
-            command::CUSTOM_DATA => Self::CustomData,
-            command::CUSTOM_DATA_CALLBACKS => Self::CustomDataCallbacks,
-            command::USER_CMD => Self::UserCmd,
-            command::FULL_PACKET => Self::FullPacket,
-            command::SAVE_GAME => Self::SaveGame,
-            command::SPAWN_GROUPS => Self::SpawnGroups,
-            command::ANIMATION_DATA => Self::AnimationData,
-            command::ANIMATION_HEADER => Self::AnimationHeader,
-            command::RECOVERY => Self::Recovery,
-            _ => Self::Unknown(code),
-        }
-    }
-
-    /// The `EDemoCommands` value, as an unsigned number (`DEM_Error` is `u32::MAX`).
-    #[must_use]
-    pub fn code(self) -> u32 {
-        let code = match self {
-            Self::Error => command::ERROR,
-            Self::Stop => command::STOP,
-            Self::FileHeader => command::FILE_HEADER,
-            Self::FileInfo => command::FILE_INFO,
-            Self::SyncTick => command::SYNC_TICK,
-            Self::SendTables => command::SEND_TABLES,
-            Self::ClassInfo => command::CLASS_INFO,
-            Self::StringTables => command::STRING_TABLES,
-            Self::Packet => command::PACKET,
-            Self::SignonPacket => command::SIGNON_PACKET,
-            Self::ConsoleCmd => command::CONSOLE_CMD,
-            Self::CustomData => command::CUSTOM_DATA,
-            Self::CustomDataCallbacks => command::CUSTOM_DATA_CALLBACKS,
-            Self::UserCmd => command::USER_CMD,
-            Self::FullPacket => command::FULL_PACKET,
-            Self::SaveGame => command::SAVE_GAME,
-            Self::SpawnGroups => command::SPAWN_GROUPS,
-            Self::AnimationData => command::ANIMATION_DATA,
-            Self::AnimationHeader => command::ANIMATION_HEADER,
-            Self::Recovery => command::RECOVERY,
-            Self::Unknown(code) => return code,
-        };
-        code as u32
-    }
+frame_kinds! {
+    Error = ERROR, "`DEM_Error`, -1.";
+    Stop = STOP, "`DEM_Stop`, 0.";
+    FileHeader = FILE_HEADER, "`DEM_FileHeader`, 1.";
+    FileInfo = FILE_INFO, "`DEM_FileInfo`, 2.";
+    SyncTick = SYNC_TICK, "`DEM_SyncTick`, 3.";
+    SendTables = SEND_TABLES, "`DEM_SendTables`, 4.";
+    ClassInfo = CLASS_INFO, "`DEM_ClassInfo`, 5.";
+    StringTables = STRING_TABLES, "`DEM_StringTables`, 6.";
+    Packet = PACKET, "`DEM_Packet`, 7.";
+    SignonPacket = SIGNON_PACKET, "`DEM_SignonPacket`, 8.";
+    ConsoleCmd = CONSOLE_CMD, "`DEM_ConsoleCmd`, 9.";
+    CustomData = CUSTOM_DATA, "`DEM_CustomData`, 10.";
+    CustomDataCallbacks = CUSTOM_DATA_CALLBACKS, "`DEM_CustomDataCallbacks`, 11.";
+    UserCmd = USER_CMD, "`DEM_UserCmd`, 12.";
+    FullPacket = FULL_PACKET, "`DEM_FullPacket`, 13.";
+    SaveGame = SAVE_GAME, "`DEM_SaveGame`, 14.";
+    SpawnGroups = SPAWN_GROUPS, "`DEM_SpawnGroups`, 15.";
+    AnimationData = ANIMATION_DATA, "`DEM_AnimationData`, 16.";
+    AnimationHeader = ANIMATION_HEADER, "`DEM_AnimationHeader`, 17.";
+    Recovery = RECOVERY, "`DEM_Recovery`, 18.";
 }
 
 /// The file header: the magic, then two offsets into the file.
@@ -241,11 +194,9 @@ impl<'a> Demo<'a> {
     ///
     /// When the frame at `file_info_offset` is malformed or exceeds [`Limits`].
     pub fn file_info_frame(&self) -> Result<Option<Frame<'a>>> {
-        if self.header.file_info_offset == 0 {
-            return Ok(None);
-        }
-        self.frame_at(self.header.file_info_offset as usize)
-            .map(Some)
+        (self.header.file_info_offset != 0)
+            .then(|| self.frame_at(self.header.file_info_offset as usize))
+            .transpose()
     }
 
     /// Reads the frame at [`Header::secondary_offset`] (typically `DEM_SpawnGroups`) directly,
@@ -255,11 +206,9 @@ impl<'a> Demo<'a> {
     ///
     /// When the frame at `secondary_offset` is malformed or exceeds [`Limits`].
     pub fn secondary_frame(&self) -> Result<Option<Frame<'a>>> {
-        if self.header.secondary_offset == 0 {
-            return Ok(None);
-        }
-        self.frame_at(self.header.secondary_offset as usize)
-            .map(Some)
+        (self.header.secondary_offset != 0)
+            .then(|| self.frame_at(self.header.secondary_offset as usize))
+            .transpose()
     }
 }
 
@@ -487,23 +436,11 @@ impl<R: Read> DemoReader<R> {
 
     fn read_optional_byte(&mut self) -> std::result::Result<Option<u8>, Fault> {
         let mut byte = [0u8; 1];
-        loop {
-            match self.reader.read(&mut byte) {
-                Ok(0) => return Ok(None),
-                Ok(_) => {
-                    self.position = self.position.saturating_add(1);
-                    if self.position > self.limits.max_file_bytes as u64 {
-                        return Err(Fault::FileTooLarge {
-                            size: self.position,
-                            limit: self.limits.max_file_bytes as u64,
-                        });
-                    }
-                    return Ok(Some(byte[0]));
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(io_fault(err)),
-            }
+        if read_chunk(&mut self.reader, &mut byte)? == 0 {
+            return Ok(None);
         }
+        advance_position(&mut self.position, 1, self.limits.max_file_bytes)?;
+        Ok(Some(byte[0]))
     }
 
     fn read_byte(&mut self, what: &'static str) -> std::result::Result<u8, Fault> {
@@ -538,22 +475,17 @@ impl<R: Read> DemoReader<R> {
         let mut buf = [0u8; 8192];
         while remaining > 0 {
             let to_read = remaining.min(buf.len());
-            match self.reader.read(&mut buf[..to_read]) {
-                Ok(0) => {
-                    return Err(Fault::Truncated {
-                        what: "frame payload",
-                        needed: size as u64,
-                        available: out.len() as u64,
-                    });
-                }
-                Ok(n) => {
-                    out.extend_from_slice(&buf[..n]);
-                    remaining -= n;
-                    self.position = self.position.saturating_add(n as u64);
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(io_fault(err)),
+            let n = read_chunk(&mut self.reader, &mut buf[..to_read])?;
+            if n == 0 {
+                return Err(Fault::Truncated {
+                    what: "frame payload",
+                    needed: size as u64,
+                    available: out.len() as u64,
+                });
             }
+            out.extend_from_slice(&buf[..n]);
+            remaining -= n;
+            self.position = self.position.saturating_add(n as u64);
         }
         Ok(())
     }
@@ -682,32 +614,23 @@ impl<R: Read> Iterator for DemoReader<R> {
         }
         let offset = usize::try_from(self.position).unwrap_or(usize::MAX);
         let index = self.index;
-        let first_byte = match self.read_optional_byte() {
-            Ok(Some(byte)) => byte,
+        let result = match self.read_optional_byte() {
             Ok(None) => {
                 self.done = true;
                 return None;
             }
-            Err(fault) => {
-                self.done = true;
-                self.index += 1;
-                return Some(Err(Error::Frame {
-                    index,
-                    offset,
-                    fault,
-                }));
-            }
+            Ok(Some(first_byte)) => self.read_frame(first_byte),
+            Err(fault) => Err(fault),
         };
-        let frame = self.read_frame(first_byte).map_err(|fault| {
+        self.index += 1;
+        Some(result.map_err(|fault| {
             self.done = true;
             Error::Frame {
                 index,
                 offset,
                 fault,
             }
-        });
-        self.index += 1;
-        Some(frame)
+        }))
     }
 }
 
@@ -720,6 +643,31 @@ fn io_fault(err: io::Error) -> Fault {
     }
 }
 
+fn read_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::result::Result<usize, Fault> {
+    loop {
+        match reader.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(io_fault(err)),
+        }
+    }
+}
+
+fn advance_position(
+    position: &mut u64,
+    bytes: usize,
+    max_file_bytes: usize,
+) -> std::result::Result<(), Fault> {
+    *position = position.saturating_add(bytes as u64);
+    if *position > max_file_bytes as u64 {
+        return Err(Fault::FileTooLarge {
+            size: *position,
+            limit: max_file_bytes as u64,
+        });
+    }
+    Ok(())
+}
+
 fn read_exact_array<const N: usize, R: Read>(
     reader: &mut R,
     position: &mut u64,
@@ -729,27 +677,16 @@ fn read_exact_array<const N: usize, R: Read>(
     let mut buf = [0u8; N];
     let mut filled = 0;
     while filled < N {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => {
-                return Err(Fault::Truncated {
-                    what,
-                    needed: N as u64,
-                    available: filled as u64,
-                });
-            }
-            Ok(n) => {
-                filled += n;
-                *position = position.saturating_add(n as u64);
-                if *position > max_file_bytes as u64 {
-                    return Err(Fault::FileTooLarge {
-                        size: *position,
-                        limit: max_file_bytes as u64,
-                    });
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(io_fault(err)),
+        let n = read_chunk(reader, &mut buf[filled..])?;
+        if n == 0 {
+            return Err(Fault::Truncated {
+                what,
+                needed: N as u64,
+                available: filled as u64,
+            });
         }
+        filled += n;
+        advance_position(position, n, max_file_bytes)?;
     }
     Ok(buf)
 }

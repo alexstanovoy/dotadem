@@ -10,6 +10,7 @@ use crate::string_tables::StringTables;
 #[derive(Debug)]
 pub(super) struct Deferred {
     pub(super) tick: u32,
+    pub(super) has_server_tick: bool,
     pub(super) body: Body<'static>,
     pub(super) bytes: usize,
 }
@@ -102,7 +103,12 @@ impl<'a> Body<'a> {
 }
 
 impl Entities {
-    pub(super) fn defer(&mut self, body: Body<'_>, tick: u32) -> Result<(), EntityError> {
+    pub(super) fn defer(
+        &mut self,
+        body: Body<'_>,
+        tick: u32,
+        has_server_tick: bool,
+    ) -> Result<(), EntityError> {
         if self.deferred.len() >= self.limits.max_deferred_packets {
             return Err(EntityError::new(EntityFault::TooManyDeferred {
                 limit: self.limits.max_deferred_packets,
@@ -126,6 +132,7 @@ impl Entities {
             .ok_or_else(|| EntityError::new(EntityFault::TooManyDeferredBytes { limit }))?;
         self.deferred.push_back(Deferred {
             tick,
+            has_server_tick,
             body: body.into_owned(),
             bytes,
         });
@@ -151,6 +158,9 @@ impl Entities {
                     self.deferred_bytes += deferred.bytes;
                     self.deferred.insert(position, deferred);
                     return Err(error);
+                }
+                if deferred.has_server_tick {
+                    self.server_tick = deferred.tick;
                 }
             }
         }
@@ -221,7 +231,7 @@ mod tests {
         // 128 repeated assignments collapse to 1 exact-sized Box slice entry (<= 64 bytes).
         let repeated = packet_with_alternates(&vec![(0, 1); 128]);
         let body = Body::read(&PacketEntities::decode(&repeated).unwrap()).unwrap();
-        entities.defer(body, 0).unwrap();
+        entities.defer(body, 0, false).unwrap();
         let kept = &entities.deferred[0].body.alternate_baselines;
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0], (0, Some(1)));
@@ -231,7 +241,7 @@ mod tests {
         // 5 distinct entries exceed the remaining 64-byte deferred budget and fail.
         let distinct = packet_with_alternates(&[(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]);
         let body = Body::read(&PacketEntities::decode(&distinct).unwrap()).unwrap();
-        let err = entities.defer(body, 0).unwrap_err();
+        let err = entities.defer(body, 0, false).unwrap_err();
         assert!(matches!(
             *err.fault,
             EntityFault::TooManyDeferredBytes { limit: 64 }

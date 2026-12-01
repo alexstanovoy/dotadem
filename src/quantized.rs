@@ -84,21 +84,27 @@ fn effective_flags(mut flags: u8, min: f32, max: f32) -> u8 {
 /// The factor that maps a range onto the numbers of `bits` bits, lowered a little when the range is
 /// too fine for single precision to keep the top number inside.
 fn range_multiplier(bits: u32, range: f32) -> Option<f32> {
+    if !range.is_finite() {
+        return None;
+    }
     let high: i64 = (1 << bits) - 1;
     let overflows = |multiplier: f32| {
         let scaled = multiplier * range;
-        scaled as i64 > high || f64::from(scaled) > high as f64
+        !scaled.is_finite() || scaled as i64 > high || f64::from(scaled) > high as f64
     };
     let mut multiplier = if f64::from(range.abs()) <= 0.001 {
         high as f32
     } else {
         high as f32 / range
     };
+    if !multiplier.is_finite() {
+        return None;
+    }
     if overflows(multiplier) {
         let lowered = [0.9999f32, 0.99, 0.9, 0.8, 0.7]
             .into_iter()
             .map(|factor| (high as f32 / range) * factor)
-            .find(|&candidate| !overflows(candidate))?;
+            .find(|&candidate| candidate.is_finite() && !overflows(candidate))?;
         multiplier = lowered;
     }
     Some(multiplier)
@@ -148,6 +154,9 @@ impl Quantized {
             max = min + float_range - step(float_range, bits);
         }
 
+        if !min.is_finite() || !max.is_finite() || !(max - min).is_finite() {
+            return Err(DecoderError::QuantizedRange { bits, min, max });
+        }
         let range_factor = range_multiplier(bits, max - min)
             .ok_or(DecoderError::QuantizedRange { bits, min, max })?;
         if range_factor == 0.0 {

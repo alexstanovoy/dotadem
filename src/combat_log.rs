@@ -191,6 +191,8 @@ impl<'a> Iterator for CombatLogEntries<'a> {
     }
 }
 
+impl std::iter::FusedIterator for CombatLogEntries<'_> {}
+
 /// Returns `true` if `kind` is one of the three Dota 2 combat log user-message kinds
 /// (`DOTA_UM_CombatLogDataHLTV`, `DOTA_UM_CombatLogBulkData`, or `DOTA_UM_CombatLogData`).
 #[must_use]
@@ -474,3 +476,5 @@ impl<'a> Iterator for BufferedCombatLogEntries<'a> {
         }
     }
 }
+
+impl std::iter::FusedIterator for BufferedCombatLogEntries<'_> {}

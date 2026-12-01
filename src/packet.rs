@@ -175,3 +175,5 @@ impl<'a> Iterator for PacketMessages<'a> {
         }
     }
 }
+
+impl std::iter::FusedIterator for PacketMessages<'_> {}

@@ -577,6 +577,7 @@ enum Op {
     },
     Recreate {
         target: Target,
+        spawn_group_handle: u32,
         alternate_baseline: Option<(u64, usize)>,
         state: State,
         baseline_copy: Option<Arc<State>>,
@@ -847,10 +848,7 @@ impl Entities {
             if let Some(delta_from) = body.delta_from
                 && self.entities_tick.unwrap_or(0) < delta_from
             {
-                self.defer(body, tick)?;
-                if packet.server_tick.is_some() {
-                    self.server_tick = tick;
-                }
+                self.defer(body, tick, packet.server_tick.is_some())?;
                 self.clear_events();
                 return Ok(());
             }
@@ -1164,6 +1162,7 @@ impl Entities {
             let changed = self.stage_changed(changed_base, staged_changed, &diff)?;
             self.ops.push(Op::Recreate {
                 target,
+                spawn_group_handle,
                 alternate_baseline,
                 state,
                 baseline_copy,
@@ -1293,12 +1292,14 @@ impl Entities {
                 ),
                 Op::Recreate {
                     target,
+                    spawn_group_handle,
                     alternate_baseline,
                     state,
                     baseline_copy,
                     changed,
                 } => self.commit_recreate(
                     target,
+                    spawn_group_handle,
                     alternate_baseline,
                     state,
                     baseline_copy,
@@ -1381,9 +1382,11 @@ impl Entities {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_recreate(
         &mut self,
         target: Target,
+        spawn_group_handle: u32,
         alternate_baseline: Option<(u64, usize)>,
         state: State,
         baseline_copy: Option<Arc<State>>,
@@ -1394,6 +1397,7 @@ impl Entities {
             return;
         };
         let was_active = std::mem::replace(&mut entity.active, true);
+        entity.spawn_group_handle = spawn_group_handle;
         entity.alternate_baseline = alternate_baseline;
         entity.state = state;
         if let Some(copy) = baseline_copy {

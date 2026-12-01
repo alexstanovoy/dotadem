@@ -344,6 +344,16 @@ fn quantized_float_errors_and_truncation() {
         "a quantized float of 8 bits cannot represent the range NaN to 1"
     );
     assert!(Quantized::new(8, 0, 0.0, f32::NEG_INFINITY).is_err());
+    // Finite bounds whose span overflows single precision under rounding / integer-exact flags
+    // must be rejected instead of producing non-finite bounds or NaN multipliers.
+    assert!(matches!(
+        Quantized::new(8, 0x0A, -2.0e38, 2.0e38),
+        Err(DecoderError::QuantizedRange { .. })
+    ));
+    assert!(matches!(
+        Quantized::new(8, 0x01, -2.0e38, 2.0e38),
+        Err(DecoderError::QuantizedRange { .. })
+    ));
 
     let decoder = Decoder::Float(FloatDecoder::Quantized(quantized(8, 2, 0.0, 60.0)));
     assert_eq!(

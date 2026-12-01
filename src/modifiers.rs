@@ -194,9 +194,45 @@ impl<'a> ActiveModifiersTable<'a> {
             .filter_map(|(index, slot)| Some((index, (*slot)?)))
     }
 
+    /// Rebuilds live modifier state from the current `"ActiveModifiers"` string table, clearing
+    /// any slots no longer present (for example after seeking with
+    /// [`StringTables::replace_snapshot`]). Atomic on error: if the table exceeds slot capacity
+    /// or any non-empty entry is malformed, existing slots are left unchanged.
+    ///
+    /// # Errors
+    ///
+    /// When `"ActiveModifiers"` has more entries than the supplied storage or an entry's payload
+    /// is malformed.
+    pub fn sync(&mut self, tables: &StringTables) -> Result<(), ActiveModifiersError> {
+        let Some(table) = tables.by_name("ActiveModifiers") else {
+            self.clear();
+            return Ok(());
+        };
+        let capacity = self.slots.len();
+        if table.len() > capacity {
+            return Err(ActiveModifiersError::Capacity {
+                index: capacity,
+                capacity,
+            });
+        }
+        // Validate all non-empty entries before mutating slots so sync is atomic on error without
+        // heap allocation.
+        for entry in table.entries() {
+            if let Some(value) = entry.value.filter(|bytes| !bytes.is_empty()) {
+                let _ = ModifierEntry::decode(value)?;
+            }
+        }
+        self.clear();
+        for index in 0..table.len() {
+            let _ = self.observe(table, index)?;
+        }
+        Ok(())
+    }
+
     /// Applies a string-table callback and gives the decoded entry when it has a value.
-    /// A removal empties the slot even if its serial number differs from the last observed
-    /// instance. The server can reuse a slot and remove the new modifier between writes.
+    /// A removal or empty payload clears the slot even if its serial number differs from the last
+    /// observed instance. The server can reuse a slot and remove the new modifier between writes,
+    /// and [`StringTables::replace_snapshot`] represents absent snapshot data as an empty slice.
     /// Unknown entry types and active writes with incomplete identity leave the slot alone.
     ///
     /// # Errors
@@ -218,7 +254,7 @@ impl<'a> ActiveModifiersTable<'a> {
             .slots
             .get_mut(index)
             .ok_or(ActiveModifiersError::Capacity { index, capacity })?;
-        let Some(value) = write.value else {
+        let Some(value) = write.value.filter(|bytes| !bytes.is_empty()) else {
             *slot = None;
             return Ok(None);
         };

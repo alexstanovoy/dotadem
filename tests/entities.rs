@@ -1087,3 +1087,65 @@ fn entity_zigzag_and_vector_accessors_read_values() {
     assert_eq!(ent.vector2(&fp(&[1])), Some([1.5, -2.5]));
     assert_eq!(ent.vector4(&fp(&[2])), Some([1.0, 2.0, 3.0, 4.0]));
 }
+
+#[test]
+fn recreating_an_entity_updates_its_spawn_group_handle() {
+    let mut world = world();
+    let mut first_pkt = packet();
+    first_pkt.spawn_group = 11;
+    apply(
+        &mut world,
+        &first_pkt.bytes(&[(0, thing(1, &[(HEALTH, Signed(10))]))], &[]),
+    )
+    .unwrap();
+    assert_eq!(world.entities.get(0).unwrap().spawn_group_handle(), 11);
+
+    let mut second_pkt = packet();
+    second_pkt.spawn_group = 42;
+    apply(
+        &mut world,
+        &second_pkt.bytes(&[(0, thing(1, &[(HEALTH, Signed(20))]))], &[]),
+    )
+    .unwrap();
+    let ent = world.entities.get(0).unwrap();
+    assert_eq!(ent.serial(), 1);
+    assert_eq!(ent.i32(&fp(HEALTH)), Some(20));
+    assert_eq!(ent.spawn_group_handle(), 42);
+}
+
+#[test]
+fn deferred_packet_does_not_advance_server_tick_until_drained() {
+    let mut world = world();
+    let mut base = packet();
+    base.server_tick = Some(100);
+    apply(
+        &mut world,
+        &base.bytes(&[(0, thing(1, &[(HEALTH, Signed(10))]))], &[]),
+    )
+    .unwrap();
+    assert_eq!(world.entities.server_tick(), 100);
+
+    // Future delta (delta_from=101, server_tick=102) is deferred and must not mutate server_tick.
+    let mut future = delta_packet();
+    future.delta_from = Some(101);
+    future.server_tick = Some(102);
+    apply(
+        &mut world,
+        &future.bytes(&[(0, update(&[(HEALTH, Signed(30))]))], &[]),
+    )
+    .unwrap();
+    assert_eq!(world.entities.server_tick(), 100);
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(10));
+
+    // Applying tick 101 drains the deferred tick 102 packet and advances server_tick to 102.
+    let mut middle = delta_packet();
+    middle.delta_from = Some(100);
+    middle.server_tick = Some(101);
+    apply(
+        &mut world,
+        &middle.bytes(&[(0, update(&[(HEALTH, Signed(20))]))], &[]),
+    )
+    .unwrap();
+    assert_eq!(world.entities.server_tick(), 102);
+    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(30));
+}

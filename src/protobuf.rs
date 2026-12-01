@@ -178,6 +178,8 @@ impl<'a> Iterator for Fields<'a> {
     }
 }
 
+impl std::iter::FusedIterator for Fields<'_> {}
+
 /// The value of the length-delimited field `number` of `message` (the last one, as protobuf
 /// has it when a field is repeated), or `None` when it has none; every other field is skipped.
 ///

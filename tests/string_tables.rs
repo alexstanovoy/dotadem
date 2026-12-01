@@ -1310,3 +1310,93 @@ fn string_table_name_and_modifier_entry_helpers_resolve_entries() {
         vec![1.5]
     );
 }
+
+#[test]
+fn active_modifiers_empty_slice_clears_slot_and_sync_handles_shrinking_snapshots() {
+    use dotadem::kinds::modifier_entries::ACTIVE;
+    use dotadem::modifiers::{ActiveModifiersError, ActiveModifiersTable};
+
+    let mut tables = StringTables::default();
+    let mut slots = [None; 3];
+    let mut live = ActiveModifiersTable::new(&mut slots);
+    let m0 = modifier_write(ACTIVE as u64, 100, 1, 10);
+    let m1 = modifier_write(ACTIVE as u64, 200, 2, 20);
+    let m2 = modifier_write(ACTIVE as u64, 300, 3, 30);
+    create(
+        &mut tables,
+        "ActiveModifiers",
+        &[entry("0", &m0), entry("1", &m1), entry("2", &m2)],
+        Packing::default(),
+    )
+    .unwrap();
+    live.sync(&tables).unwrap();
+    assert_eq!(live.iter().count(), 3);
+
+    // A snapshot with fewer entries AND an absent data field (stored as empty slice `Some(&[])`)
+    // clears slot 0 (empty slice) and slot 2 (removed by shrink) while keeping slot 1.
+    let shrink = string_table_snapshot(&[(
+        "ActiveModifiers",
+        vec![snapshot_item("0", None), snapshot_item("1", Some(&m1))],
+    )]);
+    let snap = StringTablesSnapshot::decode(&shrink).unwrap();
+    tables.replace_snapshot(&snap, |_, _| {}).unwrap();
+    live.sync(&tables).unwrap();
+    assert!(live.get(0).is_none());
+    assert_eq!(live.get(1).unwrap().key.serial_num, 20);
+    assert!(live.get(2).is_none());
+
+    // Direct observe on a slot carrying Some(&[]) also clears the slot.
+    let m0_again = modifier_write(ACTIVE as u64, 100, 1, 11);
+    let restored = string_table_snapshot(&[(
+        "ActiveModifiers",
+        vec![
+            snapshot_item("0", Some(&m0_again)),
+            snapshot_item("1", Some(&m1)),
+        ],
+    )]);
+    tables
+        .replace_snapshot(&StringTablesSnapshot::decode(&restored).unwrap(), |t, i| {
+            live.observe(t, i).unwrap();
+        })
+        .unwrap();
+    assert_eq!(live.get(0).unwrap().key.serial_num, 11);
+    tables
+        .replace_snapshot(&snap, |t, i| {
+            assert!(live.observe(t, i).unwrap().is_none() || i == 1);
+        })
+        .unwrap();
+    assert!(live.get(0).is_none());
+
+    // Sync is atomic on decode error and capacity overflow.
+    let bad =
+        string_table_snapshot(&[("ActiveModifiers", vec![snapshot_item("0", Some(&[0x08]))])]);
+    tables
+        .replace_snapshot(&StringTablesSnapshot::decode(&bad).unwrap(), |_, _| {})
+        .unwrap();
+    assert!(matches!(
+        live.sync(&tables),
+        Err(ActiveModifiersError::Decode(_))
+    ));
+    assert_eq!(live.get(1).unwrap().key.serial_num, 20);
+
+    let too_many = string_table_snapshot(&[(
+        "ActiveModifiers",
+        vec![
+            snapshot_item("0", Some(&m0)),
+            snapshot_item("1", Some(&m1)),
+            snapshot_item("2", Some(&m2)),
+            snapshot_item("3", Some(&m0)),
+        ],
+    )]);
+    tables
+        .replace_snapshot(&StringTablesSnapshot::decode(&too_many).unwrap(), |_, _| {})
+        .unwrap();
+    assert!(matches!(
+        live.sync(&tables),
+        Err(ActiveModifiersError::Capacity {
+            index: 3,
+            capacity: 3
+        })
+    ));
+    assert_eq!(live.get(1).unwrap().key.serial_num, 20);
+}

@@ -95,6 +95,7 @@ impl Iterator for TickEnds {
 }
 
 impl ExactSizeIterator for TickEnds {}
+impl std::iter::FusedIterator for TickEnds {}
 
 /// A frame's place in the counting.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -199,6 +199,26 @@ fn a_malformed_element_is_reported_when_reached_and_ends_the_iteration() {
         classes.next().unwrap().unwrap_err().to_string(),
         "CDemoClassInfo.class_t at byte 0: varint field needs 1 bytes but only 0 are left"
     );
+    assert!(classes.next().is_none());
+    assert!(classes.next().is_none());
+}
+
+#[test]
+fn repeated_scalars_end_after_first_error_and_are_fused() {
+    let bytes = message(&[
+        field_bytes(3, b"first"),
+        field_varint(3, 99),
+        field_bytes(3, b"never reached"),
+    ]);
+    let groups = demo::SpawnGroups::decode(&bytes).unwrap();
+    let mut msgs = groups.msgs();
+    assert_eq!(msgs.next().unwrap().unwrap(), b"first");
+    assert_eq!(
+        msgs.next().unwrap().unwrap_err().to_string(),
+        "CDemoSpawnGroups at byte 7: field 3 has wire type 0, expected 2"
+    );
+    assert!(msgs.next().is_none());
+    assert!(msgs.next().is_none());
 }
 
 #[test]

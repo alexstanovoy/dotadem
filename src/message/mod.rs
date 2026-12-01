@@ -14,6 +14,7 @@ pub mod net;
 pub mod particles;
 pub mod sound;
 
+use std::iter::FusedIterator;
 use std::marker::PhantomData;
 
 use crate::bytes::Cursor;
@@ -124,6 +125,18 @@ impl FieldValue<'_> for f32 {
     }
 }
 
+impl FieldValue<'_> for f64 {
+    const PROTO_TYPE: &'static str = "double";
+    const WIRE_TYPE: u8 = protobuf::FIXED64;
+
+    fn from_value(field: u32, value: Value<'_>) -> Result<Self, Fault> {
+        match value {
+            Value::Fixed64(bits) => Ok(f64::from_bits(bits)),
+            other => Err(wrong_wire_type(field, other, Self::WIRE_TYPE)),
+        }
+    }
+}
+
 impl<'a> FieldValue<'a> for &'a [u8] {
     const PROTO_TYPE: &'static str = "bytes";
     const WIRE_TYPE: u8 = protobuf::LENGTH_DELIMITED;
@@ -151,6 +164,7 @@ impl<'a> FieldValue<'a> for &'a str {
 
 macro_rules! fixed_value {
     ($name:ident, $type:ty, $wire:ident, $variant:ident, $proto:literal) => {
+        #[derive(Clone, Copy, Debug)]
         pub(crate) struct $name($type);
 
         impl From<$name> for $type {
@@ -176,6 +190,7 @@ macro_rules! fixed_value {
 fixed_value!(Fixed32, u32, FIXED32, Fixed32, "fixed32");
 fixed_value!(Fixed64, u64, FIXED64, Fixed64, "fixed64");
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Sfixed32(i32);
 
 impl From<Sfixed32> for i32 {
@@ -196,6 +211,7 @@ impl FieldValue<'_> for Sfixed32 {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Sint32(i32);
 
 impl From<Sint32> for i32 {
@@ -214,6 +230,7 @@ impl FieldValue<'_> for Sint32 {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct StringBytes<'a>(&'a [u8]);
 
 impl<'a> From<StringBytes<'a>> for &'a [u8] {
@@ -277,6 +294,7 @@ impl<'a> Occurrences<'a> {
 #[derive(Clone, Debug)]
 pub struct Repeated<'a, T> {
     occurrences: Occurrences<'a>,
+    failed: bool,
     marker: PhantomData<fn() -> T>,
 }
 
@@ -284,6 +302,7 @@ impl<'a, T> Repeated<'a, T> {
     pub(crate) fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
         Self {
             occurrences: Occurrences::new(message, raw, number),
+            failed: false,
             marker: PhantomData,
         }
     }
@@ -302,13 +321,20 @@ impl<'a, T: FieldValue<'a>> Iterator for Repeated<'a, T> {
     type Item = Result<T, MessageError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
         let name = self.occurrences.message;
         let number = self.occurrences.number;
-        Some(self.occurrences.next()?.and_then(|(offset, value)| {
+        let value = self.occurrences.next()?.and_then(|(offset, value)| {
             T::from_value(number, value).map_err(|fault| MessageError::new(name, offset, fault))
-        }))
+        });
+        self.failed = value.is_err();
+        Some(value)
     }
 }
+
+impl<'a, T: FieldValue<'a>> FusedIterator for Repeated<'a, T> {}
 
 /// The values of a repeated varint field in wire order, accepting packed and unpacked
 /// occurrences in the same message. Ends after the first error.
@@ -373,11 +399,14 @@ impl<'a, T: FieldValue<'a>> Iterator for PackedVarints<'a, T> {
     }
 }
 
+impl<'a, T: FieldValue<'a>> FusedIterator for PackedVarints<'a, T> {}
+
 /// The nested messages of a repeated field, in order, each decoded when it is reached. Ends
 /// after the first error.
 #[derive(Clone, Debug)]
 pub struct Submessages<'a, T> {
     occurrences: Occurrences<'a>,
+    failed: bool,
     marker: PhantomData<fn() -> T>,
 }
 
@@ -385,6 +414,7 @@ impl<'a, T> Submessages<'a, T> {
     pub(crate) fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
         Self {
             occurrences: Occurrences::new(message, raw, number),
+            failed: false,
             marker: PhantomData,
         }
     }
@@ -403,15 +433,22 @@ impl<'a, T: Decode<'a>> Iterator for Submessages<'a, T> {
     type Item = Result<T, MessageError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
         let name = self.occurrences.message;
         let number = self.occurrences.number;
-        Some(self.occurrences.next()?.and_then(|(offset, value)| {
+        let value = self.occurrences.next()?.and_then(|(offset, value)| {
             let bytes = <&[u8]>::from_value(number, value)
                 .map_err(|fault| MessageError::new(name, offset, fault))?;
             T::decode(bytes)
-        }))
+        });
+        self.failed = value.is_err();
+        Some(value)
     }
 }
+
+impl<'a, T: Decode<'a>> FusedIterator for Submessages<'a, T> {}
 
 /// The decoded payload of a frame.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -73,11 +73,48 @@ All notable changes to this crate are documented here. The format follows
   `NevermoreRequiem`, `GlobalLight*`, `BotChat`).
 - Additive API helpers: `Entity::zigzag_i32`, `Entity::vector2`, `Entity::vector4`,
   `Value::as_vector2`, `Value::as_vector4`, `Value::as_pointer`, `Table::key_str`,
-  `StringTables::{key_str, entity_name, unit_name, modifier_name, cooldown_name}`,
+  `StringTables::{key_str, entity_name, unit_name, modifier_name, cooldown_name, player_info, player_infos, econ_item, econ_items, query_port}`,
   `ModifierEntry::{key, name, name_str, parent_handle, caster_handle, ability_handle}`,
-  `ModifierInstance::name_str`, crate-root modifier re-exports, and `FusedIterator` for `Frames`.
+  `ModifierInstance::name_str`, `ActiveModifiersTable::sync`, crate-root modifier re-exports,
+  and `FusedIterator` for `Frames`, `PacketMessages`, `Fields`, `Repeated`, `PackedVarints`,
+  `PackedSint32`, `PackedFloats`, `Submessages`, `CombatLogEntries`, `BufferedCombatLogEntries`,
+  and `TickEnds`.
+- Complete protobuf coverage for remaining Source 2 and Dota 2 messages: all remaining `demo.proto`
+  frames (`ConsoleCmd`, `CustomData`, `CustomDataCallbacks`, `UserCmd`, `SaveGame`,
+  `AnimationData`, `AnimationHeader`, `CGameInfo.cs`), remaining `NET_Messages` (`Nop`,
+  `SplitScreenUser`, `StringCmd`, `DebugOverlay`, `PlayerInfo`, `Rgba`, `Transform`), remaining
+  `SVC_Messages` (`FlattenedSerializer`, `Print`, `Sounds`, `SetView`, `CmdKeyValues`, `BspDecal`,
+  `SplitScreen`, `Prefetch`, `Menu`, `GetCvarValue`, `StopSound`, `PeerList`, `PacketReliable`,
+  `ServerSteamId`, `FullFrameSplit`, `RconServerDetails`, `BroadcastCommand`,
+  `HltvFixupOperatorStatus`, `UserCommands`, `NextMsgPredicted`, `EncryptedData`, and
+  `PacketEntities::cmd_recv_status`), remaining `EBaseGameEvents`, all 23 `ETEProtobufIds`
+  temporary entities (`message::te`), all remaining `EBaseUserMessages` and `EBaseEntityMessages`
+  (`message::user`), all remaining `CUserMsg_ParticleManager` submessages, all remaining
+  `EDotaUserMessages` (including `WorldLine`, `RollDiceResult`, `FlipCoinResult`, Arcana
+  progress/combo/summary messages, `InnatePing`, `MonsterHunter*`, and `CombatAnalyzerStats`),
+  post-match `DOTA_UM_MatchMetadata` (`CDOTAMatchMetadataFile`), `DOTA_UM_MatchDetails`
+  (`CMsgDOTAMatch`), and `CSOEconItem` (`message::match_data`), plus build-6997 enum additions
+  (`CHAT_MESSAGE_HORN_OF_BATTLE_USED = 128`, `UM_EntitySpawnGroupChanged = 171`,
+  `GE_MoveWorldDecalsEvent = 215`, `GAME_PARTICLE_MANAGER_EVENT_SET_CONTROL_POINT_CLIENT_SNAPSHOT = 42`).
+- Embedded binary payload decoders and random-access/streaming helpers:
+  `SpawnGroups::messages`, `Recovery::messages`, `NonTransmittedEntities::headers`,
+  `name_hash::string_token` (`CUtlStringToken` MurmurHash2), `sound::PackedParams` and
+  `SoundEventStart::{params, position}`, bounded Valve Binary KeyValues (`vbkv::VbkvReader`)
+  wired onto `GameSessionConfiguration`, `CmdKeyValues`, and `Menu`, plus `Demo::{frame_at, file_info_frame, secondary_frame}` and `DemoReader::{position, frame_index, seek_to_offset}` with reusable compressed-frame scratch buffering.
 
 ### Fixed
+
+- Stop `Repeated::next` and `Submessages::next` permanently after the first element error (matching
+  their documented contract and `PackedVarints`).
+- Reject finite `(min, max)` bounds in `Quantized::new` whose adjusted span overflows single
+  precision (which previously allowed `+inf` bounds and `NaN` range multipliers under combined
+  rounding and integer-exact flags).
+- Preserve and update `Entity::spawn_group_handle` when recreating an existing entity with the same
+  class and serial.
+- Avoid advancing `Entities::server_tick` when a future-tick delta packet is deferred; advance it
+  when the deferred packet is drained and committed.
+- Treat empty byte slices (`Some(&[])`, as emitted by `StringTables::replace_snapshot` for absent
+  snapshot data) as clearing the slot in `ActiveModifiersTable::observe`.
 
 - Honor `ProtoFlattenedSerializerField_t.var_serializer_sym` (`minusone`,
   `simulationTimeSerializer`, `funcRotatingSimulationTimeSerializer`, `animTimeSerializer`) so

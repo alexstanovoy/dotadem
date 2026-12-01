@@ -8,18 +8,20 @@ dependencies besides an error-derive macro, no `unsafe`, fuzzed against hostile 
 
 | Layer | API |
 |---|---|
-| File header: the `PBDEMS2\0` magic and two offsets | [`Demo::parse`], [`Header`] |
-| Frames: command, tick, size, payload; Snappy-compressed payloads are decompressed | [`Demo::frames`], [`Frame`], [`FrameKind`] |
-| Net messages in the bit stream of a packet frame: type id and payload | [`packet_messages`], [`full_packet_messages`], [`NetMessage`] |
-| The protobuf message in a frame or a net message | [`Frame::decode`], [`NetMessage::decode`], [`DemoMessage`], [`Message`], the decoders in [`message`] |
-| String tables: creation, updates, clearing and snapshots applied in order, entries by index, key or class id | [`StringTables`], [`string_tables`] |
+| File header: the `PBDEMS2\0` magic and two offsets | [`Demo::parse`], [`DemoReader::new`], [`Header`] |
+| Frames: command, tick, size, payload; Snappy-compressed payloads are decompressed (in-memory or streaming, with offset random access and seeking) | [`Demo::frames`], [`Demo::frame_at`], [`DemoReader`], [`Frame`], [`FrameKind`] |
+| Net messages in the bit stream of a packet, spawn-groups, or recovery frame | [`packet_messages`], [`full_packet_messages`], [`NetMessage`], [`message::demo::SpawnGroups::messages`], [`message::demo::Recovery::messages`] |
+| Protobuf messages in frames and packets: all Source 2 demo frames, `NET_*`, `SVC_*`, `GE_*`, `TE_*`, `UM_*`, `EM_*`, particle manager submessages, sound events, Dota 2 user messages, `MatchMetadata`, and `MatchDetails` | [`Frame::decode`], [`NetMessage::decode`], [`DemoMessage`], [`Message`], [`message`] |
+| Embedded binary payloads: non-transmitted entity headers, packed sound parameters, Valve Binary KeyValues (`VBKV`), Source 2 string-token & resource hashes | [`message::net::NonTransmittedEntities::headers`], [`message::sound::PackedParams`], [`vbkv::VbkvReader`], [`string_token`], [`soundevent_hash`], [`resource_id`] |
+| String tables: creation, updates, clearing, snapshots, and typed helpers (`userinfo`, `EconItems`, `server_query_info`, `ModifierNames`, `EntityNames`, ...) | [`StringTables`], [`string_tables`] |
+| Live Dota 2 modifiers: `"ActiveModifiers"` tracking and snapshot synchronization | [`modifiers`], [`ActiveModifiersTable`], [`ModifierEntry`] |
 | Entity layout: the flattened serializers resolved into classes, fields and a decoder per field; fields by path or by dotted name | [`Serializers`], [`Classes`], [`serializers`] |
 | Field paths of an entity update: the 40 ops and their Huffman code | [`read_field_paths`], [`FieldPath`], [`FieldOp`] |
-| Entities: the packets applied in order, each entity's values by path or by dotted name, and the events of every packet | [`Entities`], [`Entity`], [`entities`], [`TickClock`] |
+| Entities: the packets applied in order (or replaced from `DEM_FullPacket` snapshots), values by path or dotted name, and packet events | [`Entities`], [`Entity`], [`entities`], [`TickClock`] |
 | Field values: integers and varints, booleans, strings, floats (unscaled, quantized, coordinates), vectors, angles, handles, pointers | [`Decoder`], [`decode_field`], [`Value`] |
 | Dota 2 combat log: `CMsgDOTACombatLogEntry`, `CDOTAUserMsg_CombatLogBulkData`, all delivery paths (`HLTV`, `BulkData`, legacy) and `"CombatLogNames"` string-table resolution | [`combat_log`], [`CombatLogEntry`], [`CombatLogBulkData`], [`CombatLogKind`], [`CombatLogNames`] |
 | Typed Source 2 game events: `GameEventList` descriptor registry and typed key-value lookups for `GameEvent` | [`game_events`], [`GameEvents`], [`DecodedGameEvent`], [`GameEventValue`] |
-| Message kinds (`EDemoCommands`, `NET_Messages`, `SVC_Messages`, `DOTA_COMBATLOG_TYPES`, the user-message and game-event enumerations) | [`kinds`] |
+| Message kinds (`EDemoCommands`, `NET_Messages`, `SVC_Messages`, `DOTA_COMBATLOG_TYPES`, the user-message, temporary-entity, and game-event enumerations) | [`kinds`] |
 | Building blocks | [`snappy::decompress`], [`bits::BitReader`], [`protobuf::Fields`] |
 
 A frame's payload and a net message's payload are protobuf messages. The decoders of
@@ -67,19 +69,19 @@ for frame in demo.frames() {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The caller reads the file (and decompresses it, when it was stored compressed): the crate works
-on byte slices and does no I/O. Payloads of uncompressed frames are borrowed from the slice,
-decompressed ones are owned. A net message is borrowed when it starts on a byte boundary and
-copied otherwise, as the bit stream does not align messages.
+[`Demo`] reads from a borrowed byte slice (`&[u8]`) with zero I/O, while [`DemoReader`] streams
+frames from any [`std::io::Read`] (and supports offset seeking for `Read + Seek`) with
+`O(max_decompressed_bytes)` peak memory. Payloads of uncompressed frames read via [`Demo`] are
+borrowed from the slice; decompressed ones are owned. A net message is borrowed when it starts on a
+byte boundary and copied otherwise, as the bit stream does not align messages.
 
 ## Protocol definitions
 
-The message definitions come from Valve's protobuf files as collected by the community
-repository [SteamTracking/Protobufs](https://github.com/SteamTracking/Protobufs) (Unlicense). The
-files the crate reads from are copied unchanged into `proto/`; `proto/SOURCE.md` pins the commit
-and lists them. The crate does not compile them: a test parses their text and checks every
-field number, field type and enumeration value the decoders use, so a definition that changes
-upstream fails by name when the files are updated.
+The message definitions come from Valve's protobuf files (from
+[SteamTracking/Protobufs](https://github.com/SteamTracking/Protobufs) and Dota 2 build 6997
+protobuf descriptors; see `proto/SOURCE.md` for per-file provenance). The crate does not compile
+them: a test parses their text and checks every field number, field type and enumeration value the
+decoders use, so a definition that changes upstream fails by name when the files are updated.
 
 The `dump` example prints what the crate reads from a file, one line per item: the messages
 (`cargo run --release --example dump -- messages match.dem`), the string tables, the entity

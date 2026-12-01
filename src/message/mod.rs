@@ -5,7 +5,7 @@
 //! in `proto/`; see [`definitions`](crate::definitions).
 //!
 //! Every loop of a decoder walks the bytes of the message it was given (frame and net message
-//! sizes are bounded by [`Limits`](crate::Limits) before a decoder sees them), nested messages are
+//! sizes are bounded by [`Limits`] before a decoder sees them), nested messages are
 //! a fixed number of levels deep by their types, and no decoder allocates.
 
 pub mod demo;

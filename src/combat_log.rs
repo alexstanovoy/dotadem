@@ -22,7 +22,7 @@
 //!
 //! Buffer each packet's combat log messages in a [`CombatLogBuffer`] while applying all string
 //! table messages in that packet, then resolve [`CombatLogBuffer::entries`] against
-//! [`CombatLogNames::new(&tables)`] once the packet finishes.
+//! [`CombatLogNames::new`] once the packet finishes.
 
 use std::fmt;
 

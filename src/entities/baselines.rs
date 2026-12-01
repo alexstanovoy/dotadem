@@ -41,7 +41,8 @@ impl Entities {
         let over = |over: OverBudget| EntityError::new(over.into());
         if body.is_delta
             && alternate.is_none()
-            && let Some(kept) = &self.entity_baselines[index as usize][body.baseline]
+            && let Some((kept_class, kept)) = &self.entity_baselines[index as usize][body.baseline]
+            && *kept_class == class_id
         {
             return kept.try_clone().map_err(over);
         }

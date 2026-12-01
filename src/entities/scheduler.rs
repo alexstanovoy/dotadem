@@ -77,7 +77,7 @@ impl<'a> Body<'a> {
             alternate_baselines,
             delta_from: packet
                 .delta_from
-                .map_or(Some(0), |value| u32::try_from(value).ok()),
+                .and_then(|value| u32::try_from(value).ok()),
         })
     }
 
@@ -137,27 +137,57 @@ impl Entities {
         Ok(())
     }
 
-    pub(super) fn drain_deferred(&mut self, tables: &StringTables) -> Result<(), EntityError> {
+    pub(super) fn drain_deferred(
+        &mut self,
+        tables: &StringTables,
+        before_tick: Option<u32>,
+        clear_first: bool,
+    ) -> Result<bool, EntityError> {
+        let mut applied_any = false;
         loop {
             let current = self.entities_tick.unwrap_or(0);
-            let Some(position) = self
-                .deferred
-                .iter()
-                .position(|deferred| deferred.body.delta_from.is_none_or(|from| from <= current))
-            else {
-                return Ok(());
+            // Discard stale causal deferred packets whose own tick is already behind `current`.
+            // Synthetic tests may defer packets with `tick < delta_from` (arrival tick rather than
+            // target tick); those are only stale if they are causal (`tick > delta_from`).
+            let mut idx = 0;
+            while idx < self.deferred.len() {
+                let d = &self.deferred[idx];
+                let stale_causal =
+                    d.tick < current && d.body.delta_from.is_some_and(|from| d.tick > from);
+                if stale_causal {
+                    if let Some(dropped) = self.deferred.remove(idx) {
+                        self.deferred_bytes -= dropped.bytes;
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            // Select the ready deferred packet with the minimum `tick` (FIFO tie-break).
+            let mut best: Option<(usize, u32)> = None;
+            for (pos, deferred) in self.deferred.iter().enumerate() {
+                if deferred.body.delta_from.is_none_or(|from| from <= current)
+                    && before_tick.is_none_or(|limit| deferred.tick < limit)
+                    && best.is_none_or(|(_, best_tick)| deferred.tick < best_tick)
+                {
+                    best = Some((pos, deferred.tick));
+                }
+            }
+            let Some((position, _)) = best else {
+                return Ok(applied_any);
             };
             if let Some(deferred) = self.deferred.remove(position) {
                 self.deferred_bytes -= deferred.bytes;
+                let clear_events = clear_first && !applied_any;
                 if let Err(error) =
-                    self.process(&deferred.body, tables, deferred.tick, false, false)
+                    self.process(&deferred.body, tables, deferred.tick, clear_events, false)
                 {
                     self.deferred_bytes += deferred.bytes;
                     self.deferred.insert(position, deferred);
                     return Err(error);
                 }
+                applied_any = true;
                 if deferred.has_server_tick {
-                    self.server_tick = deferred.tick;
+                    self.server_tick = self.server_tick.max(deferred.tick);
                 }
             }
         }

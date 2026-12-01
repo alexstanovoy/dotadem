@@ -236,18 +236,25 @@ impl<'a> BitReader<'a> {
         ))
     }
 
-    /// Reads bytes up to a zero byte or until `limit` bytes are read, appending them to `out`
-    /// (the zero is consumed and not stored). Returns whether the zero was found.
+    /// Reads up to `limit` payload bytes up to a terminating zero byte, appending the payload
+    /// bytes to `out` (the zero is consumed and not stored). Returns whether the zero was found
+    /// within `limit` payload bytes.
     ///
     /// # Errors
     ///
-    /// When the stream ends before the zero byte or the `limit`th byte.
+    /// When the stream ends before the zero byte or before checking the byte following the
+    /// `limit`th payload byte.
     pub fn read_terminated(&mut self, out: &mut Vec<u8>, limit: usize) -> Result<bool, Fault> {
         for _ in 0..limit {
             match self.read_bits(8)? as u8 {
                 0 => return Ok(true),
                 byte => out.push(byte),
             }
+        }
+        self.check("bits", 8)?;
+        if self.peek_bits(8) == 0 {
+            let _ = self.read_bits(8)?;
+            return Ok(true);
         }
         Ok(false)
     }

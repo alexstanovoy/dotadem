@@ -160,7 +160,7 @@ fn decode_bounded_value(
         .saturating_sub(ENTRY_BASE_BYTES)
         .min(MAX_BLOB_BYTES);
     decoder
-        .decode_with_limits(reader, blob_cap, false)
+        .decode_with_limits(reader, blob_cap, true)
         .map_err(|fault| match fault {
             Fault::BlobTooLarge { limit, .. } if limit < MAX_BLOB_BYTES as u64 => {
                 EntityFault::TooManyBytes {

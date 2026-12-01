@@ -907,3 +907,164 @@ fn packet_server_tick_deferred_tick_recreate_spawn_group_and_geom_accessors() {
     assert_eq!(ent.vector2(&fp(&[1])), Some([1.5, -2.5]));
     assert_eq!(ent.vector4(&fp(&[2])), Some([1.0, 2.0, 3.0, 4.0]));
 }
+
+#[test]
+fn d1_cross_class_slot_reuse_does_not_inherit_prior_entity_baseline() {
+    let mut w = world();
+    baseline_table(
+        &mut w,
+        &[
+            (THING, update_bytes(&[(HEALTH, Signed(10))])),
+            (STATS, update_bytes(&[(HEALTH, Signed(5))])),
+        ],
+    );
+    // Create CThing in slot 0 with update_baseline=true and fields CStats doesn't have (e.g. MANA, NAME).
+    let mut keep = w.packet();
+    keep.update_baseline = true;
+    w.apply(&keep.bytes(
+        &[(
+            0,
+            thing(
+                1,
+                &[
+                    (HEALTH, Signed(99)),
+                    (MANA, Float(77.0)),
+                    (NAME, Text("old")),
+                ],
+            ),
+        )],
+        &[],
+    ))
+    .unwrap();
+
+    // Direct slot reuse in delta packet referencing baseline=1 with DIFFERENT class CStats:
+    // Per Valve CL_CopyNewEntity (`baseline && baseline->m_pClientClass == pClass`), must use CStats's
+    // class baseline (field 0 = 5), NOT CThing's kept per-entity baseline (field 0 = 99, field 1 = 77.0, field 2 = "old").
+    let mut reuse = w.delta_packet(1);
+    reuse.baseline = 1;
+    w.set_tick(2);
+    w.apply(&reuse.bytes(&[(0, Entry::create(STATS, 2, &[]))], &[]))
+        .unwrap();
+    let e = w.entities.get(0).unwrap();
+    assert_eq!(e.class_id(), STATS);
+    assert_eq!(e.i32(&fp(&[0])), Some(5));
+    assert_eq!(e.get(&fp(&[1])), None);
+    assert_eq!(e.get(&fp(&[2])), None);
+}
+
+#[test]
+fn d2_deferred_min_tick_order_drops_stale_prevents_server_tick_rollback_and_omitted_delta_from_zero()
+ {
+    // (1) Stale causal deferred packet (tick=102, delta_from=101) must be discarded when a newer
+    // packet jumps straight to tick=104 (delta_from=100), and must NOT roll server_tick back to 102.
+    let mut stale_w = world();
+    let mut base = stale_w.packet();
+    base.server_tick = Some(100);
+    stale_w
+        .apply(&base.bytes(&[(0, thing(1, &[(HEALTH, Signed(10))]))], &[]))
+        .unwrap();
+
+    let mut p_stale = stale_w.delta_packet(101);
+    p_stale.server_tick = Some(102);
+    stale_w
+        .apply(&p_stale.bytes(&[(0, Entry::update(&[(HEALTH, Signed(20))]))], &[]))
+        .unwrap();
+
+    let mut p_jump = stale_w.delta_packet(100);
+    p_jump.server_tick = Some(104);
+    stale_w
+        .apply(&p_jump.bytes(&[(0, Entry::update(&[(HEALTH, Signed(40))]))], &[]))
+        .unwrap();
+    assert_eq!(stale_w.entities.server_tick(), 104);
+    assert_eq!(stale_w.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(40));
+
+    // (2) Out-of-order deferred packets (tick=103 queued BEFORE tick=102, both delta_from=101)
+    // must drain in ascending tick order (102 then 103), leaving tick=103's value and server_tick=103.
+    let mut order_w = world();
+    let mut base2 = order_w.packet();
+    base2.server_tick = Some(100);
+    order_w
+        .apply(&base2.bytes(&[(0, thing(1, &[(HEALTH, Signed(10))]))], &[]))
+        .unwrap();
+
+    let mut p103 = order_w.delta_packet(101);
+    p103.server_tick = Some(103);
+    order_w
+        .apply(&p103.bytes(&[(0, Entry::update(&[(HEALTH, Signed(30))]))], &[]))
+        .unwrap();
+
+    let mut p102 = order_w.delta_packet(101);
+    p102.server_tick = Some(102);
+    order_w
+        .apply(&p102.bytes(&[(0, Entry::update(&[(HEALTH, Signed(20))]))], &[]))
+        .unwrap();
+
+    let mut p101 = order_w.delta_packet(100);
+    p101.server_tick = Some(101);
+    order_w
+        .apply(&p101.bytes(&[(0, Entry::update(&[(HEALTH, Signed(15))]))], &[]))
+        .unwrap();
+    assert_eq!(order_w.entities.server_tick(), 103);
+    assert_eq!(order_w.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(30));
+
+    // (3) Delta packet at tick 0 with omitted delta_from must NOT falsely fail SelfReferentialDelta.
+    let mut zero_w = world();
+    zero_w.set_tick(0);
+    let data = encode_entity_data(
+        &[(0, thing(1, &[(HEALTH, Signed(7))]))],
+        &[],
+        ID_BITS,
+        7,
+        false,
+    );
+    let raw_delta_no_from = message(&[
+        field_i32(2, 1),
+        field_varint(3, 1), // legacy_is_delta = true, field 6 (delta_from) omitted
+        field_bytes(7, &data),
+        field_varint(12, 0), // server_tick = 0
+    ]);
+    zero_w.apply(&raw_delta_no_from).unwrap();
+    assert_eq!(zero_w.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(7));
+}
+
+#[test]
+fn d5_entity_unterminated_string_errors_instead_of_desyncing() {
+    let mut w = world();
+    // Craft an entity create with an unterminated >512-byte string field followed by another field.
+    let mut bw = BitWriter::default();
+    bw.ubitvar(0)
+        .bits(2, 2)
+        .bits(THING, ID_BITS)
+        .bits(1, SERIAL_BITS)
+        .varint32(0);
+    bw.write_paths(&[NAME]);
+    bw.bytes(&[b'x'; 520]).bits(0, 8);
+    let pkt = w.packet().bytes_of(1, bw.finish());
+    let err = w.apply(&pkt).unwrap_err();
+    assert!(
+        err.contains("not terminated within the 512 byte limit"),
+        "expected strict string error, got: {err}"
+    );
+}
+
+#[test]
+fn d6_alternate_baseline_announced_before_entity_creation_applies_to_later_create() {
+    let mut w = world();
+    baseline_table(
+        &mut w,
+        &[
+            (THING, update_bytes(&[(HEALTH, Signed(10))])),
+            (99, update_bytes(&[(HEALTH, Signed(777))])),
+        ],
+    );
+    // Packet 1 announces alternate_baseline for slot 3 while slot 3 is still empty.
+    let mut announce = w.packet();
+    announce.alternate_baselines = vec![(3, 1)];
+    w.apply(&announce.bytes(&[], &[])).unwrap();
+    assert!(w.entities.get(3).is_none());
+
+    // Packet 2 creates entity in slot 3 without repeating alternate_baselines; must use entry 1 (777).
+    w.set_tick(2);
+    w.apply_entries(Some(1), &[(3, thing(1, &[]))]).unwrap();
+    assert_eq!(w.entities.get(3).unwrap().i32(&fp(HEALTH)), Some(777));
+}

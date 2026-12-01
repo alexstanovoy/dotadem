@@ -605,3 +605,22 @@ fn normal_typed_packet_messages_inherits_reader_limits() {
         );
     }
 }
+
+#[test]
+fn d5_read_terminated_accepts_exact_limit_with_nul_and_zero_limit_with_nul() {
+    let mut raw = vec![b'a'; 4];
+    raw.push(0);
+    raw.push(0x5A);
+    let mut reader = BitReader::new(&raw);
+    let mut out = Vec::new();
+    assert_eq!(reader.read_terminated(&mut out, 4), Ok(true));
+    assert_eq!(out, b"aaaa");
+    assert_eq!(reader.read_bits(8), Ok(0x5A));
+
+    let zero_only = [0u8, 0x3C];
+    let mut zreader = BitReader::new(&zero_only);
+    let mut zout = Vec::new();
+    assert_eq!(zreader.read_terminated(&mut zout, 0), Ok(true));
+    assert!(zout.is_empty());
+    assert_eq!(zreader.read_bits(8), Ok(0x3C));
+}

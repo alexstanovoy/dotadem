@@ -796,3 +796,48 @@ fn zigzag_helper_and_strict_string_decoder_handle_edge_cases() {
     assert_eq!(V::Pointer(None).as_pointer(), Some(None));
     assert_eq!(V::Bool(true).as_pointer(), None);
 }
+
+#[test]
+fn d5_strict_string_accepts_exact_max_string_bytes_with_nul() {
+    let mut exact = BitWriter::default();
+    exact
+        .bytes(&vec![b'a'; MAX_STRING_BYTES])
+        .bits(0, 8)
+        .bits(0xAB, 8);
+    let bytes = exact.finish();
+    let mut reader = BitReader::new(&bytes);
+    assert_eq!(
+        D::String.decode_strict(&mut reader),
+        Ok(V::String(vec![b'a'; MAX_STRING_BYTES].into()))
+    );
+    assert_eq!(reader.read_bits(8), Ok(0xAB));
+}
+
+#[test]
+fn d7_quantized_31_bits_handles_round_down_round_up_and_encode_integers() {
+    // At bits == 31, `step` must be positive (+1.0 for range 2^31), not negative (-1.0 from i32::MIN).
+    let span = (1u64 << 31) as f32;
+    let rd = Quantized::new(31, 1, -span, 0.0).unwrap();
+    assert!(
+        rd.max() < 0.0,
+        "ROUND_DOWN at 31 bits must shrink max below 0.0, got {}",
+        rd.max()
+    );
+    let ru = Quantized::new(31, 2, 0.0, span).unwrap();
+    assert!(
+        ru.min() > 0.0,
+        "ROUND_UP at 31 bits must raise min above 0.0, got {}",
+        ru.min()
+    );
+
+    // ENCODE_INTEGERS_EXACTLY with span needing 31 bits (e.g. min=2_000_000_000, max=0):
+    // must raise bits from 1 to 31 and keep max > min (not negative true_range = i32::MIN).
+    let ie = Quantized::new(1, 8, 2_000_000_000.0, 0.0).unwrap();
+    assert_eq!(ie.bits(), 31);
+    assert!(
+        ie.max() > ie.min(),
+        "ENCODE_INTEGERS_EXACTLY at 31 bits must have max > min, got min={} max={}",
+        ie.min(),
+        ie.max()
+    );
+}

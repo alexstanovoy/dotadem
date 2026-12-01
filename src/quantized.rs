@@ -106,7 +106,7 @@ impl Quantized {
         let declared = flags & FLAGS_MASK;
         let mut encoded = effective_flags(declared, min, max);
         let (mut bits, mut min, mut max) = (bits, min, max);
-        let step = |range: f32, bits: u32| range / 1i32.wrapping_shl(bits) as f32;
+        let step = |range: f32, bits: u32| range / (1u64 << bits) as f32;
 
         if declared & ROUND_DOWN != 0 {
             max -= step(max - min, bits);
@@ -117,9 +117,9 @@ impl Quantized {
             // The game computes the span as minimum minus maximum, so the span is 1 unless the range is
             // reversed, and the integer range two numbers wide.
             let span = (min as i32).wrapping_sub(max as i32).max(1) as u32;
-            let true_range = 1i32.wrapping_shl(u32::BITS - span.leading_zeros());
+            let true_range = 1u64 << (u32::BITS - span.leading_zeros());
             let mut needed = bits;
-            while 1i32.wrapping_shl(needed) < true_range {
+            while (1u64 << needed) < true_range {
                 needed += 1;
                 if needed > MAX_BITS {
                     return Err(DecoderError::QuantizedBits {
@@ -140,7 +140,7 @@ impl Quantized {
         if range_factor == 0.0 {
             return Err(DecoderError::QuantizedRange { bits, min, max });
         }
-        let decode_multiplier = 1.0 / (1i32.wrapping_shl(bits).wrapping_sub(1)) as f32;
+        let decode_multiplier = 1.0 / ((1u64 << bits) - 1) as f32;
 
         // A flag whose value the quantizer reaches anyway is never written.
         let quantize = |value: f32| {

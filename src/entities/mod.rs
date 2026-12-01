@@ -150,8 +150,6 @@ pub struct Entity {
     class_id: u32,
     spawn_group_handle: u32,
     active: bool,
-    /// `(tables_generation, entry_index)` when the server assigned an alternate baseline entry.
-    alternate_baseline: Option<(u64, usize)>,
     state: State,
 }
 
@@ -567,6 +565,8 @@ enum Op {
     Delete(Target),
 }
 
+type EntityBaseline = (u32, Arc<State>);
+
 /// The entities of a match.
 #[derive(Debug)]
 pub struct Entities {
@@ -575,9 +575,12 @@ pub struct Entities {
     limits: Limits,
     budget: Budget,
     slots: Vec<Option<Entity>>,
-    /// Per entity, the two sets of baselines the server keeps (the states entities were created
-    /// in), shared between the sets when the server copies one to the other.
-    entity_baselines: Vec<[Option<Arc<State>>; 2]>,
+    /// Per entity, the two sets of baselines the server keeps (`(class_id, state)` entities were
+    /// created in), shared between the sets when the server copies one to the other.
+    entity_baselines: Vec<[Option<EntityBaseline>; 2]>,
+    /// Per entity slot, `(tables_generation, entry_index)` announced by `alternate_baselines`,
+    /// retained even before the entity in that slot is created and cleared on delete/reset.
+    alternate_baselines: Vec<Option<(u64, usize)>>,
     /// The parsed baselines of the classes by entry of the baseline table.
     class_baselines: Vec<Option<ClassBaseline>>,
     /// The `StringTables` generation `class_baselines` was populated from.
@@ -614,6 +617,7 @@ impl Entities {
             entity_baselines: std::iter::repeat_with(|| [None, None])
                 .take(MAX_ENTITIES)
                 .collect(),
+            alternate_baselines: vec![None; MAX_ENTITIES],
             class_baselines: Vec::new(),
             baseline_generation: 0,
             server_tick: 0,
@@ -766,6 +770,7 @@ impl Entities {
     pub fn clear(&mut self) {
         self.slots.fill_with(|| None);
         self.entity_baselines.fill_with(|| [None, None]);
+        self.alternate_baselines.fill(None);
         self.class_baselines.clear();
         self.entities_tick = None;
         self.clear_deferred();
@@ -818,27 +823,36 @@ impl Entities {
     ) -> Result<(), EntityError> {
         let body = Body::read(packet)?;
         let tick = packet.server_tick.unwrap_or(self.server_tick);
+        let mut drained_before = false;
         if body.is_delta {
             if body.delta_from == Some(tick) {
                 return Err(EntityError::new(EntityFault::SelfReferentialDelta { tick }));
             }
+            drained_before = self.drain_deferred(tables, Some(tick), true)?;
             if let Some(delta_from) = body.delta_from
                 && self.entities_tick.unwrap_or(0) < delta_from
             {
                 self.defer(body, tick, packet.server_tick.is_some())?;
-                self.clear_events();
+                if !drained_before {
+                    self.clear_events();
+                }
                 return Ok(());
             }
         }
-        self.process(&body, tables, tick, true, false)?;
+        self.process(&body, tables, tick, !drained_before, false)?;
         if packet.server_tick.is_some() {
-            self.server_tick = tick;
+            if body.is_delta {
+                self.server_tick = self.server_tick.max(tick);
+            } else {
+                self.server_tick = tick;
+            }
         }
         if !body.is_delta {
             self.clear_deferred();
             return Ok(());
         }
-        self.drain_deferred(tables)
+        self.drain_deferred(tables, None, false)?;
+        Ok(())
     }
 
     /// Replaces the entire live entity set from a non-delta snapshot (`DEM_FullPacket`), removing
@@ -1064,13 +1078,13 @@ impl Entities {
             self.ops.push(Op::Leave(old));
             self.ops.push(Op::Delete(old));
         }
-        // Only a surviving sequential Recreate inherits its previous alternate baseline within the
-        // same StringTables generation; a full snapshot replacement starts fresh from the snapshot.
+        // An empty slot or surviving sequential Recreate inherits a previously announced alternate
+        // baseline within the same StringTables generation; slot replacement clears the old
+        // entity's alternate baseline and a full snapshot replacement starts fresh.
         let alternate_entry = match ctx.body.alternate_baseline_for(index) {
             Some(entry) => entry,
-            None if same && !ctx.replace => self.slots[index as usize]
-                .as_ref()
-                .and_then(|entity| entity.alternate_baseline)
+            None if !ctx.replace && (existing.is_none() || same) => self.alternate_baselines
+                [index as usize]
                 .filter(|&(gen_id, _)| gen_id == ctx.generation)
                 .map(|(_, entry)| entry),
             None => None,
@@ -1200,7 +1214,10 @@ impl Entities {
     fn run(&mut self, ops: &mut Vec<Op>, body: &Body<'_>, generation: u64) {
         for op in ops.drain(..) {
             match op {
-                Op::ClearBaselines => self.entity_baselines.fill_with(|| [None, None]),
+                Op::ClearBaselines => {
+                    self.entity_baselines.fill_with(|| [None, None]);
+                    self.alternate_baselines.fill(None);
+                }
                 Op::SwitchBaselines { from } => {
                     for kept in &mut self.entity_baselines {
                         kept[1 - from] = kept[from].clone();
@@ -1227,6 +1244,7 @@ impl Entities {
                     if self.matching(target).is_some() {
                         self.slots[target.index as usize] = None;
                         self.entity_baselines[target.index as usize] = [None, None];
+                        self.alternate_baselines[target.index as usize] = None;
                         self.event(EventKind::Deleted, target, 0..0);
                     }
                 }
@@ -1249,11 +1267,9 @@ impl Entities {
     }
 
     fn assign_alternate_baselines(&mut self, body: &Body<'_>, generation: u64) {
-        // Assign the alternate baselines after applying updates, including for untouched entities.
+        // Record alternate baselines for every announced slot, including untouched or not-yet-created slots.
         for &(index, entry) in &body.alternate_baselines {
-            if let Some(entity) = self.slots[index as usize].as_mut() {
-                entity.alternate_baseline = entry.map(|entry| (generation, entry));
-            }
+            self.alternate_baselines[index as usize] = entry.map(|entry| (generation, entry));
         }
     }
 
@@ -1266,10 +1282,10 @@ impl Entities {
             };
             let was_active = std::mem::replace(&mut entity.active, true);
             entity.spawn_group_handle = spawn.spawn_group_handle;
-            entity.alternate_baseline = spawn.alternate_baseline;
             entity.state = spawn.state;
+            self.alternate_baselines[idx] = spawn.alternate_baseline;
             if let Some(copy) = spawn.baseline_copy {
-                self.entity_baselines[idx][1 - baseline] = Some(copy);
+                self.entity_baselines[idx][1 - baseline] = Some((target.class_id, copy));
             }
             if !was_active {
                 self.event(EventKind::Entered, target, 0..0);
@@ -1284,13 +1300,13 @@ impl Entities {
                 class_id: target.class_id,
                 spawn_group_handle: spawn.spawn_group_handle,
                 active: true,
-                alternate_baseline: spawn.alternate_baseline,
                 state: spawn.state,
             });
+            self.alternate_baselines[idx] = spawn.alternate_baseline;
             self.event(EventKind::Created, target, 0..0);
             self.event(EventKind::Entered, target, 0..0);
             if let Some(copy) = spawn.baseline_copy {
-                self.entity_baselines[idx][1 - baseline] = Some(copy);
+                self.entity_baselines[idx][1 - baseline] = Some((target.class_id, copy));
             }
         }
     }

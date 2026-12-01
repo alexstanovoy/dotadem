@@ -115,21 +115,18 @@ impl Entities {
             }));
         }
         let limit = self.limits.max_deferred_bytes;
-        let alt_bytes = body
+        let over_bytes = || EntityError::new(EntityFault::TooManyDeferredBytes { limit });
+        let bytes = body
             .alternate_baselines
             .len()
             .checked_mul(std::mem::size_of::<(u32, Option<usize>)>())
-            .ok_or_else(|| EntityError::new(EntityFault::TooManyDeferredBytes { limit }))?;
-        let bytes = body
-            .entity_data
-            .len()
-            .checked_add(alt_bytes)
-            .ok_or_else(|| EntityError::new(EntityFault::TooManyDeferredBytes { limit }))?;
+            .and_then(|alt| body.entity_data.len().checked_add(alt))
+            .ok_or_else(over_bytes)?;
         let next_bytes = self
             .deferred_bytes
             .checked_add(bytes)
             .filter(|&next| next <= limit)
-            .ok_or_else(|| EntityError::new(EntityFault::TooManyDeferredBytes { limit }))?;
+            .ok_or_else(over_bytes)?;
         self.deferred.push_back(Deferred {
             tick,
             has_server_tick,
@@ -173,40 +170,29 @@ mod tests {
     use crate::message::net::PacketEntities;
     use crate::{Classes, Limits, Serializers};
 
-    fn varint(mut value: u64) -> Vec<u8> {
-        let mut out = Vec::new();
-        loop {
-            let low = (value & 0x7f) as u8;
+    fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push((value as u8 & 0x7f) | 0x80);
             value >>= 7;
-            if value == 0 {
-                out.push(low);
-                return out;
-            }
-            out.push(low | 0x80);
         }
-    }
-
-    fn field_varint(number: u32, value: u64) -> Vec<u8> {
-        let mut out = varint(u64::from(number) << 3);
-        out.extend(varint(value));
-        out
-    }
-
-    fn field_bytes(number: u32, bytes: &[u8]) -> Vec<u8> {
-        let mut out = varint(u64::from(number) << 3 | 2);
-        out.extend(varint(bytes.len() as u64));
-        out.extend_from_slice(bytes);
-        out
+        out.push(value as u8);
     }
 
     fn packet_with_alternates(alternates: &[(u64, u64)]) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend(field_varint(3, 1));
-        out.extend(field_varint(6, 10));
+        for (field, val) in [(3u64, 1u64), (6, 10)] {
+            push_varint(&mut out, field << 3);
+            push_varint(&mut out, val);
+        }
         for &(entity, baseline) in alternates {
-            let mut sub = field_varint(1, entity);
-            sub.extend(field_varint(2, baseline));
-            out.extend(field_bytes(15, &sub));
+            let mut sub = Vec::new();
+            for (field, val) in [(1u64, entity), (2, baseline)] {
+                push_varint(&mut sub, field << 3);
+                push_varint(&mut sub, val);
+            }
+            push_varint(&mut out, 15 << 3 | 2);
+            push_varint(&mut out, sub.len() as u64);
+            out.extend_from_slice(&sub);
         }
         out
     }

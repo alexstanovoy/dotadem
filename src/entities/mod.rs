@@ -155,6 +155,18 @@ pub struct Entity {
     state: State,
 }
 
+macro_rules! entity_getters {
+    ($($(#[$meta:meta])* $name:ident -> $as:ident ($ret:ty);)+) => {
+        $(
+            $(#[$meta])*
+            #[must_use]
+            pub fn $name(&self, path: &FieldPath) -> Option<$ret> {
+                self.get(path)?.$as()
+            }
+        )+
+    };
+}
+
 impl Entity {
     /// The slot the entity is in.
     #[must_use]
@@ -218,78 +230,33 @@ impl Entity {
         self.get(path).and_then(Value::as_u32).unwrap_or(0)
     }
 
-    /// The boolean at `path`.
-    #[must_use]
-    pub fn bool(&self, path: &FieldPath) -> Option<bool> {
-        self.get(path)?.as_bool()
-    }
-
-    /// The integer at `path`, if it is one and fits.
-    #[must_use]
-    pub fn i32(&self, path: &FieldPath) -> Option<i32> {
-        self.get(path)?.as_i32()
-    }
-
-    /// The integer at `path`, if it is one and fits.
-    #[must_use]
-    pub fn u32(&self, path: &FieldPath) -> Option<u32> {
-        self.get(path)?.as_u32()
-    }
-
-    /// The zigzag-decoded signed 32-bit integer at `path`, for signed boxed aliases decoded as
-    /// unsigned 32-bit varints (such as `PlayerID_t`, `AbilityID_t`, `CEntityIndex`,
-    /// `CPlayerSlot`, or `GameTick_t`).
-    #[must_use]
-    pub fn zigzag_i32(&self, path: &FieldPath) -> Option<i32> {
-        self.get(path)?.as_zigzag_i32()
-    }
-
-    /// The integer at `path`, if it is one and fits.
-    #[must_use]
-    pub fn i64(&self, path: &FieldPath) -> Option<i64> {
-        self.get(path)?.as_i64()
-    }
-
-    /// The integer at `path`, if it is one and fits.
-    #[must_use]
-    pub fn u64(&self, path: &FieldPath) -> Option<u64> {
-        self.get(path)?.as_u64()
-    }
-
-    /// The float at `path`.
-    #[must_use]
-    pub fn f32(&self, path: &FieldPath) -> Option<f32> {
-        self.get(path)?.as_f32()
-    }
-
-    /// The two-dimensional vector at `path`.
-    #[must_use]
-    pub fn vector2(&self, path: &FieldPath) -> Option<[f32; 2]> {
-        self.get(path)?.as_vector2()
-    }
-
-    /// The vector or angles at `path`.
-    #[must_use]
-    pub fn vector3(&self, path: &FieldPath) -> Option<[f32; 3]> {
-        self.get(path)?.as_vector3()
-    }
-
-    /// The four-dimensional vector or quaternion at `path`.
-    #[must_use]
-    pub fn vector4(&self, path: &FieldPath) -> Option<[f32; 4]> {
-        self.get(path)?.as_vector4()
-    }
-
-    /// The text at `path`, if it is a string of valid UTF-8.
-    #[must_use]
-    pub fn str(&self, path: &FieldPath) -> Option<&str> {
-        self.get(path)?.as_str()
-    }
-
-    /// The bytes of the string or binary block at `path`.
-    #[must_use]
-    pub fn bytes(&self, path: &FieldPath) -> Option<&[u8]> {
-        self.get(path)?.as_bytes()
+    entity_getters! {
+        /// The boolean at `path`.
+        bool -> as_bool(bool);
+        /// The integer at `path`, if it is one and fits.
+        i32 -> as_i32(i32);
+        /// The integer at `path`, if it is one and fits.
+        u32 -> as_u32(u32);
+        /// The zigzag-decoded signed 32-bit integer at `path`, for signed boxed aliases decoded as
+        /// unsigned 32-bit varints (such as `PlayerID_t`, `AbilityID_t`, `CEntityIndex`,
+        /// `CPlayerSlot`, or `GameTick_t`).
+        zigzag_i32 -> as_zigzag_i32(i32);
+        /// The integer at `path`, if it is one and fits.
+        i64 -> as_i64(i64);
+        /// The integer at `path`, if it is one and fits.
+        u64 -> as_u64(u64);
+        /// The float at `path`.
+        f32 -> as_f32(f32);
+        /// The two-dimensional vector at `path`.
+        vector2 -> as_vector2([f32; 2]);
+        /// The vector or angles at `path`.
+        vector3 -> as_vector3([f32; 3]);
+        /// The four-dimensional vector or quaternion at `path`.
+        vector4 -> as_vector4([f32; 4]);
+        /// The text at `path`, if it is a string of valid UTF-8.
+        str -> as_str(&str);
+        /// The bytes of the string or binary block at `path`.
+        bytes -> as_bytes(&[u8]);
     }
 
     /// The reference to an entity at `path`: a field of a handle type.
@@ -560,6 +527,26 @@ struct Target {
     class_id: u32,
 }
 
+/// Payload of a staged create or recreate operation (`recreate` carries the diffed paths).
+#[derive(Debug)]
+struct SpawnOp {
+    target: Target,
+    spawn_group_handle: u32,
+    alternate_baseline: Option<(u64, usize)>,
+    state: State,
+    baseline_copy: Option<Arc<State>>,
+    recreate: Option<Range<u32>>,
+}
+
+/// Shared read-only context passed down the staging phase of one packet entities message.
+struct ReadCtx<'a> {
+    body: &'a Body<'a>,
+    tables: &'a StringTables,
+    generation: u64,
+    changed_base: usize,
+    replace: bool,
+}
+
 /// What reading a message decided; applying it comes after the whole message is read, so that
 /// every decision was taken on the entities as the message found them and committing is infallible.
 #[derive(Debug)]
@@ -568,21 +555,7 @@ enum Op {
     SwitchBaselines {
         from: usize,
     },
-    Create {
-        target: Target,
-        spawn_group_handle: u32,
-        alternate_baseline: Option<(u64, usize)>,
-        state: State,
-        baseline_copy: Option<Arc<State>>,
-    },
-    Recreate {
-        target: Target,
-        spawn_group_handle: u32,
-        alternate_baseline: Option<(u64, usize)>,
-        state: State,
-        baseline_copy: Option<Arc<State>>,
-        changed: Range<u32>,
-    },
+    Create(SpawnOp),
     Update {
         target: Target,
         edits: PreparedEdits,
@@ -783,6 +756,11 @@ impl Entities {
         self.event_generation = self.event_generation.wrapping_add(1);
     }
 
+    fn clear_deferred(&mut self) {
+        self.deferred.clear();
+        self.deferred_bytes = 0;
+    }
+
     /// Drops all live entities, per-entity baselines, cached class baselines, deferred deltas,
     /// and pending events, keeping the serializers, class table, and limits.
     pub fn clear(&mut self) {
@@ -790,8 +768,7 @@ impl Entities {
         self.entity_baselines.fill_with(|| [None, None]);
         self.class_baselines.clear();
         self.entities_tick = None;
-        self.deferred.clear();
-        self.deferred_bytes = 0;
+        self.clear_deferred();
         self.clear_events();
     }
 
@@ -858,8 +835,7 @@ impl Entities {
             self.server_tick = tick;
         }
         if !body.is_delta {
-            self.deferred.clear();
-            self.deferred_bytes = 0;
+            self.clear_deferred();
             return Ok(());
         }
         self.drain_deferred(tables)
@@ -893,8 +869,7 @@ impl Entities {
         if packet.server_tick.is_some() {
             self.server_tick = tick;
         }
-        self.deferred.clear();
-        self.deferred_bytes = 0;
+        self.clear_deferred();
         Ok(())
     }
 
@@ -910,16 +885,15 @@ impl Entities {
     ) -> Result<(), EntityError> {
         let generation = self.invalidate_baselines(tables);
         self.ops.clear();
-        let changed_base = if clear_events { 0 } else { self.changed.len() };
-        let mut staged_changed = std::mem::take(&mut self.staged_changed);
-        if let Err(error) = self.read_message(
+        let ctx = ReadCtx {
             body,
             tables,
             generation,
-            changed_base,
-            &mut staged_changed,
+            changed_base: if clear_events { 0 } else { self.changed.len() },
             replace,
-        ) {
+        };
+        let mut staged_changed = std::mem::take(&mut self.staged_changed);
+        if let Err(error) = self.read_message(&ctx, &mut staged_changed) {
             // Dropping `self.ops` releases every staged budget reservation automatically.
             self.ops.clear();
             staged_changed.clear();
@@ -949,64 +923,45 @@ impl Entities {
 
     fn read_message(
         &mut self,
-        body: &Body<'_>,
-        tables: &StringTables,
-        generation: u64,
-        changed_base: usize,
+        ctx: &ReadCtx<'_>,
         staged_changed: &mut Vec<FieldPath>,
-        replace: bool,
     ) -> Result<(), EntityError> {
-        if replace {
+        if ctx.replace {
             self.ops.push(Op::ClearBaselines);
         }
-        if body.update_baseline {
+        if ctx.body.update_baseline {
             self.ops.push(Op::SwitchBaselines {
-                from: body.baseline,
+                from: ctx.body.baseline,
             });
         }
         let mut seen = [0u64; MAX_ENTITIES / 64];
-        let mut reader = BitReader::new(&body.entity_data);
+        let mut reader = BitReader::new(&ctx.body.entity_data);
         let mut index: i64 = -1;
         // Indices ascend, so there are at most `MAX_ENTITIES` entries.
-        for _ in 0..body.updated_entries {
+        for _ in 0..ctx.body.updated_entries {
             let start = reader.position();
-            self.read_entry(
-                body,
-                tables,
-                generation,
-                changed_base,
-                staged_changed,
-                &mut reader,
-                &mut index,
-                replace,
-                &mut seen,
-            )
-            .map_err(|error| error.at_bit(start))?;
+            self.read_entry(ctx, staged_changed, &mut reader, &mut index, &mut seen)
+                .map_err(|error| error.at_bit(start))?;
         }
-        if replace {
+        if ctx.replace {
             for slot_idx in 0..MAX_ENTITIES {
                 if seen[slot_idx / 64] & (1u64 << (slot_idx % 64)) == 0 {
                     self.queue_delete(slot_idx as u32);
                 }
             }
-        } else if body.is_delta && reader.bits_left() > DELETIONS_MIN_BITS {
+        } else if ctx.body.is_delta && reader.bits_left() > DELETIONS_MIN_BITS {
             self.read_deletions(&mut reader)?;
         }
         Ok(())
     }
 
     /// Reads the entry of the next entity and decides what to do with it.
-    #[allow(clippy::too_many_arguments)]
     fn read_entry(
         &mut self,
-        body: &Body<'_>,
-        tables: &StringTables,
-        generation: u64,
-        changed_base: usize,
+        ctx: &ReadCtx<'_>,
         staged_changed: &mut Vec<FieldPath>,
         reader: &mut BitReader<'_>,
         index: &mut i64,
-        replace: bool,
         seen: &mut [u64; MAX_ENTITIES / 64],
     ) -> Result<(), EntityError> {
         *index += i64::from(reader.read_ubitvar().map_err(EntityError::bits)?) + 1;
@@ -1017,21 +972,12 @@ impl Entities {
         let kind = reader
             .read_bits(2)
             .map_err(|fault| EntityError::bits(fault).at(slot))?;
-        if replace && kind != DELETE {
+        if ctx.replace && kind != DELETE {
             seen[slot as usize / 64] |= 1u64 << (slot % 64);
         }
         match kind {
-            CREATE => self.read_create(
-                body,
-                tables,
-                generation,
-                changed_base,
-                staged_changed,
-                reader,
-                slot,
-                replace,
-            ),
-            UPDATE => self.read_update(body, changed_base, staged_changed, reader, slot),
+            CREATE => self.read_create(ctx, staged_changed, reader, slot),
+            UPDATE => self.read_update(ctx, staged_changed, reader, slot),
             LEAVE => {
                 if let Some(target) = self.target(slot) {
                     self.ops.push(Op::Leave(target));
@@ -1086,17 +1032,12 @@ impl Entities {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn read_create(
         &mut self,
-        body: &Body<'_>,
-        tables: &StringTables,
-        generation: u64,
-        changed_base: usize,
+        ctx: &ReadCtx<'_>,
         staged_changed: &mut Vec<FieldPath>,
         reader: &mut BitReader<'_>,
         index: u32,
-        replace: bool,
     ) -> Result<(), EntityError> {
         let class_id = reader
             .read_bits(self.classes.id_bits())
@@ -1125,18 +1066,17 @@ impl Entities {
         }
         // Only a surviving sequential Recreate inherits its previous alternate baseline within the
         // same StringTables generation; a full snapshot replacement starts fresh from the snapshot.
-        let alternate_entry = match body.alternate_baseline_for(index) {
+        let alternate_entry = match ctx.body.alternate_baseline_for(index) {
             Some(entry) => entry,
-            None if same && !replace => self.slots[index as usize]
+            None if same && !ctx.replace => self.slots[index as usize]
                 .as_ref()
                 .and_then(|entity| entity.alternate_baseline)
-                .filter(|&(gen_id, _)| gen_id == generation)
+                .filter(|&(gen_id, _)| gen_id == ctx.generation)
                 .map(|(_, entry)| entry),
             None => None,
         };
-        let alternate_baseline = alternate_entry.map(|entry| (generation, entry));
         let mut state = self
-            .baseline(class_id, index, alternate_entry, body, tables)
+            .baseline(class_id, index, alternate_entry, ctx.body, ctx.tables)
             .map_err(|error| named(&self.classes, class_id, error))?;
         read_update(
             &self.serializers,
@@ -1146,44 +1086,39 @@ impl Entities {
             &mut self.scratch,
         )
         .map_err(|fault| named(&self.classes, class_id, EntityError::new(fault)))?;
-        let baseline_copy = if body.update_baseline {
-            Some(Arc::new(state.try_clone().map_err(|over| {
-                named(&self.classes, class_id, EntityError::new(over.into()))
-            })?))
-        } else {
-            None
-        };
-        if same {
+        let baseline_copy =
+            ctx.body
+                .update_baseline
+                .then(|| {
+                    state.try_clone().map(Arc::new).map_err(|over| {
+                        named(&self.classes, class_id, EntityError::new(over.into()))
+                    })
+                })
+                .transpose()?;
+        let recreate = if same {
             let old = &self.slots[index as usize]
                 .as_ref()
                 .expect("recreated entity exists")
                 .state;
             let diff = self.diff_states(class_id, old, &state);
-            let changed = self.stage_changed(changed_base, staged_changed, &diff)?;
-            self.ops.push(Op::Recreate {
-                target,
-                spawn_group_handle,
-                alternate_baseline,
-                state,
-                baseline_copy,
-                changed,
-            });
+            Some(self.stage_changed(ctx.changed_base, staged_changed, &diff)?)
         } else {
-            self.ops.push(Op::Create {
-                target,
-                spawn_group_handle,
-                alternate_baseline,
-                state,
-                baseline_copy,
-            });
-        }
+            None
+        };
+        self.ops.push(Op::Create(SpawnOp {
+            target,
+            spawn_group_handle,
+            alternate_baseline: alternate_entry.map(|entry| (ctx.generation, entry)),
+            state,
+            baseline_copy,
+            recreate,
+        }));
         Ok(())
     }
 
     fn read_update(
         &mut self,
-        body: &Body<'_>,
-        changed_base: usize,
+        ctx: &ReadCtx<'_>,
         staged_changed: &mut Vec<FieldPath>,
         reader: &mut BitReader<'_>,
         index: u32,
@@ -1204,7 +1139,7 @@ impl Entities {
             .serializer();
         let (mut enter, mut leave, mut silent) = (false, false, false);
         let mut has_data = true;
-        if body.has_pvs_vis_bits {
+        if ctx.body.has_pvs_vis_bits {
             let visibility = reader
                 .read_bits(2)
                 .map_err(|fault| named(&self.classes, class_id, EntityError::bits(fault)))?;
@@ -1226,7 +1161,8 @@ impl Entities {
                 &mut self.scratch,
             )
             .map_err(|fault| named(&self.classes, class_id, EntityError::new(fault)))?;
-            let changed = self.stage_changed(changed_base, staged_changed, &self.scratch.paths)?;
+            let changed =
+                self.stage_changed(ctx.changed_base, staged_changed, &self.scratch.paths)?;
             self.ops.push(Op::Update {
                 target,
                 edits,
@@ -1247,17 +1183,15 @@ impl Entities {
         extra: &[FieldPath],
     ) -> Result<Range<u32>, EntityError> {
         let limit = self.limits.max_entity_bytes;
+        let err = || EntityError::new(EntityFault::TooManyBytes { limit });
         let start = changed_base
             .checked_add(staged_changed.len())
-            .ok_or_else(|| EntityError::new(EntityFault::TooManyBytes { limit }))?;
-        let end = start
-            .checked_add(extra.len())
-            .ok_or_else(|| EntityError::new(EntityFault::TooManyBytes { limit }))?;
-        let end_u32 = u32::try_from(end)
-            .map_err(|_| EntityError::new(EntityFault::TooManyBytes { limit }))?;
+            .ok_or_else(err)?;
+        let end = start.checked_add(extra.len()).ok_or_else(err)?;
+        let end_u32 = u32::try_from(end).map_err(|_| err())?;
         end.checked_mul(std::mem::size_of::<FieldPath>())
             .filter(|&bytes| bytes <= limit)
-            .ok_or_else(|| EntityError::new(EntityFault::TooManyBytes { limit }))?;
+            .ok_or_else(err)?;
         staged_changed.extend_from_slice(extra);
         Ok(start as u32..end_u32)
     }
@@ -1266,46 +1200,13 @@ impl Entities {
     fn run(&mut self, ops: &mut Vec<Op>, body: &Body<'_>, generation: u64) {
         for op in ops.drain(..) {
             match op {
-                Op::ClearBaselines => {
-                    for kept in &mut self.entity_baselines {
-                        *kept = [None, None];
-                    }
-                }
+                Op::ClearBaselines => self.entity_baselines.fill_with(|| [None, None]),
                 Op::SwitchBaselines { from } => {
                     for kept in &mut self.entity_baselines {
                         kept[1 - from] = kept[from].clone();
                     }
                 }
-                Op::Create {
-                    target,
-                    spawn_group_handle,
-                    alternate_baseline,
-                    state,
-                    baseline_copy,
-                } => self.commit_create(
-                    target,
-                    spawn_group_handle,
-                    alternate_baseline,
-                    state,
-                    baseline_copy,
-                    body.baseline,
-                ),
-                Op::Recreate {
-                    target,
-                    spawn_group_handle,
-                    alternate_baseline,
-                    state,
-                    baseline_copy,
-                    changed,
-                } => self.commit_recreate(
-                    target,
-                    spawn_group_handle,
-                    alternate_baseline,
-                    state,
-                    baseline_copy,
-                    changed,
-                    body.baseline,
-                ),
+                Op::Create(spawn) => self.commit_create(spawn, body.baseline),
                 Op::Update {
                     target,
                     edits,
@@ -1356,58 +1257,41 @@ impl Entities {
         }
     }
 
-    fn commit_create(
-        &mut self,
-        target: Target,
-        spawn_group_handle: u32,
-        alternate_baseline: Option<(u64, usize)>,
-        state: State,
-        baseline_copy: Option<Arc<State>>,
-        baseline: usize,
-    ) {
-        let entity = Entity {
-            index: target.index,
-            serial: target.serial,
-            class_id: target.class_id,
-            spawn_group_handle,
-            active: true,
-            alternate_baseline,
-            state,
-        };
-        self.slots[target.index as usize] = Some(entity);
-        self.event(EventKind::Created, target, 0..0);
-        self.event(EventKind::Entered, target, 0..0);
-        if let Some(copy) = baseline_copy {
-            self.entity_baselines[target.index as usize][1 - baseline] = Some(copy);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn commit_recreate(
-        &mut self,
-        target: Target,
-        spawn_group_handle: u32,
-        alternate_baseline: Option<(u64, usize)>,
-        state: State,
-        baseline_copy: Option<Arc<State>>,
-        changed: Range<u32>,
-        baseline: usize,
-    ) {
-        let Some(entity) = self.matching(target) else {
-            return;
-        };
-        let was_active = std::mem::replace(&mut entity.active, true);
-        entity.spawn_group_handle = spawn_group_handle;
-        entity.alternate_baseline = alternate_baseline;
-        entity.state = state;
-        if let Some(copy) = baseline_copy {
-            self.entity_baselines[target.index as usize][1 - baseline] = Some(copy);
-        }
-        if !was_active {
+    fn commit_create(&mut self, spawn: SpawnOp, baseline: usize) {
+        let target = spawn.target;
+        let idx = target.index as usize;
+        if let Some(changed) = spawn.recreate {
+            let Some(entity) = self.matching(target) else {
+                return;
+            };
+            let was_active = std::mem::replace(&mut entity.active, true);
+            entity.spawn_group_handle = spawn.spawn_group_handle;
+            entity.alternate_baseline = spawn.alternate_baseline;
+            entity.state = spawn.state;
+            if let Some(copy) = spawn.baseline_copy {
+                self.entity_baselines[idx][1 - baseline] = Some(copy);
+            }
+            if !was_active {
+                self.event(EventKind::Entered, target, 0..0);
+            }
+            if !changed.is_empty() {
+                self.event(EventKind::Updated, target, changed);
+            }
+        } else {
+            self.slots[idx] = Some(Entity {
+                index: target.index,
+                serial: target.serial,
+                class_id: target.class_id,
+                spawn_group_handle: spawn.spawn_group_handle,
+                active: true,
+                alternate_baseline: spawn.alternate_baseline,
+                state: spawn.state,
+            });
+            self.event(EventKind::Created, target, 0..0);
             self.event(EventKind::Entered, target, 0..0);
-        }
-        if !changed.is_empty() {
-            self.event(EventKind::Updated, target, changed);
+            if let Some(copy) = spawn.baseline_copy {
+                self.entity_baselines[idx][1 - baseline] = Some(copy);
+            }
         }
     }
 

@@ -90,15 +90,18 @@ fn child_key(key: u64, depth: usize, index: u32) -> Option<u64> {
     Some(key | (u64::from(index) + 1) << SHIFTS[depth])
 }
 
+/// Fixed memory cost of one stored `(key, value)` entry before heap string/blob payloads.
+pub(super) const ENTRY_BASE_BYTES: usize =
+    std::mem::size_of::<u64>() + std::mem::size_of::<Value>();
+
 /// Memory cost of one stored `(key, value)` entry, including heap payload bytes of strings and
 /// binary blocks so shared baselines cannot amplify memory beyond the budget.
 pub(super) fn value_bytes(value: &Value) -> usize {
-    let base = std::mem::size_of::<u64>() + std::mem::size_of::<Value>();
     let payload = match value {
         Value::String(bytes) | Value::Blob(bytes) => bytes.len(),
         _ => 0,
     };
-    base + payload
+    ENTRY_BASE_BYTES + payload
 }
 
 /// How many values and bytes all states of one `Entities` store: shared so that every state counts
@@ -320,40 +323,43 @@ impl State {
         let pos = *position;
         let key = item.key;
         match item.write {
-            Write::Value(value) => {
-                staged.add(value_bytes(&value))?;
-                self.put(pos, key, value, edits);
-            }
+            Write::Value(value) => self.stage_put(pos, key, value, edits, staged)?,
             Write::VectorLength(count) => {
-                let live = self.live_at(pos, key, edits);
-                if live || count > 0 {
-                    let value = Value::U32(count);
-                    staged.add(value_bytes(&value))?;
-                    self.put(pos, key, value, edits);
+                if self.live_at(pos, key, edits) || count > 0 {
+                    self.stage_put(pos, key, Value::U32(count), edits, staged)?;
                 }
                 self.drop_below(pos, key, item.depth, count, false, edits);
             }
             Write::Pointer(true) => {
                 if !self.live_at(pos, key, edits) {
-                    let value = Value::Bool(true);
-                    staged.add(value_bytes(&value))?;
-                    self.put(pos, key, value, edits);
+                    self.stage_put(pos, key, Value::Bool(true), edits, staged)?;
                 }
             }
             Write::Pointer(false) | Write::Alternative(None) => {
                 self.drop_below(pos, key, item.depth, 0, true, edits);
             }
             Write::Alternative(Some(alternative)) => {
-                let same = self.live_at(pos, key, edits)
-                    && self.values[pos] == Value::Pointer(Some(alternative));
-                if !same {
-                    let value = Value::Pointer(Some(alternative));
+                let value = Value::Pointer(Some(alternative));
+                if !(self.live_at(pos, key, edits) && self.values[pos] == value) {
                     staged.add(value_bytes(&value))?;
                     self.drop_below(pos, key, item.depth, 0, false, edits);
                     self.put(pos, key, value, edits);
                 }
             }
         }
+        Ok(())
+    }
+
+    fn stage_put(
+        &self,
+        position: usize,
+        key: u64,
+        value: Value,
+        edits: &mut Edits,
+        staged: &mut StagingReservation,
+    ) -> Result<(), OverBudget> {
+        staged.add(value_bytes(&value))?;
+        self.put(position, key, value, edits);
         Ok(())
     }
 
@@ -462,33 +468,26 @@ impl Edits {
             .flat_map(|range| state.values[range.clone()].iter())
             .map(value_bytes)
             .sum();
-        let over_bytes = || OverBudget::Bytes {
-            limit: state.budget.limit_bytes,
-        };
-        let mut added_bytes = self
-            .inserts
-            .iter()
-            .try_fold(0usize, |acc, insert| {
-                acc.checked_add(value_bytes(&insert.value))
-            })
-            .ok_or_else(over_bytes)?;
-        for (position, value) in &self.updates {
-            removed_bytes += value_bytes(&state.values[*position]);
-            added_bytes = added_bytes
-                .checked_add(value_bytes(value))
-                .ok_or_else(over_bytes)?;
+        for &(position, _) in &self.updates {
+            removed_bytes += value_bytes(&state.values[position]);
         }
         let reserved_values = added_values.saturating_sub(removed_values);
         if reserved_values > 0 {
             state.budget.reserve(reserved_values, 0)?;
         }
-        let staged_bytes = staged.into_bytes();
-        debug_assert_eq!(added_bytes, staged_bytes);
-        if let Some(excess) = staged_bytes.checked_sub(added_bytes)
-            && excess > 0
-        {
-            state.budget.release(0, excess);
-        }
+        let added_bytes = staged.into_bytes();
+        debug_assert_eq!(
+            added_bytes,
+            self.inserts
+                .iter()
+                .map(|insert| value_bytes(&insert.value))
+                .sum::<usize>()
+                + self
+                    .updates
+                    .iter()
+                    .map(|(_, value)| value_bytes(value))
+                    .sum::<usize>()
+        );
         let reservation = (reserved_values > 0 || added_bytes > 0)
             .then(|| (state.budget.clone(), reserved_values, added_bytes));
         Ok(PreparedEdits {

@@ -43,20 +43,11 @@ const VECTOR_TYPES: [&str; 3] = [
     "CUtlVectorEmbeddedNetworkVar",
 ];
 
-/// Who a symbol index is read for, for the error message.
-#[derive(Clone, Copy)]
-enum Owner {
-    Field(usize),
-    Serializer(usize),
-}
-
-impl std::fmt::Display for Owner {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Field(index) => write!(formatter, "field {index}"),
-            Self::Serializer(index) => write!(formatter, "serializer {index}"),
-        }
+fn check_limit(count: usize, limit: usize, what: &'static str) -> Result<(), SerializerError> {
+    if count > limit {
+        return Err(SerializerError::Limit { what, count, limit });
     }
+    Ok(())
 }
 
 struct Symbols<'m>(Vec<&'m str>);
@@ -66,13 +57,7 @@ impl<'m> Symbols<'m> {
         let mut symbols = Vec::new();
         for symbol in message.symbols() {
             let symbol = symbol?;
-            if symbols.len() >= limits.max_symbols {
-                return Err(SerializerError::Limit {
-                    what: "symbols",
-                    count: symbols.len() + 1,
-                    limit: limits.max_symbols,
-                });
-            }
+            check_limit(symbols.len() + 1, limits.max_symbols, "symbols")?;
             if symbol.len() > limits.max_symbol_bytes {
                 return Err(SerializerError::SymbolTooLong {
                     index: symbols.len(),
@@ -89,7 +74,7 @@ impl<'m> Symbols<'m> {
     fn get(
         &self,
         index: Option<i32>,
-        owner: Owner,
+        owner: (&'static str, usize),
         what: &'static str,
     ) -> Result<&'m str, SerializerError> {
         let index = index.unwrap_or(0);
@@ -98,11 +83,22 @@ impl<'m> Symbols<'m> {
             .and_then(|position| self.0.get(position))
             .copied()
             .ok_or_else(|| SerializerError::SymbolIndex {
-                owner: owner.to_string(),
+                owner: format!("{} {}", owner.0, owner.1),
                 what,
                 index,
                 symbols: self.0.len(),
             })
+    }
+
+    fn get_opt(
+        &self,
+        index: Option<i32>,
+        owner: (&'static str, usize),
+        what: &'static str,
+    ) -> Result<Option<&'m str>, SerializerError> {
+        index
+            .map(|sym| self.get(Some(sym), owner, what))
+            .transpose()
     }
 }
 
@@ -137,7 +133,7 @@ impl<'m> FieldData<'m> {
         symbols: &Symbols<'m>,
         limits: &Limits,
     ) -> Result<Self, SerializerError> {
-        let owner = Owner::Field(index);
+        let owner = ("field", index);
         let name = symbols.get(entry.var_name_sym, owner, "var_name_sym")?;
         let type_name = symbols.get(entry.var_type_sym, owner, "var_type_sym")?;
         let field_type =
@@ -158,13 +154,11 @@ impl<'m> FieldData<'m> {
             alternatives.push((first, version));
             for alternative in entry.polymorphic_types() {
                 let alternative = alternative?;
-                if alternatives.len() >= max_alternatives {
-                    return Err(SerializerError::Limit {
-                        what: "polymorphic types of a field",
-                        count: alternatives.len() + 1,
-                        limit: max_alternatives,
-                    });
-                }
+                check_limit(
+                    alternatives.len() + 1,
+                    max_alternatives,
+                    "polymorphic types of a field",
+                )?;
                 alternatives.push((
                     symbols.get(
                         alternative.polymorphic_field_serializer_name_sym,
@@ -178,14 +172,9 @@ impl<'m> FieldData<'m> {
             }
         }
 
-        let encoder = entry
-            .var_encoder_sym
-            .map(|symbol| symbols.get(Some(symbol), owner, "var_encoder_sym"))
-            .transpose()?;
-        let var_serializer = entry
-            .var_serializer_sym
-            .map(|symbol| symbols.get(Some(symbol), owner, "var_serializer_sym"))
-            .transpose()?;
+        let encoder = symbols.get_opt(entry.var_encoder_sym, owner, "var_encoder_sym")?;
+        let var_serializer =
+            symbols.get_opt(entry.var_serializer_sym, owner, "var_serializer_sym")?;
         Ok(Self {
             name,
             category: category(&field_type, serializer.is_some()),
@@ -219,28 +208,23 @@ fn category(field_type: &FieldType, names_serializer: bool) -> Category {
 
 /// The quirks of the data, see the module comment.
 fn apply_quirks(data: &mut FieldData<'_>) {
-    match data.name {
-        "m_flRuneTime" => {
-            if data.encoding.high_value == Some(f32::MAX)
-                && data.encoding.low_value == Some(-f32::MAX)
-            {
-                data.encoding.low_value = None;
-                data.encoding.high_value = None;
-            }
-        }
-        "m_flSimulationTime" | "m_flAnimTime" => {
-            data.field_type = FieldType::parse("uint32").expect("uint32 is a type name");
-        }
-        _ => {}
+    if data.name == "m_flRuneTime"
+        && data.encoding.high_value == Some(f32::MAX)
+        && data.encoding.low_value == Some(-f32::MAX)
+    {
+        data.encoding.low_value = None;
+        data.encoding.high_value = None;
     }
-    if matches!(
-        data.var_serializer,
-        Some(
-            "simulationTimeSerializer"
-                | "funcRotatingSimulationTimeSerializer"
-                | "animTimeSerializer"
+    if matches!(data.name, "m_flSimulationTime" | "m_flAnimTime")
+        || matches!(
+            data.var_serializer,
+            Some(
+                "simulationTimeSerializer"
+                    | "funcRotatingSimulationTimeSerializer"
+                    | "animTimeSerializer"
+            )
         )
-    ) {
+    {
         data.field_type = FieldType::parse("uint32").expect("uint32 is a type name");
     }
 }
@@ -392,13 +376,7 @@ pub(super) fn build(
 
     let mut data = Vec::new();
     for (index, entry) in message.fields().enumerate() {
-        if data.len() >= limits.max_serializer_fields {
-            return Err(SerializerError::Limit {
-                what: "fields",
-                count: data.len() + 1,
-                limit: limits.max_serializer_fields,
-            });
-        }
+        check_limit(data.len() + 1, limits.max_serializer_fields, "fields")?;
         data.push(FieldData::read(&entry?, index, &symbols, limits)?);
     }
 
@@ -414,14 +392,8 @@ pub(super) fn build(
     let mut listed = 0usize;
     for (position, entry) in message.serializers().enumerate() {
         let entry = entry?;
-        if position >= limits.max_serializers {
-            return Err(SerializerError::Limit {
-                what: "serializers",
-                count: position + 1,
-                limit: limits.max_serializers,
-            });
-        }
-        let owner = Owner::Serializer(position);
+        check_limit(position + 1, limits.max_serializers, "serializers")?;
+        let owner = ("serializer", position);
         let name = builder
             .symbols
             .get(entry.serializer_name_sym, owner, "serializer_name_sym")?;
@@ -430,13 +402,7 @@ pub(super) fn build(
         for (listing, index) in entry.fields_index().enumerate() {
             let index = index?;
             listed += 1;
-            if listed > limits.max_field_listings {
-                return Err(SerializerError::Limit {
-                    what: "field listings",
-                    count: listed,
-                    limit: limits.max_field_listings,
-                });
-            }
+            check_limit(listed, limits.max_field_listings, "field listings")?;
             let field = usize::try_from(index)
                 .ok()
                 .filter(|&field| field < builder.data.len())

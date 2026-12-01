@@ -96,24 +96,16 @@ impl FieldValue<'_> for CombatLogKind {
     const WIRE_TYPE: u8 = protobuf::VARINT;
 
     fn from_value(field: u32, value: Value<'_>) -> Result<Self, Fault> {
-        match value {
-            // Protobuf enums are signed 32-bit values; negative values are sign-extended to 64 bits
-            // on the wire, so `number as i64` preserves valid negative enums (e.g. -1) while
-            // rejecting values outside `i32::MIN..=i32::MAX`.
-            Value::Varint(number) => {
-                i32::try_from(number as i64)
-                    .map(Self)
-                    .map_err(|_| Fault::VarintOverflow {
-                        what: Self::PROTO_TYPE,
-                        bits: 32,
-                    })
-            }
-            other => Err(Fault::ProtobufUnexpectedWireType {
-                field,
-                found: other.wire_type(),
-                expected: Self::WIRE_TYPE,
-            }),
-        }
+        // Protobuf enums are signed 32-bit values; negative values are sign-extended to 64 bits
+        // on the wire, so `number as i64` preserves valid negative enums (e.g. -1) while
+        // rejecting values outside `i32::MIN..=i32::MAX`.
+        let number = u64::from_value(field, value)?;
+        i32::try_from(number as i64)
+            .map(Self)
+            .map_err(|_| Fault::VarintOverflow {
+                what: Self::PROTO_TYPE,
+                bits: 32,
+            })
     }
 }
 
@@ -300,9 +292,7 @@ impl<'a> CombatLogNames<'a> {
     /// of range, or the entry key is not valid UTF-8.
     #[must_use]
     pub fn get(&self, index: Option<u32>) -> Option<&'a str> {
-        let index = usize::try_from(index?).ok()?;
-        let entry = self.table?.get(index)?;
-        std::str::from_utf8(entry.key).ok()
+        self.table?.key_str(usize::try_from(index?).ok()?)
     }
 
     /// Resolves a raw `u32` index against `"CombatLogNames"`.

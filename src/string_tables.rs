@@ -308,52 +308,58 @@ impl StringTables {
         self.key_str("CooldownNames", index)
     }
 
+    fn decode_entry<'a, T>(
+        &'a self,
+        table: &str,
+        index: usize,
+        decode: fn(&'a [u8]) -> Result<T, MessageError>,
+    ) -> Option<Result<T, MessageError>> {
+        let bytes = self
+            .by_name(table)?
+            .get(index)?
+            .value
+            .filter(|b| !b.is_empty())?;
+        Some(decode(bytes))
+    }
+
+    fn decode_entries<'a, T: 'a>(
+        &'a self,
+        table: &str,
+        decode: fn(&'a [u8]) -> Result<T, MessageError>,
+    ) -> impl Iterator<Item = (usize, Result<T, MessageError>)> + 'a {
+        self.by_name(table)
+            .into_iter()
+            .flat_map(Table::entries)
+            .filter_map(move |entry| {
+                let bytes = entry.value.filter(|b| !b.is_empty())?;
+                Some((entry.index, decode(bytes)))
+            })
+    }
+
     /// Decodes a `"userinfo"` string-table slot as [`PlayerInfo`] (`CMsgPlayerInfo`).
     /// Returns `None` if the table or slot is absent or carries no payload bytes.
     pub fn player_info(&self, index: usize) -> Option<Result<PlayerInfo<'_>, MessageError>> {
-        let value = self
-            .by_name("userinfo")?
-            .get(index)?
-            .value
-            .filter(|bytes| !bytes.is_empty())?;
-        Some(PlayerInfo::decode(value))
+        self.decode_entry("userinfo", index, PlayerInfo::decode)
     }
 
     /// Iterates non-empty `"userinfo"` entries as `(slot_index, Result<PlayerInfo, MessageError>)`.
     pub fn player_infos(
         &self,
     ) -> impl Iterator<Item = (usize, Result<PlayerInfo<'_>, MessageError>)> + '_ {
-        self.by_name("userinfo")
-            .into_iter()
-            .flat_map(Table::entries)
-            .filter_map(|entry| {
-                let bytes = entry.value.filter(|bytes| !bytes.is_empty())?;
-                Some((entry.index, PlayerInfo::decode(bytes)))
-            })
+        self.decode_entries("userinfo", PlayerInfo::decode)
     }
 
     /// Decodes an `"EconItems"` string-table slot as [`EconItem`] (`CSOEconItem`).
     /// Returns `None` if the table or slot is absent or carries no payload bytes.
     pub fn econ_item(&self, index: usize) -> Option<Result<EconItem<'_>, MessageError>> {
-        let value = self
-            .by_name("EconItems")?
-            .get(index)?
-            .value
-            .filter(|bytes| !bytes.is_empty())?;
-        Some(EconItem::decode(value))
+        self.decode_entry("EconItems", index, EconItem::decode)
     }
 
     /// Iterates non-empty `"EconItems"` entries as `(slot_index, Result<EconItem, MessageError>)`.
     pub fn econ_items(
         &self,
     ) -> impl Iterator<Item = (usize, Result<EconItem<'_>, MessageError>)> + '_ {
-        self.by_name("EconItems")
-            .into_iter()
-            .flat_map(Table::entries)
-            .filter_map(|entry| {
-                let bytes = entry.value.filter(|bytes| !bytes.is_empty())?;
-                Some((entry.index, EconItem::decode(bytes)))
-            })
+        self.decode_entries("EconItems", EconItem::decode)
     }
 
     /// Reads the server's query port (`"QueryPort"`) from the `"server_query_info"` string table,
@@ -447,50 +453,20 @@ impl StringTables {
             for item in snapshot_table.items() {
                 let item = item.map_err(snapshot_error)?;
                 if entries.len() >= entry_limit {
-                    return Err(fail(Fault::StringTableLimit {
-                        what: "entries in a table",
-                        limit: entry_limit as u64,
-                    }));
+                    return Err(fail(limit_err("entries in a table", entry_limit)));
                 }
                 let key = item.str.unwrap_or_default().as_bytes();
-                if key.len() > MAX_KEY_BYTES {
-                    return Err(fail(Fault::StringTableLimit {
-                        what: "bytes in a key",
-                        limit: MAX_KEY_BYTES as u64,
-                    }));
-                }
                 let data = item.data.unwrap_or_default();
-                if data.len() > value_limit {
-                    return Err(fail(Fault::StringTableLimit {
-                        what: "bytes in a value",
-                        limit: value_limit as u64,
-                    }));
-                }
-                let item_cost = ENTRY_OVERHEAD_BYTES
-                    .checked_add(key.len())
-                    .and_then(|n| n.checked_add(data.len()))
-                    .ok_or_else(|| {
-                        fail(Fault::StringTableLimit {
-                            what: "bytes in all string tables",
-                            limit: total_limit as u64,
-                        })
-                    })?;
-                table_cost = table_cost.checked_add(item_cost).ok_or_else(|| {
-                    fail(Fault::StringTableLimit {
-                        what: "bytes in all string tables",
-                        limit: total_limit as u64,
+                check_item_bounds(key, Some(data), value_limit).map_err(fail)?;
+                let item_cost = entry_cost(key.len(), data.len(), total_limit).map_err(fail)?;
+                table_cost = table_cost
+                    .checked_add(item_cost)
+                    .filter(|&cost| {
+                        base_bytes
+                            .checked_add(cost)
+                            .is_some_and(|t| t <= total_limit)
                     })
-                })?;
-                let candidate_total = base_bytes
-                    .checked_add(table_cost)
-                    .filter(|&total| total <= total_limit)
-                    .ok_or_else(|| {
-                        fail(Fault::StringTableLimit {
-                            what: "bytes in all string tables",
-                            limit: total_limit as u64,
-                        })
-                    })?;
-                let _ = candidate_total;
+                    .ok_or_else(|| fail(limit_err("bytes in all string tables", total_limit)))?;
 
                 next_revision = next_revision.wrapping_add(1);
                 let index = entries.len();
@@ -574,10 +550,10 @@ impl StringTables {
             .checked_add(name.len())
             .filter(|&total| total <= self.limits.max_string_tables_bytes)
             .ok_or_else(|| {
-                fail(Fault::StringTableLimit {
-                    what: "bytes in all string tables",
-                    limit: self.limits.max_string_tables_bytes as u64,
-                })
+                fail(limit_err(
+                    "bytes in all string tables",
+                    self.limits.max_string_tables_bytes,
+                ))
             })?;
         let (table, data, count) = self.prepare(message).map_err(fail)?;
         self.stored_bytes = next_bytes;
@@ -600,10 +576,7 @@ impl StringTables {
     ) -> Result<(Table, Cow<'m, [u8]>, usize), Fault> {
         let name = message.name.unwrap_or_default();
         if self.tables.len() >= self.limits.max_string_tables {
-            return Err(Fault::StringTableLimit {
-                what: "string tables",
-                limit: self.limits.max_string_tables as u64,
-            });
+            return Err(limit_err("string tables", self.limits.max_string_tables));
         }
         if self.by_name(name).is_some() {
             return Err(Fault::StringTableDuplicate { name: name.into() });
@@ -650,10 +623,10 @@ impl StringTables {
         let count =
             usize::try_from(value).map_err(|_| Fault::StringTableNegative { what, value })?;
         if count > self.limits.max_string_table_entries {
-            return Err(Fault::StringTableLimit {
-                what: "entries in a message",
-                limit: self.limits.max_string_table_entries as u64,
-            });
+            return Err(limit_err(
+                "entries in a message",
+                self.limits.max_string_table_entries,
+            ));
         }
         Ok(count)
     }
@@ -732,20 +705,7 @@ impl StringTables {
         for item in snapshot.items() {
             let item = item.map_err(snapshot_error)?;
             let key = item.str.unwrap_or_default().as_bytes();
-            if key.len() > MAX_KEY_BYTES {
-                return Err(fail(Fault::StringTableLimit {
-                    what: "bytes in a key",
-                    limit: MAX_KEY_BYTES as u64,
-                }));
-            }
-            if let Some(data) = item.data
-                && data.len() > value_limit
-            {
-                return Err(fail(Fault::StringTableLimit {
-                    what: "bytes in a value",
-                    limit: value_limit as u64,
-                }));
-            }
+            check_item_bounds(key, item.data, value_limit).map_err(fail)?;
             if seen < existing {
                 store.check_key(seen, Some(key)).map_err(fail)?;
                 if let Some(data) = item.data {
@@ -794,14 +754,35 @@ impl StringTables {
     }
 }
 
+fn limit_err(what: &'static str, limit: usize) -> Fault {
+    Fault::StringTableLimit {
+        what,
+        limit: limit as u64,
+    }
+}
+
+fn check_item_bounds(key: &[u8], data: Option<&[u8]>, value_limit: usize) -> Result<(), Fault> {
+    if key.len() > MAX_KEY_BYTES {
+        return Err(limit_err("bytes in a key", MAX_KEY_BYTES));
+    }
+    if data.is_some_and(|d| d.len() > value_limit) {
+        return Err(limit_err("bytes in a value", value_limit));
+    }
+    Ok(())
+}
+
+fn entry_cost(key_len: usize, value_len: usize, total_limit: usize) -> Result<usize, Fault> {
+    ENTRY_OVERHEAD_BYTES
+        .checked_add(key_len)
+        .and_then(|n| n.checked_add(value_len))
+        .ok_or_else(|| limit_err("bytes in all string tables", total_limit))
+}
+
 fn check_table_name(name: &str) -> Result<(), StringTableError> {
     if name.len() > MAX_TABLE_NAME_BYTES {
         return Err(StringTableError::new(
             format_table_name(name),
-            Fault::StringTableLimit {
-                what: "bytes in a table name",
-                limit: MAX_TABLE_NAME_BYTES as u64,
-            },
+            limit_err("bytes in a table name", MAX_TABLE_NAME_BYTES),
         ));
     }
     Ok(())
@@ -865,9 +846,11 @@ impl<'a> Store<'a> {
         let total = (*self.stored_bytes - released)
             .checked_add(added)
             .filter(|&total| total <= self.limits.max_string_tables_bytes)
-            .ok_or(Fault::StringTableLimit {
-                what: "bytes in all string tables",
-                limit: self.limits.max_string_tables_bytes as u64,
+            .ok_or_else(|| {
+                limit_err(
+                    "bytes in all string tables",
+                    self.limits.max_string_tables_bytes,
+                )
             })?;
         *self.stored_bytes = total;
         Ok(())
@@ -890,18 +873,16 @@ impl<'a> Store<'a> {
     fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), Fault> {
         let index = self.table.entries.len();
         if index >= self.limits.max_string_table_entries {
-            return Err(Fault::StringTableLimit {
-                what: "entries in a table",
-                limit: self.limits.max_string_table_entries as u64,
-            });
+            return Err(limit_err(
+                "entries in a table",
+                self.limits.max_string_table_entries,
+            ));
         }
-        let cost = ENTRY_OVERHEAD_BYTES
-            .checked_add(key.len())
-            .and_then(|n| n.checked_add(value.map_or(0, <[u8]>::len)))
-            .ok_or(Fault::StringTableLimit {
-                what: "bytes in all string tables",
-                limit: self.limits.max_string_tables_bytes as u64,
-            })?;
+        let cost = entry_cost(
+            key.len(),
+            value.map_or(0, <[u8]>::len),
+            self.limits.max_string_tables_bytes,
+        )?;
         self.charge(0, cost)?;
         let revision = self.next_revision();
         let stored = Stored {
@@ -942,7 +923,7 @@ impl<'d> EntryDecoder<'d> {
 
     /// Reads entry number `entry` of the message and stores it; gives its index in the table.
     fn read(&mut self, store: &mut Store<'_>, entry: usize) -> Result<usize, Fault> {
-        self.index += if self.reader.read_bits(1)? == 1 {
+        self.index += if self.reader.read_bit()? {
             1
         } else {
             i64::from(self.reader.read_varint32()?) + 2
@@ -973,10 +954,10 @@ impl<'d> EntryDecoder<'d> {
     /// Reads the key into `self.key`; gives whether the entry has one.
     fn read_key(&mut self, table: &Table, entry: usize) -> Result<bool, Fault> {
         self.key.clear();
-        if self.reader.read_bits(1)? == 0 {
+        if !self.reader.read_bit()? {
             return Ok(false);
         }
-        if self.reader.read_bits(1)? == 1 {
+        if self.reader.read_bit()? {
             // The offset counts from the oldest key once the history has wrapped round.
             let base = if entry > KEY_HISTORY_SIZE { entry } else { 0 };
             let offset = self.reader.read_bits(KEY_HISTORY_BITS)? as usize;
@@ -997,17 +978,14 @@ impl<'d> EntryDecoder<'d> {
         }
         let remaining = MAX_KEY_BYTES.saturating_sub(self.key.len());
         if !self.reader.read_terminated(&mut self.key, remaining)? {
-            return Err(Fault::StringTableLimit {
-                what: "bytes in a key",
-                limit: MAX_KEY_BYTES as u64,
-            });
+            return Err(limit_err("bytes in a key", MAX_KEY_BYTES));
         }
         Ok(true)
     }
 
     /// Reads the value into `self.value`; gives whether the entry has one.
     fn read_value(&mut self, store: &Store<'_>) -> Result<bool, Fault> {
-        if self.reader.read_bits(1)? == 0 {
+        if !self.reader.read_bit()? {
             return Ok(false);
         }
         let table = &store.table;
@@ -1016,7 +994,7 @@ impl<'d> EntryDecoder<'d> {
             u64::from(table.user_data_size_bits.unsigned_abs())
         } else {
             if table.flags & COMPRESSED_VALUES_FLAG != 0 {
-                compressed = self.reader.read_bits(1)? == 1;
+                compressed = self.reader.read_bit()?;
             }
             let bytes = if table.varint_bit_counts {
                 self.reader.read_ubitvar()?
@@ -1027,10 +1005,7 @@ impl<'d> EntryDecoder<'d> {
         };
         let limit = store.limits.max_string_table_value_bytes;
         if bits.div_ceil(8) > limit as u64 {
-            return Err(Fault::StringTableLimit {
-                what: "bytes in a value",
-                limit: limit as u64,
-            });
+            return Err(limit_err("bytes in a value", limit));
         }
         self.value.clear();
         self.reader.read_bits_into(bits, &mut self.value)?;

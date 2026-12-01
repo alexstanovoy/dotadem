@@ -1,7 +1,9 @@
 //! Reading one entity update: the list of field paths, then the value of each.
 
 use super::EntityFault;
-use super::state::{Edits, Item, PreparedEdits, StagingReservation, State, Write, pack};
+use super::state::{
+    ENTRY_BASE_BYTES, Edits, Item, PreparedEdits, StagingReservation, State, Write, pack,
+};
 use crate::bits::BitReader;
 use crate::decoder::{Decoder, MAX_BLOB_BYTES, Value};
 use crate::error::Fault;
@@ -64,7 +66,7 @@ pub(super) fn stage_update(
     read_field_paths(reader, &mut scratch.paths).map_err(EntityFault::Bits)?;
     let mut staged = StagingReservation::new(state.budget());
     let mut edits = scratch.recycled_edits.pop().unwrap_or_default();
-    if let Err(error) = decode_items(
+    let prepared = decode_items(
         serializers,
         root,
         reader,
@@ -72,11 +74,8 @@ pub(super) fn stage_update(
         scratch,
         &mut edits,
         &mut staged,
-    ) {
-        scratch.trim();
-        return Err(error);
-    }
-    let prepared = edits.prepare(state, staged).map_err(Into::into);
+    )
+    .and_then(|()| edits.prepare(state, staged).map_err(Into::into));
     scratch.trim();
     prepared
 }
@@ -153,10 +152,9 @@ fn decode_bounded_value(
     path: FieldPath,
     staged: &StagingReservation,
 ) -> Result<Value, EntityFault> {
-    let entry_base = std::mem::size_of::<u64>() + std::mem::size_of::<Value>();
     let blob_cap = staged
         .remaining_bytes()
-        .saturating_sub(entry_base)
+        .saturating_sub(ENTRY_BASE_BYTES)
         .min(MAX_BLOB_BYTES);
     decoder
         .decode_with_limits(reader, blob_cap, false)

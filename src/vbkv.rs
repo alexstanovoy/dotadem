@@ -250,30 +250,30 @@ impl<'a> VbkvReader<'a> {
                 self.depth += 1;
                 KeyValueEvent::BeginSection { name }
             }
-            TYPE_STRING => {
-                let value = self.read_cstr("string value")?;
-                KeyValueEvent::String { name, value }
-            }
-            TYPE_I32 => {
-                let value = i32::from_le_bytes(self.read_bytes("int32 value")?);
-                KeyValueEvent::I32 { name, value }
-            }
-            TYPE_F32 => {
-                let value = f32::from_le_bytes(self.read_bytes("float value")?);
-                KeyValueEvent::F32 { name, value }
-            }
-            TYPE_PTR => {
-                let value = u32::from_le_bytes(self.read_bytes("ptr value")?);
-                KeyValueEvent::Ptr { name, value }
-            }
-            TYPE_COLOR => {
-                let value = self.read_bytes("color value")?;
-                KeyValueEvent::Color { name, value }
-            }
-            TYPE_U64 => {
-                let value = u64::from_le_bytes(self.read_bytes("uint64 value")?);
-                KeyValueEvent::U64 { name, value }
-            }
+            TYPE_STRING => KeyValueEvent::String {
+                name,
+                value: self.read_cstr("string value")?,
+            },
+            TYPE_I32 => KeyValueEvent::I32 {
+                name,
+                value: i32::from_le_bytes(self.read_bytes("int32 value")?),
+            },
+            TYPE_F32 => KeyValueEvent::F32 {
+                name,
+                value: f32::from_le_bytes(self.read_bytes("float value")?),
+            },
+            TYPE_PTR => KeyValueEvent::Ptr {
+                name,
+                value: u32::from_le_bytes(self.read_bytes("ptr value")?),
+            },
+            TYPE_COLOR => KeyValueEvent::Color {
+                name,
+                value: self.read_bytes("color value")?,
+            },
+            TYPE_U64 => KeyValueEvent::U64 {
+                name,
+                value: u64::from_le_bytes(self.read_bytes("uint64 value")?),
+            },
             _ => {
                 return Err(VbkvError::UnknownType {
                     tag,

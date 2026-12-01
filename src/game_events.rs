@@ -148,7 +148,7 @@ impl<'a> DecodedGameEvent<'a> {
     #[must_use]
     pub fn str(&self, name: &str) -> Option<&'a str> {
         match self.get(name)? {
-            GameEventValue::String(value) => Some(value),
+            GameEventValue::String(v) => Some(v),
             _ => None,
         }
     }
@@ -157,9 +157,7 @@ impl<'a> DecodedGameEvent<'a> {
     #[must_use]
     pub fn i32(&self, name: &str) -> Option<i32> {
         match self.get(name)? {
-            GameEventValue::Long(value)
-            | GameEventValue::Short(value)
-            | GameEventValue::Byte(value) => Some(value),
+            GameEventValue::Long(v) | GameEventValue::Short(v) | GameEventValue::Byte(v) => Some(v),
             _ => None,
         }
     }
@@ -168,7 +166,7 @@ impl<'a> DecodedGameEvent<'a> {
     #[must_use]
     pub fn f32(&self, name: &str) -> Option<f32> {
         match self.get(name)? {
-            GameEventValue::Float(value) => Some(value),
+            GameEventValue::Float(v) => Some(v),
             _ => None,
         }
     }
@@ -177,7 +175,7 @@ impl<'a> DecodedGameEvent<'a> {
     #[must_use]
     pub fn bool(&self, name: &str) -> Option<bool> {
         match self.get(name)? {
-            GameEventValue::Bool(value) => Some(value),
+            GameEventValue::Bool(v) => Some(v),
             _ => None,
         }
     }
@@ -186,7 +184,7 @@ impl<'a> DecodedGameEvent<'a> {
     #[must_use]
     pub fn u64(&self, name: &str) -> Option<u64> {
         match self.get(name)? {
-            GameEventValue::U64(value) => Some(value),
+            GameEventValue::U64(v) => Some(v),
             _ => None,
         }
     }
@@ -262,14 +260,12 @@ impl GameEvents {
             let event_id = descriptor.eventid.ok_or(GameEventError::MissingEventId)?;
             let name = descriptor.name.unwrap_or("");
 
-            if !staged.contains_key(&event_id)
-                && staged.len() >= self.limits.max_game_event_descriptors
-            {
-                return Err(GameEventError::Limit {
-                    what: "game event descriptors",
-                    limit: self.limits.max_game_event_descriptors,
-                });
-            }
+            check_limit(
+                !staged.contains_key(&event_id)
+                    && staged.len() >= self.limits.max_game_event_descriptors,
+                "game event descriptors",
+                self.limits.max_game_event_descriptors,
+            )?;
 
             // A duplicate eventid overwrites the earlier descriptor in `staged`, reclaiming its
             // byte cost rather than counting twice against `max_game_event_descriptors`.
@@ -281,22 +277,20 @@ impl GameEvents {
 
             for key in descriptor.keys() {
                 let key = key?;
-                if keys.len() >= self.limits.max_game_event_keys {
-                    return Err(GameEventError::Limit {
-                        what: "game event keys",
-                        limit: self.limits.max_game_event_keys,
-                    });
-                }
+                check_limit(
+                    keys.len() >= self.limits.max_game_event_keys,
+                    "game event keys",
+                    self.limits.max_game_event_keys,
+                )?;
                 let key_name = key.name.unwrap_or("");
                 entry_bytes = entry_bytes
                     .saturating_add(KEY_OVERHEAD_BYTES)
                     .saturating_add(key_name.len());
-                if base_bytes.saturating_add(entry_bytes) > self.limits.max_game_events_bytes {
-                    return Err(GameEventError::Limit {
-                        what: "game events bytes",
-                        limit: self.limits.max_game_events_bytes,
-                    });
-                }
+                check_limit(
+                    base_bytes.saturating_add(entry_bytes) > self.limits.max_game_events_bytes,
+                    "game events bytes",
+                    self.limits.max_game_events_bytes,
+                )?;
                 keys.push(DescriptorKey {
                     key_type: key.key_type.unwrap_or(0),
                     name: key_name.into(),
@@ -304,12 +298,11 @@ impl GameEvents {
             }
 
             let next_bytes = base_bytes.saturating_add(entry_bytes);
-            if next_bytes > self.limits.max_game_events_bytes {
-                return Err(GameEventError::Limit {
-                    what: "game events bytes",
-                    limit: self.limits.max_game_events_bytes,
-                });
-            }
+            check_limit(
+                next_bytes > self.limits.max_game_events_bytes,
+                "game events bytes",
+                self.limits.max_game_events_bytes,
+            )?;
 
             staged.insert(
                 event_id,
@@ -362,12 +355,11 @@ impl GameEvents {
 
         let mut fields = Vec::new();
         for (index, key) in event.keys().enumerate() {
-            if index >= self.limits.max_game_event_keys {
-                return Err(GameEventError::Limit {
-                    what: "game event keys",
-                    limit: self.limits.max_game_event_keys,
-                });
-            }
+            check_limit(
+                index >= self.limits.max_game_event_keys,
+                "game event keys",
+                self.limits.max_game_event_keys,
+            )?;
             let key = key?;
             let name = descriptor
                 .keys
@@ -388,59 +380,42 @@ impl GameEvents {
     }
 }
 
-fn descriptor_cost(descriptor: &Descriptor) -> usize {
-    let mut bytes = DESCRIPTOR_OVERHEAD_BYTES.saturating_add(descriptor.name.len());
-    for key in &descriptor.keys {
-        bytes = bytes
-            .saturating_add(KEY_OVERHEAD_BYTES)
-            .saturating_add(key.name.len());
+fn check_limit(exceeded: bool, what: &'static str, limit: usize) -> Result<(), GameEventError> {
+    if exceeded {
+        return Err(GameEventError::Limit { what, limit });
     }
-    bytes
+    Ok(())
+}
+
+fn descriptor_cost(descriptor: &Descriptor) -> usize {
+    descriptor.keys.iter().fold(
+        DESCRIPTOR_OVERHEAD_BYTES.saturating_add(descriptor.name.len()),
+        |acc, key| {
+            acc.saturating_add(KEY_OVERHEAD_BYTES)
+                .saturating_add(key.name.len())
+        },
+    )
 }
 
 fn decode_key_value<'a>(key: &GameEventKey<'a>) -> GameEventValue<'a> {
+    use GameEventValue as V;
     match key.key_type {
-        Some(1) => key
+        Some(1) => key.val_string.map_or(V::Empty, V::String),
+        Some(2) => key.val_float.map_or(V::Empty, V::Float),
+        Some(3) => key.val_long.map_or(V::Empty, V::Long),
+        Some(4) => key.val_short.map_or(V::Empty, V::Short),
+        Some(5) => key.val_byte.map_or(V::Empty, V::Byte),
+        Some(6) => key.val_bool.map_or(V::Empty, V::Bool),
+        Some(7) => key.val_uint64.map_or(V::Empty, V::U64),
+        _ => key
             .val_string
-            .map_or(GameEventValue::Empty, GameEventValue::String),
-        Some(2) => key
-            .val_float
-            .map_or(GameEventValue::Empty, GameEventValue::Float),
-        Some(3) => key
-            .val_long
-            .map_or(GameEventValue::Empty, GameEventValue::Long),
-        Some(4) => key
-            .val_short
-            .map_or(GameEventValue::Empty, GameEventValue::Short),
-        Some(5) => key
-            .val_byte
-            .map_or(GameEventValue::Empty, GameEventValue::Byte),
-        Some(6) => key
-            .val_bool
-            .map_or(GameEventValue::Empty, GameEventValue::Bool),
-        Some(7) => key
-            .val_uint64
-            .map_or(GameEventValue::Empty, GameEventValue::U64),
-        _ => fallback_key_value(key),
-    }
-}
-
-fn fallback_key_value<'a>(key: &GameEventKey<'a>) -> GameEventValue<'a> {
-    if let Some(value) = key.val_string {
-        GameEventValue::String(value)
-    } else if let Some(value) = key.val_float {
-        GameEventValue::Float(value)
-    } else if let Some(value) = key.val_long {
-        GameEventValue::Long(value)
-    } else if let Some(value) = key.val_short {
-        GameEventValue::Short(value)
-    } else if let Some(value) = key.val_byte {
-        GameEventValue::Byte(value)
-    } else if let Some(value) = key.val_bool {
-        GameEventValue::Bool(value)
-    } else if let Some(value) = key.val_uint64 {
-        GameEventValue::U64(value)
-    } else {
-        GameEventValue::Empty
+            .map(V::String)
+            .or_else(|| key.val_float.map(V::Float))
+            .or_else(|| key.val_long.map(V::Long))
+            .or_else(|| key.val_short.map(V::Short))
+            .or_else(|| key.val_byte.map(V::Byte))
+            .or_else(|| key.val_bool.map(V::Bool))
+            .or_else(|| key.val_uint64.map(V::U64))
+            .unwrap_or(V::Empty),
     }
 }

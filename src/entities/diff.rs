@@ -24,12 +24,13 @@ impl Entities {
         };
         let mut previous = old.iter_keys().peekable();
         let mut emitted = Vec::new();
+        let old_leaf_path = |old_key| {
+            let path = unpack(old_key);
+            is_leaf(old, &path).then_some(path)
+        };
         for (key, value) in new.iter_keys() {
             while let Some((old_key, _)) = previous.next_if(|&(old_key, _)| old_key < key) {
-                let path = unpack(old_key);
-                if is_leaf(old, &path) {
-                    emitted.push(path);
-                }
+                emitted.extend(old_leaf_path(old_key));
             }
             let path = unpack(key);
             let new_leaf = is_leaf(new, &path);
@@ -43,12 +44,7 @@ impl Entities {
                 emitted.push(path);
             }
         }
-        for (old_key, _) in previous {
-            let path = unpack(old_key);
-            if is_leaf(old, &path) {
-                emitted.push(path);
-            }
-        }
+        emitted.extend(previous.filter_map(|(old_key, _)| old_leaf_path(old_key)));
         emitted
     }
 }

@@ -616,12 +616,15 @@ impl Serializers {
     ) -> Result<String, PathError> {
         let mut name = String::new();
         self.walk(root, path, &mut pointer, |segment| {
+            use std::fmt::Write;
             if !name.is_empty() {
                 name.push('.');
             }
             match segment {
                 Segment::Field(field) => name.push_str(field),
-                Segment::Element(index) => name.push_str(&format!("{index:04}")),
+                Segment::Element(index) => {
+                    let _ = write!(name, "{index:04}");
+                }
             }
         })?;
         Ok(name)

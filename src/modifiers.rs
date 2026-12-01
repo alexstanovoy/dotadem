@@ -77,6 +77,11 @@ pub struct ModifierInstance {
     pub modifier_class: Option<i32>,
 }
 
+fn modifier_name_bytes(tables: &StringTables, modifier_class: Option<i32>) -> Option<&[u8]> {
+    let index = usize::try_from(modifier_class?).ok()?;
+    Some(tables.by_name("ModifierNames")?.get(index)?.key)
+}
+
 impl ModifierEntry<'_> {
     /// The identity of this modifier write, if `parent`, `index`, and `serial_num` are all set.
     #[must_use]
@@ -91,15 +96,13 @@ impl ModifierEntry<'_> {
     /// Resolves `modifier_class` against `"ModifierNames"` in `tables`.
     #[must_use]
     pub fn name<'t>(&self, tables: &'t StringTables) -> Option<&'t [u8]> {
-        let index = usize::try_from(self.modifier_class?).ok()?;
-        Some(tables.by_name("ModifierNames")?.get(index)?.key)
+        modifier_name_bytes(tables, self.modifier_class)
     }
 
     /// Resolves `modifier_class` against `"ModifierNames"` in `tables` as UTF-8.
     #[must_use]
     pub fn name_str<'t>(&self, tables: &'t StringTables) -> Option<&'t str> {
-        let index = usize::try_from(self.modifier_class?).ok()?;
-        tables.modifier_name(index)
+        std::str::from_utf8(self.name(tables)?).ok()
     }
 
     /// The parent entity handle, if present.
@@ -126,15 +129,13 @@ impl ModifierInstance {
     /// supply a name that was unavailable when the modifier arrived.
     #[must_use]
     pub fn name(self, tables: &StringTables) -> Option<&[u8]> {
-        let index = usize::try_from(self.modifier_class?).ok()?;
-        Some(tables.by_name("ModifierNames")?.get(index)?.key)
+        modifier_name_bytes(tables, self.modifier_class)
     }
 
     /// Resolves the class against `"ModifierNames"` as UTF-8.
     #[must_use]
     pub fn name_str(self, tables: &StringTables) -> Option<&str> {
-        let index = usize::try_from(self.modifier_class?).ok()?;
-        tables.modifier_name(index)
+        std::str::from_utf8(self.name(tables)?).ok()
     }
 }
 
@@ -258,14 +259,7 @@ impl<'a> ActiveModifiersTable<'a> {
         let entry = ModifierEntry::decode(value)?;
         match entry.entry_type.unwrap_or(ModifierEntryType::ACTIVE) {
             ModifierEntryType::ACTIVE => {
-                if let (Some(parent_handle), Some(index), Some(serial_num)) =
-                    (entry.parent, entry.index, entry.serial_num)
-                {
-                    let key = ModifierKey {
-                        parent_handle,
-                        index,
-                        serial_num,
-                    };
+                if let Some(key) = entry.key() {
                     *slot = Some(ModifierInstance {
                         key,
                         modifier_class: entry.modifier_class,

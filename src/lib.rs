@@ -47,6 +47,10 @@ pub use game_events::{
 };
 pub use limits::Limits;
 pub use message::{DemoMessage, Message, MessageError};
+pub use modifiers::{
+    ActiveModifiersError, ActiveModifiersTable, ModifierEntry, ModifierEntryType, ModifierInstance,
+    ModifierKey,
+};
 pub use name_hash::{resource_id, soundevent_hash};
 pub use packet::{NetMessage, PacketMessages, full_packet_messages, packet_messages};
 pub use serializers::{Classes, Serializers};

@@ -1222,3 +1222,91 @@ fn replace_snapshot_supports_shrinking_and_renaming_atomically() {
     assert!(tight.replace_snapshot(&snap, |_, _| {}).is_err());
     assert_eq!(keys(tight.by_name("t").unwrap()), ["a", "b"]);
 }
+
+#[test]
+fn string_table_name_and_modifier_entry_helpers_resolve_entries() {
+    let mut tables = StringTables::default();
+    create(
+        &mut tables,
+        "EntityNames",
+        &[entry("npc_dota_hero_axe", &[])],
+        Packing::default(),
+    )
+    .unwrap();
+    create(
+        &mut tables,
+        "UnitNames",
+        &[entry("npc_dota_creep_goodguys_melee", &[])],
+        Packing::default(),
+    )
+    .unwrap();
+    create(
+        &mut tables,
+        "ModifierNames",
+        &[entry("modifier_stunned", &[])],
+        Packing::default(),
+    )
+    .unwrap();
+    create(
+        &mut tables,
+        "CooldownNames",
+        &[entry("blink_dagger", &[])],
+        Packing::default(),
+    )
+    .unwrap();
+
+    assert_eq!(tables.entity_name(0), Some("npc_dota_hero_axe"));
+    assert_eq!(tables.unit_name(0), Some("npc_dota_creep_goodguys_melee"));
+    assert_eq!(tables.modifier_name(0), Some("modifier_stunned"));
+    assert_eq!(tables.cooldown_name(0), Some("blink_dagger"));
+    assert_eq!(tables.key_str("ModifierNames", 0), Some("modifier_stunned"));
+    assert_eq!(tables.entity_name(9), None);
+
+    let mod_bytes = message(&[
+        field_varint(1, 1),
+        field_varint(2, 100),
+        field_varint(3, 2),
+        field_varint(4, 7),
+        field_varint(5, 0),
+        field_varint(10, 200),
+        field_varint(11, 300),
+        field_varint(43, 42),
+        field_fixed32(44, 1.5f32.to_bits()),
+    ]);
+    let mod_entry = dotadem::ModifierEntry::decode(&mod_bytes).unwrap();
+    assert_eq!(
+        mod_entry.key(),
+        Some(dotadem::ModifierKey {
+            parent_handle: 100,
+            index: 2,
+            serial_num: 7,
+        })
+    );
+    assert_eq!(mod_entry.name_str(&tables), Some("modifier_stunned"));
+    assert_eq!(
+        mod_entry.parent_handle(),
+        Some(dotadem::Handle::from_raw(100))
+    );
+    assert_eq!(
+        mod_entry.caster_handle(),
+        Some(dotadem::Handle::from_raw(200))
+    );
+    assert_eq!(
+        mod_entry.ability_handle(),
+        Some(dotadem::Handle::from_raw(300))
+    );
+    assert_eq!(
+        mod_entry
+            .custom_int_values()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        vec![42]
+    );
+    assert_eq!(
+        mod_entry
+            .custom_float_values()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        vec![1.5]
+    );
+}

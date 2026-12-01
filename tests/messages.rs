@@ -583,7 +583,10 @@ fn debug_output_leaves_out_the_raw_bytes_of_the_message() {
     let bytes = field_varint(1, 5);
     let tick = net::Tick::decode(&bytes).unwrap();
     let formatted = format!("{tick:?}");
-    assert!(formatted.starts_with("Tick { tick: Some(5), "), "{formatted}");
+    assert!(
+        formatted.starts_with("Tick { tick: Some(5), "),
+        "{formatted}"
+    );
     assert!(formatted.ends_with(", .. }"), "{formatted}");
     assert!(!formatted.contains("raw"), "{formatted}");
 }
@@ -640,7 +643,10 @@ fn stop_recovery_and_file_info_picks_bans_decode() {
     assert_eq!(dota.dire_team_tag, Some("DIR"));
     let pb: Vec<_> = dota.picks_bans().collect::<Result<_, _>>().unwrap();
     assert_eq!(pb.len(), 1);
-    assert_eq!((pb[0].is_pick, pb[0].team, pb[0].hero_id), (Some(true), Some(2), Some(14)));
+    assert_eq!(
+        (pb[0].is_pick, pb[0].team, pb[0].hero_id),
+        (Some(true), Some(2), Some(14))
+    );
 }
 
 #[test]
@@ -688,7 +694,10 @@ fn newly_decoded_net_svc_um_te_and_dota_messages_decode() {
     else {
         panic!("expected SendAudio");
     };
-    assert_eq!((sa.soundname, sa.stop), (Some("announcer_killing_spree"), Some(false)));
+    assert_eq!(
+        (sa.soundname, sa.stop),
+        (Some("announcer_killing_spree"), Some(false))
+    );
 
     // TE_EffectDispatch
     let effect_data = message(&[
@@ -709,17 +718,21 @@ fn newly_decoded_net_svc_um_te_and_dota_messages_decode() {
 
     // DOTA_UM_UnitEvent (add gesture)
     let gesture = message(&[field_varint(1, 1500), field_fixed32(5, 1.0f32.to_bits())]);
-    let ue = message(&[field_varint(1, 2), field_varint(2, 512), field_bytes(5, &gesture)]);
+    let ue = message(&[
+        field_varint(1, 2),
+        field_varint(2, 512),
+        field_bytes(5, &gesture),
+    ]);
     let Message::UnitEvent(unit_ev) = Message::decode(dota_user_messages::UNIT_EVENT, &ue).unwrap()
     else {
         panic!("expected UnitEvent");
     };
-    assert_eq!(unit_ev.msg_type, Some(dotadem::message::dota::DotaUnitEventType::ADD_GESTURE));
-    assert_eq!(unit_ev.entity_index, Some(512));
     assert_eq!(
-        unit_ev.add_gesture().unwrap().unwrap().activity,
-        Some(1500)
+        unit_ev.msg_type,
+        Some(dotadem::message::dota::DotaUnitEventType::ADD_GESTURE)
     );
+    assert_eq!(unit_ev.entity_index, Some(512));
+    assert_eq!(unit_ev.add_gesture().unwrap().unwrap().activity, Some(1500));
 
     // DOTA_UM_GamerulesStateChanged & DOTA_UM_AbilitySteal & DOTA_UM_CombatLogDataHLTV
     let gs = field_varint(1, 5);
@@ -727,7 +740,11 @@ fn newly_decoded_net_svc_um_te_and_dota_messages_decode() {
         Message::decode(dota_user_messages::GAMERULES_STATE_CHANGED, &gs).unwrap(),
         Message::GamerulesStateChanged(m) if m.state == Some(5)
     ));
-    let steal = message(&[field_varint(1, 3), field_varint(2, 5023), field_varint(3, 4)]);
+    let steal = message(&[
+        field_varint(1, 3),
+        field_varint(2, 5023),
+        field_varint(3, 4),
+    ]);
     assert!(matches!(
         Message::decode(dota_user_messages::ABILITY_STEAL, &steal).unwrap(),
         Message::AbilitySteal(m) if m.player_id == Some(3) && m.ability_id == Some(5023) && m.ability_level == Some(4)
@@ -743,7 +760,10 @@ fn newly_decoded_net_svc_um_te_and_dota_messages_decode() {
         field_varint(1, 11),
         field_varint(2, 77),
         field_bytes(14, &field_varint(1, 1)),
-        field_bytes(15, &message(&[field_varint(1, 1), field_fixed32(2, 0.25f32.to_bits())])),
+        field_bytes(
+            15,
+            &message(&[field_varint(1, 1), field_fixed32(2, 0.25f32.to_bits())]),
+        ),
         field_bytes(19, &message(&[text(1, "hello"), field_varint(2, 0)])),
     ]);
     let Message::ParticleManager(pm) =
@@ -752,11 +772,17 @@ fn newly_decoded_net_svc_um_te_and_dota_messages_decode() {
         panic!("expected ParticleManager");
     };
     assert_eq!(
-        pm.update_particle_should_draw().unwrap().unwrap().should_draw,
+        pm.update_particle_should_draw()
+            .unwrap()
+            .unwrap()
+            .should_draw,
         Some(true)
     );
     assert_eq!(
-        pm.update_particle_set_frozen().unwrap().unwrap().transition_duration,
+        pm.update_particle_set_frozen()
+            .unwrap()
+            .unwrap()
+            .transition_duration,
         Some(0.25)
     );
     assert_eq!(pm.set_particle_text().unwrap().unwrap().text, Some("hello"));

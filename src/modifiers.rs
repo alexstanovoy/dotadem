@@ -1,5 +1,6 @@
 //! Dota 2 modifier entries and live instances from the `ActiveModifiers` string table.
 
+use crate::entities::Handle;
 pub use crate::kinds::modifier_entries::ModifierEntryType;
 use crate::message::net::Vector;
 use crate::message::{MessageError, StringBytes};
@@ -79,6 +80,50 @@ pub struct ModifierInstance {
     pub modifier_class: Option<i32>,
 }
 
+impl ModifierEntry<'_> {
+    /// The identity of this modifier write, if `parent`, `index`, and `serial_num` are all set.
+    #[must_use]
+    pub fn key(&self) -> Option<ModifierKey> {
+        Some(ModifierKey {
+            parent_handle: self.parent?,
+            index: self.index?,
+            serial_num: self.serial_num?,
+        })
+    }
+
+    /// Resolves `modifier_class` against `"ModifierNames"` in `tables`.
+    #[must_use]
+    pub fn name<'t>(&self, tables: &'t StringTables) -> Option<&'t [u8]> {
+        let index = usize::try_from(self.modifier_class?).ok()?;
+        Some(tables.by_name("ModifierNames")?.get(index)?.key)
+    }
+
+    /// Resolves `modifier_class` against `"ModifierNames"` in `tables` as UTF-8.
+    #[must_use]
+    pub fn name_str<'t>(&self, tables: &'t StringTables) -> Option<&'t str> {
+        let index = usize::try_from(self.modifier_class?).ok()?;
+        tables.modifier_name(index)
+    }
+
+    /// The parent entity handle, if present.
+    #[must_use]
+    pub fn parent_handle(&self) -> Option<Handle> {
+        self.parent.map(Handle::from_raw)
+    }
+
+    /// The caster entity handle, if present.
+    #[must_use]
+    pub fn caster_handle(&self) -> Option<Handle> {
+        self.caster.map(Handle::from_raw)
+    }
+
+    /// The source ability entity handle, if present.
+    #[must_use]
+    pub fn ability_handle(&self) -> Option<Handle> {
+        self.ability.map(Handle::from_raw)
+    }
+}
+
 impl ModifierInstance {
     /// Resolves the class against the current string tables. A later string-table update may
     /// supply a name that was unavailable when the modifier arrived.
@@ -86,6 +131,13 @@ impl ModifierInstance {
     pub fn name(self, tables: &StringTables) -> Option<&[u8]> {
         let index = usize::try_from(self.modifier_class?).ok()?;
         Some(tables.by_name("ModifierNames")?.get(index)?.key)
+    }
+
+    /// Resolves the class against `"ModifierNames"` as UTF-8.
+    #[must_use]
+    pub fn name_str(self, tables: &StringTables) -> Option<&str> {
+        let index = usize::try_from(self.modifier_class?).ok()?;
+        tables.modifier_name(index)
     }
 }
 

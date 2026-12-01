@@ -364,6 +364,8 @@ impl<'a> Iterator for Frames<'a> {
     }
 }
 
+impl FusedIterator for Frames<'_> {}
+
 /// A streaming Source 2 demo reader over any [`Read`], its header checked.
 ///
 /// Unlike [`Demo`], which borrows the whole file in memory, `DemoReader` reads one frame at a

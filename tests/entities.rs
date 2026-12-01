@@ -1043,3 +1043,47 @@ fn apply_uses_packet_server_tick_without_net_tick_messages() {
     assert_eq!(world.entities.server_tick(), 770);
     assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(35));
 }
+
+#[test]
+fn entity_zigzag_and_vector_accessors_read_values() {
+    let mut sb = SerializerBuilder::default();
+    sb.serializer(
+        "CGeom",
+        vec![
+            value("PlayerID_t", "m_nPlayerID"),
+            value("Vector2D", "m_v2"),
+            value("Vector4D", "m_v4"),
+        ],
+    );
+    let serializers = sb.build();
+    let classes = classes_for(&serializers, &[(0, "CGeom")]);
+    let mut entities = dotadem::Entities::new(serializers, classes);
+    let tables = dotadem::StringTables::default();
+
+    let mut w = BitWriter::default();
+    // Create slot 0, class 0 (1 bit), serial 1 (17 bits), spawn_group 0, update paths [0, 1, 2].
+    w.ubitvar(0).bits(2, 2).bits(0, 1).bits(1, 17).varint32(0);
+    w.write_paths(&[&[0], &[1], &[2]]);
+    // PlayerID_t raw zigzag 1 -> -1
+    w.varint32(1);
+    // Vector2D (2 raw f32s)
+    w.bits(1.5f32.to_bits(), 32).bits((-2.5f32).to_bits(), 32);
+    // Vector4D (4 raw f32s)
+    w.bits(1.0f32.to_bits(), 32)
+        .bits(2.0f32.to_bits(), 32)
+        .bits(3.0f32.to_bits(), 32)
+        .bits(4.0f32.to_bits(), 32);
+    let pkt_bytes = PacketBuilder::new(1, 0).bytes_of(1, w.finish());
+    entities
+        .apply(
+            &dotadem::message::net::PacketEntities::decode(&pkt_bytes).unwrap(),
+            &tables,
+        )
+        .unwrap();
+
+    let ent = entities.get(0).unwrap();
+    assert_eq!(ent.u32(&fp(&[0])), Some(1));
+    assert_eq!(ent.zigzag_i32(&fp(&[0])), Some(-1));
+    assert_eq!(ent.vector2(&fp(&[1])), Some([1.5, -2.5]));
+    assert_eq!(ent.vector4(&fp(&[2])), Some([1.0, 2.0, 3.0, 4.0]));
+}

@@ -251,11 +251,38 @@ impl Value {
         }
     }
 
+    /// The components of a two-dimensional vector, if the value is one.
+    #[must_use]
+    pub fn as_vector2(&self) -> Option<[f32; 2]> {
+        match *self {
+            Self::Vector2(components) => Some(components),
+            _ => None,
+        }
+    }
+
     /// The components of a vector or angle triple, if the value is one.
     #[must_use]
     pub fn as_vector3(&self) -> Option<[f32; 3]> {
         match *self {
             Self::Vector3(components) => Some(components),
+            _ => None,
+        }
+    }
+
+    /// The components of a four-dimensional vector or quaternion, if the value is one.
+    #[must_use]
+    pub fn as_vector4(&self) -> Option<[f32; 4]> {
+        match *self {
+            Self::Vector4(components) => Some(components),
+            _ => None,
+        }
+    }
+
+    /// The selected alternative of a polymorphic pointer, if the value is one.
+    #[must_use]
+    pub fn as_pointer(&self) -> Option<Option<u32>> {
+        match *self {
+            Self::Pointer(alternative) => Some(alternative),
             _ => None,
         }
     }

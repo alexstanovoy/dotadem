@@ -236,6 +236,14 @@ impl Entity {
         self.get(path)?.as_u32()
     }
 
+    /// The zigzag-decoded signed 32-bit integer at `path`, for signed boxed aliases decoded as
+    /// unsigned 32-bit varints (such as `PlayerID_t`, `AbilityID_t`, `CEntityIndex`,
+    /// `CPlayerSlot`, or `GameTick_t`).
+    #[must_use]
+    pub fn zigzag_i32(&self, path: &FieldPath) -> Option<i32> {
+        self.get(path)?.as_zigzag_i32()
+    }
+
     /// The integer at `path`, if it is one and fits.
     #[must_use]
     pub fn i64(&self, path: &FieldPath) -> Option<i64> {
@@ -254,10 +262,22 @@ impl Entity {
         self.get(path)?.as_f32()
     }
 
+    /// The two-dimensional vector at `path`.
+    #[must_use]
+    pub fn vector2(&self, path: &FieldPath) -> Option<[f32; 2]> {
+        self.get(path)?.as_vector2()
+    }
+
     /// The vector or angles at `path`.
     #[must_use]
     pub fn vector3(&self, path: &FieldPath) -> Option<[f32; 3]> {
         self.get(path)?.as_vector3()
+    }
+
+    /// The four-dimensional vector or quaternion at `path`.
+    #[must_use]
+    pub fn vector4(&self, path: &FieldPath) -> Option<[f32; 4]> {
+        self.get(path)?.as_vector4()
     }
 
     /// The text at `path`, if it is a string of valid UTF-8.

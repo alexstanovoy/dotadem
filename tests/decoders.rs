@@ -938,4 +938,15 @@ fn zigzag_helper_and_strict_string_decoder_handle_edge_cases() {
             .to_string(),
         "string field is not terminated within the 512 byte limit"
     );
+
+    assert_eq!(Value::Vector2([1.0, 2.0]).as_vector2(), Some([1.0, 2.0]));
+    assert_eq!(Value::Vector3([1.0, 2.0, 3.0]).as_vector2(), None);
+    assert_eq!(
+        Value::Vector4([1.0, 2.0, 3.0, 4.0]).as_vector4(),
+        Some([1.0, 2.0, 3.0, 4.0])
+    );
+    assert_eq!(Value::Vector3([1.0, 2.0, 3.0]).as_vector4(), None);
+    assert_eq!(Value::Pointer(Some(2)).as_pointer(), Some(Some(2)));
+    assert_eq!(Value::Pointer(None).as_pointer(), Some(None));
+    assert_eq!(Value::Bool(true).as_pointer(), None);
 }

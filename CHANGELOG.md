@@ -54,6 +54,40 @@ All notable changes to this crate are documented here. The format follows
   `Limits::max_combat_log_entries_per_message` / `max_combat_log_assist_players`.
 - The `combatlog` and `gameevents` stages of the `dump` example, plus `combat_log` and
   `game_events` fuzz targets.
+- Safe `DEM_FullPacket` seeking APIs: `StringTables::replace_snapshot` (atomic forward/backward
+  snapshot replacement with generation invalidation), `Entities::apply_snapshot` (atomic full
+  snapshot replacement removing absent entities and clearing stale baselines), and `Entities::clear`.
+- Expanded protobuf coverage for Source 2 and Dota 2 messages: `DEM_Stop`, `DEM_Recovery`,
+  `CGameInfo.CDotaGameInfo` picks/bans and team tags, `CSVCMsg_FlattenedSerializer` coordinate
+  params and `var_serializer_sym`/`send_node_sym`/`var_enum_info`, `CNETMsg_Tick` timing fields,
+  `CSVCMsg_ServerInfo` session config/manifest, `CSVCMsg_PacketEntities` non-transmitted and
+  out-of-PVS fields, `CUserMsg_ParticleManager` draw/frozen/text submessages, `ModifierEntry`
+  custom int/float values, `net_SetConVar`, `net_SignonState`, `net_SpawnGroup_*`, `svc_SetPause`,
+  `svc_VoiceInit`, `svc_VoiceData`, `svc_HLTVStatus`, `UM_SayText2`, `UM_VoiceMask`,
+  `UM_SendAudio`, `TE_EffectDispatch` (with vendored `te.proto`), `Message::CombatLogEntry`/
+  `CombatLogBulkData`, and Dota 2 user messages (`UnitEvent`, `MinimapEvent`,
+  `GamerulesStateChanged`, `SendRoshanPopup`, `AbilitySteal`, `CourierKilledAlert`,
+  `ProjectionAbility`, `ProjectionEvent`, `SelectPenaltyGold`, `TeamCaptainChanged`,
+  `HeroRelicProgress`, `DamageReport`, `SalutePlayer`, `TipAlert`, `MarsArenaOfBloodAttack`,
+  `HighFive*`, `Outpost*`, `GuildChallengeProgress`, `MutedPlayers`, `KillEffect`,
+  `NevermoreRequiem`, `GlobalLight*`, `BotChat`).
+- Additive API helpers: `Entity::zigzag_i32`, `Entity::vector2`, `Entity::vector4`,
+  `Value::as_vector2`, `Value::as_vector4`, `Value::as_pointer`, `Table::key_str`,
+  `StringTables::{key_str, entity_name, unit_name, modifier_name, cooldown_name}`,
+  `ModifierEntry::{key, name, name_str, parent_handle, caster_handle, ability_handle}`,
+  `ModifierInstance::name_str`, crate-root modifier re-exports, and `FusedIterator` for `Frames`.
+
+### Fixed
+
+- Honor `ProtoFlattenedSerializerField_t.var_serializer_sym` (`minusone`,
+  `simulationTimeSerializer`, `funcRotatingSimulationTimeSerializer`, `animTimeSerializer`) so
+  `int32` fields with the `minusone` serializer decode as `Decoder::MinusOne` rather than zigzag.
+- Resolve 64-bit bitmask types `ButtonBitMask_t` and `TakeDamageFlags_t` to `Decoder::VarUnsigned64`.
+- Enforce `MAX_KEY_BYTES` across the combined history prefix and suffix in string-table key decoding.
+- Synchronize `Entities::apply` with `PacketEntities::server_tick` when present so callers need
+  not separately forward `net_Tick` messages to avoid deferred-delta exhaustion.
+- Remove unreachable `SoundEvent*` variants from `DemoMessage` (sound events are net messages on
+  `Message`).
 
 ### Changed
 

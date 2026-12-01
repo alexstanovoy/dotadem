@@ -169,6 +169,12 @@ impl Table {
         })
     }
 
+    /// The key of the entry at `index` as UTF-8, if the entry exists and its key is valid UTF-8.
+    #[must_use]
+    pub fn key_str(&self, index: usize) -> Option<&str> {
+        std::str::from_utf8(self.get(index)?.key).ok()
+    }
+
     /// The entries in index order.
     pub fn entries(&self) -> impl ExactSizeIterator<Item = Entry<'_>> {
         self.entries
@@ -271,6 +277,36 @@ impl StringTables {
             .value_of(class_id.to_string().as_bytes())
     }
 
+    /// The UTF-8 key of entry `index` in the table named `table`.
+    #[must_use]
+    pub fn key_str(&self, table: &str, index: usize) -> Option<&str> {
+        self.by_name(table)?.key_str(index)
+    }
+
+    /// Resolves an entity name index against the `"EntityNames"` string table.
+    #[must_use]
+    pub fn entity_name(&self, index: usize) -> Option<&str> {
+        self.key_str("EntityNames", index)
+    }
+
+    /// Resolves a unit name index against the `"UnitNames"` string table.
+    #[must_use]
+    pub fn unit_name(&self, index: usize) -> Option<&str> {
+        self.key_str("UnitNames", index)
+    }
+
+    /// Resolves a modifier name index against the `"ModifierNames"` string table.
+    #[must_use]
+    pub fn modifier_name(&self, index: usize) -> Option<&str> {
+        self.key_str("ModifierNames", index)
+    }
+
+    /// Resolves a shared cooldown name index against the `"CooldownNames"` string table.
+    #[must_use]
+    pub fn cooldown_name(&self, index: usize) -> Option<&str> {
+        self.key_str("CooldownNames", index)
+    }
+
     /// Drops every table (`svc_ClearAllStringTables`); the next one created has id 0.
     pub fn clear(&mut self) {
         self.tables.clear();
@@ -321,8 +357,9 @@ impl StringTables {
             cost: usize,
         }
 
-        let mut staged: Vec<Option<StagedTable>> =
-            std::iter::repeat_with(|| None).take(self.tables.len()).collect();
+        let mut staged: Vec<Option<StagedTable>> = std::iter::repeat_with(|| None)
+            .take(self.tables.len())
+            .collect();
         let mut order: Vec<usize> = Vec::new();
         let mut next_stored_bytes = self.stored_bytes;
         let mut next_revision = self.revision;

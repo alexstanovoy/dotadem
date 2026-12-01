@@ -1,7 +1,6 @@
 //! Dota 2 user messages decoded by the crate.
 
 use crate::combat_log::CombatLogKind;
-use crate::kinds::dota_user_messages as kinds;
 pub use crate::kinds::{
     ability_ping_types::AbilityPingType, chat_events::ChatEventType,
     dota_unit_events::DotaUnitEventType, guild_challenge_types::GuildChallengeType,
@@ -13,7 +12,7 @@ pub use crate::kinds::{
 pub use super::dota_extra::*;
 pub use super::match_data::{EconItem, MatchDetails, MatchMetadataFile};
 use super::net::{Vector, Vector2D};
-use super::{Fixed32, Message, MessageError, Sfixed32, Sint32};
+use super::{Fixed32, Sfixed32, Sint32};
 
 messages! { DOTA_COMMON_MESSAGES in "dota_commonmessages.proto";
     /// Coordinates and navigation directions of a ping waypoint path.
@@ -669,126 +668,4 @@ pub enum UnitAnimation {
     Start(UnitAnimationStart),
     /// End an animation.
     End(UnitAnimationEnd),
-}
-
-pub(super) fn decode_message(kind: u32, payload: &[u8]) -> Result<Message<'_>, MessageError> {
-    Ok(match kind {
-        kinds::SPECTATOR_PLAYER_UNIT_ORDERS => {
-            Message::SpectatorUnitOrders(SpectatorUnitOrders::decode(payload)?)
-        }
-        kinds::OVERHEAD_EVENT => Message::OverheadEvent(OverheadEvent::decode(payload)?),
-        kinds::TE_PROJECTILE => {
-            Message::TrackingProjectile(TrackingProjectile::Entity(Projectile::decode(payload)?))
-        }
-        kinds::TE_PROJECTILE_LOC => Message::TrackingProjectile(TrackingProjectile::Location(
-            ProjectileLoc::decode(payload)?,
-        )),
-        kinds::TE_DESTROY_PROJECTILE => Message::DestroyTrackingProjectile {
-            handle: DestroyTrackingProjectile::decode(payload)?.handle,
-        },
-        kinds::DODGE_TRACKING_PROJECTILES => {
-            let DodgeTrackingProjectiles {
-                entindex,
-                attacks_only,
-            } = DodgeTrackingProjectiles::decode(payload)?;
-            Message::DodgeTrackingProjectiles {
-                entindex,
-                attacks_only,
-            }
-        }
-        kinds::CREATE_LINEAR_PROJECTILE => Message::LinearProjectile(LinearProjectile::Create(
-            CreateLinearProjectile::decode(payload)?,
-        )),
-        kinds::DESTROY_LINEAR_PROJECTILE => Message::LinearProjectile(LinearProjectile::Destroy(
-            DestroyLinearProjectile::decode(payload)?,
-        )),
-        kinds::UPDATE_LINEAR_PROJECTILE_CP_DATA => Message::LinearProjectile(
-            LinearProjectile::UpdateCpData(UpdateLinearProjectileCpData::decode(payload)?),
-        ),
-        kinds::TE_UNIT_ANIMATION => {
-            Message::UnitAnimation(UnitAnimation::Start(UnitAnimationStart::decode(payload)?))
-        }
-        kinds::TE_UNIT_ANIMATION_END => {
-            Message::UnitAnimation(UnitAnimation::End(UnitAnimationEnd::decode(payload)?))
-        }
-        kinds::TE_DOTA_BLOOD_IMPACT => Message::BloodImpact(BloodImpact::decode(payload)?),
-        kinds::CHAT_EVENT => Message::ChatEvent(ChatEvent::decode(payload)?),
-        kinds::SHARED_COOLDOWN => Message::SharedCooldown(SharedCooldown::decode(payload)?),
-        kinds::LOCATION_PING => Message::LocationPing(LocationPing::decode(payload)?),
-        kinds::MAP_LINE => Message::MapLine(MapLine::decode(payload)?),
-        kinds::SPECTATOR_PLAYER_CLICK => {
-            Message::SpectatorPlayerClick(SpectatorPlayerClick::decode(payload)?)
-        }
-        kinds::ITEM_ALERT => Message::ItemAlert(ItemAlert::decode(payload)?),
-        kinds::CHAT_WHEEL => Message::ChatWheel(ChatWheel::decode(payload)?),
-        kinds::ABILITY_PING => Message::AbilityPing(AbilityPing::decode(payload)?),
-        kinds::WILL_PURCHASE_ALERT => {
-            Message::WillPurchaseAlert(WillPurchaseAlert::decode(payload)?)
-        }
-        kinds::BUY_BACK_STATE_ALERT => {
-            Message::BuyBackStateAlert(BuyBackStateAlert::decode(payload)?)
-        }
-        kinds::GLYPH_ALERT => Message::GlyphAlert(GlyphAlert::decode(payload)?),
-        kinds::ITEM_SOLD => Message::ItemSold(ItemSold::decode(payload)?),
-        kinds::RADAR_ALERT => Message::RadarAlert(RadarAlert::decode(payload)?),
-        kinds::FOUND_NEUTRAL_ITEM => Message::FoundNeutralItem(FoundNeutralItem::decode(payload)?),
-        kinds::CHAT_MESSAGE => Message::ChatMessage(ChatMessage::decode(payload)?),
-        kinds::COMBAT_LOG_DATA_HLTV | kinds::COMBAT_LOG_DATA => {
-            Message::CombatLogEntry(CombatLogEntry::decode(payload)?)
-        }
-        kinds::COMBAT_LOG_BULK_DATA => {
-            Message::CombatLogBulkData(CombatLogBulkData::decode(payload)?)
-        }
-        kinds::UNIT_EVENT => Message::UnitEvent(UnitEvent::decode(payload)?),
-        kinds::MINIMAP_EVENT => Message::MinimapEvent(MinimapEvent::decode(payload)?),
-        kinds::GAMERULES_STATE_CHANGED => {
-            Message::GamerulesStateChanged(GamerulesStateChanged::decode(payload)?)
-        }
-        kinds::SEND_ROSHAN_POPUP => Message::SendRoshanPopup(SendRoshanPopup::decode(payload)?),
-        kinds::ABILITY_STEAL => Message::AbilitySteal(AbilitySteal::decode(payload)?),
-        kinds::COURIER_KILLED_ALERT => {
-            Message::CourierKilledAlert(CourierKilledAlert::decode(payload)?)
-        }
-        kinds::PROJECTION_ABILITY => {
-            Message::ProjectionAbility(ProjectionAbility::decode(payload)?)
-        }
-        kinds::PROJECTION_EVENT => Message::ProjectionEvent(ProjectionEvent::decode(payload)?),
-        kinds::SELECT_PENALTY_GOLD => {
-            Message::SelectPenaltyGold(SelectPenaltyGold::decode(payload)?)
-        }
-        kinds::TEAM_CAPTAIN_CHANGED => {
-            Message::TeamCaptainChanged(TeamCaptainChanged::decode(payload)?)
-        }
-        kinds::HERO_RELIC_PROGRESS => {
-            Message::HeroRelicProgress(HeroRelicProgress::decode(payload)?)
-        }
-        kinds::DAMAGE_REPORT => Message::DamageReport(DamageReport::decode(payload)?),
-        kinds::SALUTE_PLAYER => Message::SalutePlayer(SalutePlayer::decode(payload)?),
-        kinds::TIP_ALERT => Message::TipAlert(TipAlert::decode(payload)?),
-        kinds::MARS_ARENA_OF_BLOOD_ATTACK => {
-            Message::MarsArenaOfBloodAttack(MarsArenaOfBloodAttack::decode(payload)?)
-        }
-        kinds::HIGH_FIVE_LEFT_HANGING => {
-            Message::HighFiveLeftHanging(HighFiveLeftHanging::decode(payload)?)
-        }
-        kinds::HIGH_FIVE_COMPLETED => {
-            Message::HighFiveCompleted(HighFiveCompleted::decode(payload)?)
-        }
-        kinds::OUTPOST_CAPTURED => Message::OutpostCaptured(OutpostCaptured::decode(payload)?),
-        kinds::OUTPOST_GRANTED_XP => Message::OutpostGrantedXp(OutpostGrantedXp::decode(payload)?),
-        kinds::GUILD_CHALLENGE_PROGRESS => {
-            Message::GuildChallengeProgress(GuildChallengeProgress::decode(payload)?)
-        }
-        kinds::MUTED_PLAYERS => Message::MutedPlayers(MutedPlayers::decode(payload)?),
-        kinds::KILL_EFFECT => Message::KillEffect(KillEffect::decode(payload)?),
-        kinds::NEVERMORE_REQUIEM => Message::NevermoreRequiem(NevermoreRequiem::decode(payload)?),
-        kinds::GLOBAL_LIGHT_COLOR => Message::GlobalLightColor(GlobalLightColor::decode(payload)?),
-        kinds::GLOBAL_LIGHT_DIRECTION => {
-            Message::GlobalLightDirection(GlobalLightDirection::decode(payload)?)
-        }
-        kinds::BOT_CHAT => Message::BotChat(BotChat::decode(payload)?),
-        kinds::MATCH_METADATA => Message::MatchMetadata(MatchMetadataFile::decode(payload)?),
-        kinds::MATCH_DETAILS => Message::MatchDetails(MatchDetails::decode(payload)?),
-        other => return super::dota_extra::decode_message(other, payload),
-    })
 }

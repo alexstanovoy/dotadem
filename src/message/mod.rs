@@ -442,106 +442,81 @@ impl<'a, T: Decode<'a>> Iterator for Submessages<'a, T> {
 
 impl<'a, T: Decode<'a>> FusedIterator for Submessages<'a, T> {}
 
-/// The decoded payload of a frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
-pub enum DemoMessage<'a> {
-    /// `DEM_Stop`.
-    Stop(demo::Stop<'a>),
-    /// `DEM_FileHeader`.
-    FileHeader(demo::FileHeader<'a>),
-    /// `DEM_FileInfo`.
-    FileInfo(demo::FileInfo<'a>),
-    /// `DEM_SyncTick`.
-    SyncTick(demo::SyncTick<'a>),
-    /// `DEM_SendTables`.
-    SendTables(demo::SendTables<'a>),
-    /// `DEM_ClassInfo`.
-    ClassInfo(demo::ClassInfo<'a>),
-    /// `DEM_StringTables`.
-    StringTables(demo::StringTablesSnapshot<'a>),
-    /// `DEM_Packet` and `DEM_SignonPacket`.
-    Packet(demo::Packet<'a>),
-    /// `DEM_ConsoleCmd`.
-    ConsoleCmd(demo::ConsoleCmd<'a>),
-    /// `DEM_CustomData`.
-    CustomData(demo::CustomData<'a>),
-    /// `DEM_CustomDataCallbacks`.
-    CustomDataCallbacks(demo::CustomDataCallbacks<'a>),
-    /// `DEM_UserCmd`.
-    UserCmd(demo::UserCmd<'a>),
-    /// `DEM_FullPacket`.
-    FullPacket(demo::FullPacket<'a>),
-    /// `DEM_SaveGame`.
-    SaveGame(demo::SaveGame<'a>),
-    /// `DEM_SpawnGroups`.
-    SpawnGroups(demo::SpawnGroups<'a>),
-    /// `DEM_AnimationData`.
-    AnimationData(demo::AnimationData<'a>),
-    /// `DEM_AnimationHeader`.
-    AnimationHeader(demo::AnimationHeader<'a>),
-    /// `DEM_Recovery`.
-    Recovery(demo::Recovery<'a>),
-    /// A kind this crate has no decoder for.
-    Other(FrameKind),
+macro_rules! demo_decode_arm {
+    ($ty:ty, $payload:ident, $limits:ident) => {
+        <$ty as Decode>::decode($payload)?
+    };
+    ($ty:ty, $payload:ident, $limits:ident, with_limits) => {
+        <$ty as Decode>::decode($payload)?.with_limits($limits)
+    };
 }
 
-impl<'a> DemoMessage<'a> {
-    /// Decodes the payload of a frame of `kind` under [`Limits::DEFAULT`].
-    ///
-    /// # Errors
-    ///
-    /// When the payload is malformed.
-    pub fn decode(kind: FrameKind, payload: &'a [u8]) -> Result<Self, MessageError> {
-        Self::decode_with_limits(kind, payload, Limits::DEFAULT)
-    }
+macro_rules! demo_messages {
+    ($($variant:ident($ty:ty) = $first:ident $(| $rest:ident)* $(=> $wl:ident)?,)+) => {
+        /// The decoded payload of a frame.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        #[non_exhaustive]
+        pub enum DemoMessage<'a> {
+            $(
+                #[doc = concat!("Decoded [`FrameKind::", stringify!($first), "`] payload.")]
+                $variant($ty),
+            )+
+            /// A kind this crate has no decoder for.
+            Other(FrameKind),
+        }
 
-    /// Decodes the payload of a frame of `kind`, propagating `limits` into decoded packets.
-    ///
-    /// # Errors
-    ///
-    /// When the payload is malformed.
-    pub fn decode_with_limits(
-        kind: FrameKind,
-        payload: &'a [u8],
-        limits: Limits,
-    ) -> Result<Self, MessageError> {
-        Ok(match kind {
-            FrameKind::Stop => Self::Stop(demo::Stop::decode(payload)?),
-            FrameKind::FileHeader => Self::FileHeader(demo::FileHeader::decode(payload)?),
-            FrameKind::FileInfo => Self::FileInfo(demo::FileInfo::decode(payload)?),
-            FrameKind::SyncTick => Self::SyncTick(demo::SyncTick::decode(payload)?),
-            FrameKind::SendTables => Self::SendTables(demo::SendTables::decode(payload)?),
-            FrameKind::ClassInfo => Self::ClassInfo(demo::ClassInfo::decode(payload)?),
-            FrameKind::StringTables => {
-                Self::StringTables(demo::StringTablesSnapshot::decode(payload)?)
+        impl<'a> DemoMessage<'a> {
+            /// Decodes the payload of a frame of `kind` under [`Limits::DEFAULT`].
+            ///
+            /// # Errors
+            ///
+            /// When the payload is malformed.
+            pub fn decode(kind: FrameKind, payload: &'a [u8]) -> Result<Self, MessageError> {
+                Self::decode_with_limits(kind, payload, Limits::DEFAULT)
             }
-            FrameKind::Packet | FrameKind::SignonPacket => {
-                Self::Packet(demo::Packet::decode(payload)?.with_limits(limits))
+
+            /// Decodes the payload of a frame of `kind`, propagating `limits` into decoded packets.
+            ///
+            /// # Errors
+            ///
+            /// When the payload is malformed.
+            pub fn decode_with_limits(
+                kind: FrameKind,
+                payload: &'a [u8],
+                limits: Limits,
+            ) -> Result<Self, MessageError> {
+                Ok(match kind {
+                    $(
+                        FrameKind::$first $(| FrameKind::$rest)* => {
+                            Self::$variant(demo_decode_arm!($ty, payload, limits $(, $wl)?))
+                        }
+                    )+
+                    other => Self::Other(other),
+                })
             }
-            FrameKind::ConsoleCmd => Self::ConsoleCmd(demo::ConsoleCmd::decode(payload)?),
-            FrameKind::CustomData => Self::CustomData(demo::CustomData::decode(payload)?),
-            FrameKind::CustomDataCallbacks => {
-                Self::CustomDataCallbacks(demo::CustomDataCallbacks::decode(payload)?)
-            }
-            FrameKind::UserCmd => Self::UserCmd(demo::UserCmd::decode(payload)?),
-            FrameKind::FullPacket => {
-                Self::FullPacket(demo::FullPacket::decode(payload)?.with_limits(limits))
-            }
-            FrameKind::SaveGame => Self::SaveGame(demo::SaveGame::decode(payload)?),
-            FrameKind::SpawnGroups => {
-                Self::SpawnGroups(demo::SpawnGroups::decode(payload)?.with_limits(limits))
-            }
-            FrameKind::AnimationData => Self::AnimationData(demo::AnimationData::decode(payload)?),
-            FrameKind::AnimationHeader => {
-                Self::AnimationHeader(demo::AnimationHeader::decode(payload)?)
-            }
-            FrameKind::Recovery => {
-                Self::Recovery(demo::Recovery::decode(payload)?.with_limits(limits))
-            }
-            other => Self::Other(other),
-        })
-    }
+        }
+    };
+}
+
+demo_messages! {
+    Stop(demo::Stop<'a>) = Stop,
+    FileHeader(demo::FileHeader<'a>) = FileHeader,
+    FileInfo(demo::FileInfo<'a>) = FileInfo,
+    SyncTick(demo::SyncTick<'a>) = SyncTick,
+    SendTables(demo::SendTables<'a>) = SendTables,
+    ClassInfo(demo::ClassInfo<'a>) = ClassInfo,
+    StringTables(demo::StringTablesSnapshot<'a>) = StringTables,
+    Packet(demo::Packet<'a>) = Packet | SignonPacket => with_limits,
+    ConsoleCmd(demo::ConsoleCmd<'a>) = ConsoleCmd,
+    CustomData(demo::CustomData<'a>) = CustomData,
+    CustomDataCallbacks(demo::CustomDataCallbacks<'a>) = CustomDataCallbacks,
+    UserCmd(demo::UserCmd<'a>) = UserCmd,
+    FullPacket(demo::FullPacket<'a>) = FullPacket => with_limits,
+    SaveGame(demo::SaveGame<'a>) = SaveGame,
+    SpawnGroups(demo::SpawnGroups<'a>) = SpawnGroups => with_limits,
+    AnimationData(demo::AnimationData<'a>) = AnimationData,
+    AnimationHeader(demo::AnimationHeader<'a>) = AnimationHeader,
+    Recovery(demo::Recovery<'a>) = Recovery => with_limits,
 }
 
 impl<'a> Frame<'a> {
@@ -556,967 +531,433 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// The decoded payload of a net message.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
-pub enum Message<'a> {
-    /// `net_NOP`.
-    Nop(net::Nop),
-    /// `net_SplitScreenUser`.
-    SplitScreenUser(net::SplitScreenUser),
-    /// `net_Tick`.
-    Tick(net::Tick<'a>),
-    /// `net_StringCmd`.
-    StringCmd(net::StringCmd<'a>),
-    /// `net_SetConVar`.
-    SetConVar(net::SetConVar<'a>),
-    /// `net_SignonState`.
-    SignonState(net::SignonStateMessage<'a>),
-    /// `net_SpawnGroup_Load`.
-    SpawnGroupLoad(net::SpawnGroupLoad<'a>),
-    /// `net_SpawnGroup_ManifestUpdate`.
-    SpawnGroupManifestUpdate(net::SpawnGroupManifestUpdate<'a>),
-    /// `net_SpawnGroup_SetCreationTick`.
-    SpawnGroupSetCreationTick(net::SpawnGroupSetCreationTick),
-    /// `net_SpawnGroup_Unload`.
-    SpawnGroupUnload(net::SpawnGroupUnload),
-    /// `net_SpawnGroup_LoadCompleted`.
-    SpawnGroupLoadCompleted(net::SpawnGroupLoadCompleted),
-    /// `net_DebugOverlay`.
-    DebugOverlay(net::DebugOverlay<'a>),
-    /// `svc_ServerInfo`.
-    ServerInfo(net::ServerInfo<'a>),
-    /// `svc_FlattenedSerializer`.
-    FlattenedSerializer(net::FlattenedSerializer<'a>),
-    /// `svc_ClassInfo`.
-    ClassInfo(net::ClassInfo<'a>),
-    /// `svc_SetPause`.
-    SetPause(net::SetPause),
-    /// `svc_CreateStringTable`.
-    CreateStringTable(net::CreateStringTable<'a>),
-    /// `svc_UpdateStringTable`.
-    UpdateStringTable(net::UpdateStringTable<'a>),
-    /// `svc_VoiceInit`.
-    VoiceInit(net::VoiceInit<'a>),
-    /// `svc_VoiceData`.
-    VoiceData(net::VoiceData<'a>),
-    /// `svc_Print`.
-    Print(net::Print<'a>),
-    /// `svc_Sounds`.
-    Sounds(net::Sounds<'a>),
-    /// `svc_SetView`.
-    SetView(net::SetView),
-    /// `svc_ClearAllStringTables`.
-    ClearAllStringTables(net::ClearAllStringTables<'a>),
-    /// `svc_CmdKeyValues`.
-    CmdKeyValues(net::CmdKeyValues<'a>),
-    /// `svc_BSPDecal`.
-    BspDecal(net::BspDecal<'a>),
-    /// `svc_SplitScreen`.
-    SplitScreen(net::SplitScreen),
-    /// `svc_PacketEntities`.
-    PacketEntities(net::PacketEntities<'a>),
-    /// `svc_Prefetch`.
-    Prefetch(net::Prefetch),
-    /// `svc_Menu`.
-    Menu(net::Menu<'a>),
-    /// `svc_GetCvarValue`.
-    GetCvarValue(net::GetCvarValue<'a>),
-    /// `svc_StopSound`.
-    StopSound(net::StopSound),
-    /// `svc_PeerList`.
-    PeerList(net::PeerList<'a>),
-    /// `svc_PacketReliable`.
-    PacketReliable(net::PacketReliable),
-    /// `svc_HLTVStatus`.
-    HltvStatus(net::HltvStatus<'a>),
-    /// `svc_ServerSteamID`.
-    ServerSteamId(net::ServerSteamId),
-    /// `svc_FullFrameSplit`.
-    FullFrameSplit(net::FullFrameSplit<'a>),
-    /// `svc_RconServerDetails`.
-    RconServerDetails(net::RconServerDetails<'a>),
-    /// `svc_UserMessage`.
-    UserMessage(net::UserMessage<'a>),
-    /// `svc_Broadcast_Command`.
-    BroadcastCommand(net::BroadcastCommand<'a>),
-    /// `svc_HltvFixupOperatorStatus`.
-    HltvFixupOperatorStatus(net::HltvFixupOperatorStatus<'a>),
-    /// `svc_UserCmds` / `svc_UserCmdKeyframe`.
-    UserCommands(net::UserCommands<'a>),
-    /// `svc_NextMsgPredicted`.
-    NextMsgPredicted(net::NextMsgPredicted),
-    /// `svc_EncryptedData`.
-    EncryptedData(net::EncryptedData<'a>),
-    /// `GE_VDebugGameSessionIDEvent`.
-    VDebugGameSessionId(net::VDebugGameSessionId<'a>),
-    /// `GE_PlaceDecalEvent`.
-    PlaceDecal(net::PlaceDecal<'a>),
-    /// `GE_ClearWorldDecalsEvent`.
-    ClearWorldDecals(net::ClearWorldDecals),
-    /// `GE_ClearEntityDecalsEvent`.
-    ClearEntityDecals(net::ClearEntityDecals),
-    /// `GE_ClearDecalsForEntityEvent`.
-    ClearDecalsForEntity(net::ClearDecalsForEntity),
-    /// `GE_Source1LegacyGameEventList`.
-    GameEventList(net::GameEventList<'a>),
-    /// `GE_Source1LegacyListenEvents`.
-    Source1LegacyListenEvents(net::Source1LegacyListenEvents<'a>),
-    /// `GE_Source1LegacyGameEvent`.
-    GameEvent(net::GameEvent<'a>),
-    /// `GE_ClothStiffenAnimEvent`.
-    ClothStiffenAnimEvent(net::ClothStiffenAnimEvent),
-    /// `GE_ClothEffectAnimEvent`.
-    ClothEffectAnimEvent(net::ClothEffectAnimEvent<'a>),
-    /// `UM_AchievementEvent`.
-    AchievementEvent(user::AchievementEvent),
-    /// `UM_CurrentTimescale`.
-    CurrentTimescale(user::CurrentTimescale),
-    /// `UM_DesiredTimescale`.
-    DesiredTimescale(user::DesiredTimescale),
-    /// `UM_Fade`.
-    Fade(user::Fade),
-    /// `UM_GameTitle`.
-    GameTitle(user::GameTitle),
-    /// `UM_HudMsg`.
-    HudMsg(user::HudMsg<'a>),
-    /// `UM_HudText`.
-    HudText(user::HudText<'a>),
-    /// `UM_ColoredText`.
-    ColoredText(user::ColoredText<'a>),
-    /// `UM_RequestState`.
-    RequestState(user::RequestState),
-    /// `UM_ResetHUD`.
-    ResetHud(user::ResetHud),
-    /// `UM_Rumble`.
-    Rumble(user::Rumble),
-    /// `UM_SayText`.
-    SayText(user::SayText<'a>),
-    /// `UM_SayText2`.
-    SayText2(user::SayText2<'a>),
-    /// `UM_SayTextChannel`.
-    SayTextChannel(user::SayTextChannel<'a>),
-    /// `UM_Shake`.
-    Shake(user::Shake<'a>),
-    /// `UM_ShakeDir`.
-    ShakeDir(user::ShakeDir<'a>),
-    /// `UM_WaterShake`.
-    WaterShake(user::WaterShake),
-    /// `UM_TextMsg`.
-    TextMsg(user::TextMsg<'a>),
-    /// `UM_ScreenTilt`.
-    ScreenTilt(user::ScreenTilt<'a>),
-    /// `UM_VoiceMask`.
-    VoiceMask(user::VoiceMask<'a>),
-    /// `UM_SendAudio`.
-    SendAudio(user::SendAudio<'a>),
-    /// `UM_ItemPickup`.
-    ItemPickup(user::ItemPickup<'a>),
-    /// `UM_AmmoDenied`.
-    AmmoDenied(user::AmmoDenied),
-    /// `UM_ShowMenu`.
-    ShowMenu(user::ShowMenu<'a>),
-    /// `UM_CreditsMsg`.
-    CreditsMsg(user::CreditsMsg),
-    /// `UM_CloseCaptionPlaceholder`.
-    CloseCaptionPlaceholder(user::CloseCaptionPlaceholder<'a>),
-    /// `UM_CameraTransition`.
-    CameraTransition(user::CameraTransition<'a>),
-    /// `UM_AudioParameter`.
-    AudioParameter(user::AudioParameter),
-    /// `UM_HudError`.
-    BaseHudError(user::BaseHudError),
-    /// `UM_CustomGameEvent`.
-    CustomGameEvent(user::CustomGameEvent<'a>),
-    /// `UM_AnimGraphUpdate`.
-    AnimStateGraphState(user::AnimStateGraphState<'a>),
-    /// `UM_HapticsManagerPulse`.
-    HapticsManagerPulse(user::HapticsManagerPulse),
-    /// `UM_HapticsManagerEffect`.
-    HapticsManagerEffect(user::HapticsManagerEffect),
-    /// `UM_UpdateCssClasses`.
-    UpdateCssClasses(user::UpdateCssClasses<'a>),
-    /// `UM_ServerFrameTime`.
-    ServerFrameTime(user::ServerFrameTime),
-    /// `UM_LagCompensationError`.
-    LagCompensationError(user::LagCompensationError),
-    /// `UM_RequestDllStatus`.
-    RequestDllStatus(user::RequestDllStatus<'a>),
-    /// `UM_RequestUtilAction`.
-    RequestUtilAction(user::RequestUtilAction),
-    /// `UM_UtilActionResponse`.
-    UtilActionResponse(user::UtilActionResponse<'a>),
-    /// `UM_DllStatusResponse`.
-    DllStatusResponse(user::DllStatusResponse<'a>),
-    /// `UM_RequestInventory`.
-    RequestInventory(user::RequestInventory),
-    /// `UM_InventoryResponse`.
-    InventoryResponse(user::InventoryResponse<'a>),
-    /// `UM_RequestDiagnostic`.
-    RequestDiagnostic(user::RequestDiagnostic<'a>),
-    /// `UM_DiagnosticResponse`.
-    DiagnosticResponse(user::DiagnosticResponse<'a>),
-    /// `UM_ExtraUserData`.
-    ExtraUserData(user::ExtraUserData<'a>),
-    /// `UM_NotifyResponseFound`.
-    NotifyResponseFound(user::NotifyResponseFound<'a>),
-    /// `UM_PlayResponseConditional`.
-    PlayResponseConditional(user::PlayResponseConditional<'a>),
-    /// `UM_UsageReport`.
-    UsageReport(user::UsageReport<'a>),
-    /// `UM_RemoteServerCommand`.
-    RemoteServerCommand(user::RemoteServerCommand<'a>),
-    /// `UM_RemoteServerResponse`.
-    RemoteServerResponse(user::RemoteServerResponse<'a>),
-    /// `EM_PlayJingle`.
-    PlayJingle(user::PlayJingle<'a>),
-    /// `EM_ScreenOverlay`.
-    ScreenOverlay(user::ScreenOverlay<'a>),
-    /// `EM_PropagateForce`.
-    PropagateForce(user::PropagateForce<'a>),
-    /// `EM_DoSpark`.
-    DoSpark(user::DoSpark<'a>),
-    /// `EM_FixAngle`.
-    EntityFixAngle(user::EntityFixAngle<'a>),
-    /// `TE_EffectDispatch`.
-    EffectDispatch(te::EffectDispatch<'a>),
-    /// `TE_ArmorRicochet`.
-    TeArmorRicochet(te::ArmorRicochet<'a>),
-    /// `TE_BeamEntPoint`.
-    TeBeamEntPoint(te::BeamEntPoint<'a>),
-    /// `TE_BeamEnts`.
-    TeBeamEnts(te::BeamEnts<'a>),
-    /// `TE_BeamPoints`.
-    TeBeamPoints(te::BeamPoints<'a>),
-    /// `TE_BeamRing`.
-    TeBeamRing(te::BeamRing<'a>),
-    /// `TE_Bubbles`.
-    TeBubbles(te::Bubbles<'a>),
-    /// `TE_BubbleTrail`.
-    TeBubbleTrail(te::BubbleTrail<'a>),
-    /// `TE_Decal`.
-    TeDecal(te::Decal<'a>),
-    /// `TE_WorldDecal`.
-    TeWorldDecal(te::WorldDecal<'a>),
-    /// `TE_EnergySplash`.
-    TeEnergySplash(te::EnergySplash<'a>),
-    /// `TE_Fizz`.
-    TeFizz(te::Fizz),
-    /// `TE_ShatterSurface`.
-    TeShatterSurface(te::ShatterSurface<'a>),
-    /// `TE_GlowSprite`.
-    TeGlowSprite(te::GlowSprite<'a>),
-    /// `TE_Impact`.
-    TeImpact(te::Impact<'a>),
-    /// `TE_MuzzleFlash`.
-    TeMuzzleFlash(te::MuzzleFlash<'a>),
-    /// `TE_BloodStream`.
-    TeBloodStream(te::BloodStream<'a>),
-    /// `TE_Explosion`.
-    TeExplosion(te::Explosion<'a>),
-    /// `TE_Dust`.
-    TeDust(te::Dust<'a>),
-    /// `TE_LargeFunnel`.
-    TeLargeFunnel(te::LargeFunnel<'a>),
-    /// `TE_Sparks`.
-    TeSparks(te::Sparks<'a>),
-    /// `TE_PhysicsProp`.
-    TePhysicsProp(te::PhysicsProp<'a>),
-    /// `TE_Smoke`.
-    TeSmoke(te::Smoke<'a>),
-    /// A single combat log entry (`DOTA_UM_CombatLogDataHLTV` or `DOTA_UM_CombatLogData`).
-    CombatLogEntry(dota::CombatLogEntry<'a>),
-    /// A batch of combat log entries (`DOTA_UM_CombatLogBulkData`).
-    CombatLogBulkData(dota::CombatLogBulkData<'a>),
-    /// A spectator unit order.
-    SpectatorUnitOrders(dota::SpectatorUnitOrders<'a>),
-    /// An overhead alert.
-    OverheadEvent(dota::OverheadEvent),
-    /// A tracking projectile launch.
-    TrackingProjectile(dota::TrackingProjectile<'a>),
-    /// A tracking projectile was destroyed.
-    DestroyTrackingProjectile {
-        /// Projectile handle.
-        handle: i32,
-    },
-    /// Tracking projectiles targeting an entity were disjointed.
-    DodgeTrackingProjectiles {
-        /// Index of the entity.
-        entindex: i32,
-        /// Whether only attack projectiles were affected.
-        attacks_only: bool,
-    },
-    /// A linear projectile change.
-    LinearProjectile(dota::LinearProjectile<'a>),
-    /// A unit animation change.
-    UnitAnimation(dota::UnitAnimation),
-    /// A blood impact.
-    BloodImpact(dota::BloodImpact),
-    /// A structured chat event.
-    ChatEvent(dota::ChatEvent),
-    /// A shared cooldown change.
-    SharedCooldown(dota::SharedCooldown<'a>),
-    /// A player's map ping.
-    LocationPing(dota::LocationPing<'a>),
-    /// A line drawn on the map.
-    MapLine(dota::MapLine<'a>),
-    /// A player click sent to spectators.
-    SpectatorPlayerClick(dota::SpectatorPlayerClick),
-    /// A player's alert about an item.
-    ItemAlert(dota::ItemAlert<'a>),
-    /// A chat wheel message.
-    ChatWheel(dota::ChatWheel),
-    /// A player's ping about an ability or item.
-    AbilityPing(dota::AbilityPing),
-    /// An alert about a planned item purchase.
-    WillPurchaseAlert(dota::WillPurchaseAlert),
-    /// An alert about a player's buyback state.
-    BuyBackStateAlert(dota::BuyBackStateAlert),
-    /// An alert about the team's glyph.
-    GlyphAlert(dota::GlyphAlert),
-    /// An item sale.
-    ItemSold(dota::ItemSold),
-    /// An alert about the team's scan.
-    RadarAlert(dota::RadarAlert),
-    /// A neutral item and its enhancement.
-    FoundNeutralItem(dota::FoundNeutralItem),
-    /// A text message sent to a chat channel.
-    ChatMessage(dota::ChatMessage<'a>),
-    /// A unit gesture, speech, or blood-impact event (`DOTA_UM_UnitEvent`).
-    UnitEvent(dota::UnitEvent<'a>),
-    /// A minimap event (`DOTA_UM_MinimapEvent`).
-    MinimapEvent(dota::MinimapEvent),
-    /// A game-rules state transition (`DOTA_UM_GamerulesStateChanged`).
-    GamerulesStateChanged(dota::GamerulesStateChanged),
-    /// A Roshan popup notification (`DOTA_UM_SendRoshanPopup`).
-    SendRoshanPopup(dota::SendRoshanPopup),
-    /// An ability steal event (`DOTA_UM_AbilitySteal`).
-    AbilitySteal(dota::AbilitySteal),
-    /// A courier kill alert (`DOTA_UM_CourierKilledAlert`).
-    CourierKilledAlert(dota::CourierKilledAlert<'a>),
-    /// A broadcast projection ability event (`DOTA_UM_ProjectionAbility`).
-    ProjectionAbility(dota::ProjectionAbility<'a>),
-    /// A broadcast projection event (`DOTA_UM_ProjectionEvent`).
-    ProjectionEvent(dota::ProjectionEvent),
-    /// Draft penalty gold deduction (`DOTA_UM_SelectPenaltyGold`).
-    SelectPenaltyGold(dota::SelectPenaltyGold),
-    /// Captain change in Captain's Mode (`DOTA_UM_TeamCaptainChanged`).
-    TeamCaptainChanged(dota::TeamCaptainChanged),
-    /// Hero relic progress update (`DOTA_UM_HeroRelicProgress`).
-    HeroRelicProgress(dota::HeroRelicProgress),
-    /// Damage report (`DOTA_UM_DamageReport`).
-    DamageReport(dota::DamageReport),
-    /// Player tip/salute (`DOTA_UM_SalutePlayer`).
-    SalutePlayer(dota::SalutePlayer<'a>),
-    /// Tip alert (`DOTA_UM_TipAlert`).
-    TipAlert(dota::TipAlert<'a>),
-    /// Mars Arena of Blood spear attack (`DOTA_UM_MarsArenaOfBloodAttack`).
-    MarsArenaOfBloodAttack(dota::MarsArenaOfBloodAttack),
-    /// High-five left hanging (`DOTA_UM_HighFiveLeftHanging`).
-    HighFiveLeftHanging(dota::HighFiveLeftHanging),
-    /// High-five completed (`DOTA_UM_HighFiveCompleted`).
-    HighFiveCompleted(dota::HighFiveCompleted),
-    /// Outpost captured (`DOTA_UM_OutpostCaptured`).
-    OutpostCaptured(dota::OutpostCaptured),
-    /// Outpost XP granted (`DOTA_UM_OutpostGrantedXP`).
-    OutpostGrantedXp(dota::OutpostGrantedXp),
-    /// Guild challenge progress (`DOTA_UM_GuildChallenge_Progress`).
-    GuildChallengeProgress(dota::GuildChallengeProgress<'a>),
-    /// Muted players list (`DOTA_UM_MutedPlayers`).
-    MutedPlayers(dota::MutedPlayers<'a>),
-    /// Kill effect (`DOTA_UM_KillEffect`).
-    KillEffect(dota::KillEffect),
-    /// Shadow Fiend Requiem of Souls (`DOTA_UM_NevermoreRequiem`).
-    NevermoreRequiem(dota::NevermoreRequiem<'a>),
-    /// Global lighting color override (`DOTA_UM_GlobalLightColor`).
-    GlobalLightColor(dota::GlobalLightColor),
-    /// Global lighting direction override (`DOTA_UM_GlobalLightDirection`).
-    GlobalLightDirection(dota::GlobalLightDirection<'a>),
-    /// Bot chat line (`DOTA_UM_BotChat`).
-    BotChat(dota::BotChat<'a>),
-    /// `DOTA_UM_AIDebugLine`.
-    AiDebugLine(dota::AiDebugLine<'a>),
-    /// `DOTA_UM_CombatHeroPositions`.
-    CombatHeroPositions(dota::CombatHeroPositions<'a>),
-    /// `DOTA_UM_InvalidCommand`.
-    InvalidCommand(dota::InvalidCommand<'a>),
-    /// `DOTA_UM_MiniKillCamInfo`.
-    MiniKillCamInfo(dota::MiniKillCamInfo<'a>),
-    /// `DOTA_UM_MinimapDebugPoint`.
-    MinimapDebugPoint(dota::MinimapDebugPoint<'a>),
-    /// `DOTA_UM_SetNextAutobuyItem`.
-    SetNextAutobuyItem(dota::SetNextAutobuyItem<'a>),
-    /// `DOTA_UM_TutorialTipInfo`.
-    TutorialTipInfo(dota::TutorialTipInfo<'a>),
-    /// `DOTA_UM_HudError`.
-    HudError(dota::HudError),
-    /// `DOTA_UM_ItemPurchased`.
-    ItemPurchased(dota::ItemPurchased),
-    /// `DOTA_UM_Ping`.
-    Ping(dota::Ping),
-    /// `DOTA_UM_ItemFound`.
-    ItemFound(dota::ItemFound),
-    /// `DOTA_UM_SwapVerify`.
-    SwapVerify(dota::SwapVerify),
-    /// `DOTA_UM_WorldLine`.
-    WorldLine(dota::WorldLine<'a>),
-    /// `DOTA_UM_HalloweenDrops`.
-    HalloweenDrops(dota::HalloweenDrops<'a>),
-    /// `DOTA_UM_ReceivedXmasGift`.
-    ReceivedXmasGift(dota::ReceivedXmasGift<'a>),
-    /// `DOTA_UM_UpdateSharedContent`.
-    UpdateSharedContent(dota::UpdateSharedContent),
-    /// `DOTA_UM_TutorialRequestExp`.
-    TutorialRequestExp(dota::TutorialRequestExp),
-    /// `DOTA_UM_TutorialPingMinimap`.
-    TutorialPingMinimap(dota::TutorialPingMinimap),
-    /// `DOTA_UM_ShowSurvey`.
-    ShowSurvey(dota::ShowSurvey<'a>),
-    /// `DOTA_UM_TutorialFade`.
-    TutorialFade(dota::TutorialFade),
-    /// `DOTA_UM_AddQuestLogEntry`.
-    AddQuestLogEntry(dota::AddQuestLogEntry<'a>),
-    /// `DOTA_UM_SendStatPopup`.
-    SendStatPopup(dota::SendStatPopup<'a>),
-    /// `DOTA_UM_TutorialFinish`.
-    TutorialFinish(dota::TutorialFinish<'a>),
-    /// `DOTA_UM_SendGenericToolTip`.
-    SendGenericToolTip(dota::SendGenericToolTip<'a>),
-    /// `DOTA_UM_SendFinalGold`.
-    SendFinalGold(dota::SendFinalGold<'a>),
-    /// `DOTA_UM_CustomMsg`.
-    CustomMsg(dota::CustomMsg<'a>),
-    /// `DOTA_UM_CoachHUDPing`.
-    CoachHudPing(dota::CoachHudPing<'a>),
-    /// `DOTA_UM_ClientLoadGridNav`.
-    ClientLoadGridNav(dota::ClientLoadGridNav),
-    /// `DOTA_UM_ShowGenericPopup`.
-    ShowGenericPopup(dota::ShowGenericPopup<'a>),
-    /// `DOTA_UM_VoteStart`.
-    VoteStart(dota::VoteStart<'a>),
-    /// `DOTA_UM_VoteUpdate`.
-    VoteUpdate(dota::VoteUpdate<'a>),
-    /// `DOTA_UM_VoteEnd`.
-    VoteEnd(dota::VoteEnd),
-    /// `DOTA_UM_BoosterState`.
-    BoosterState(dota::BoosterState<'a>),
-    /// `DOTA_UM_TutorialMinimapPosition`.
-    TutorialMinimapPosition(dota::TutorialMinimapPosition),
-    /// `DOTA_UM_EnemyItemAlert`.
-    EnemyItemAlert(dota::EnemyItemAlert),
-    /// `DOTA_UM_StatsMatchDetails`.
-    StatsMatchDetails(dota::StatsMatchDetails<'a>),
-    /// `DOTA_UM_MiniTaunt`.
-    MiniTaunt(dota::MiniTaunt),
-    /// `DOTA_UM_SpeechBubble`.
-    SpeechBubble(dota::SpeechBubble),
-    /// `DOTA_UM_CustomHeaderMessage`.
-    CustomHeaderMessage(dota::CustomHeaderMessage<'a>),
-    /// `DOTA_UM_QuickBuyAlert`.
-    QuickBuyAlert(dota::QuickBuyAlert),
-    /// `DOTA_UM_StatsHeroDetails`.
-    CombatAnalyzerStats(dota::CombatAnalyzerStats<'a>),
-    /// `DOTA_UM_ModifierAlert`.
-    ModifierAlert(dota::ModifierAlert<'a>),
-    /// `DOTA_UM_HPManaAlert`.
-    HpManaAlert(dota::HpManaAlert),
-    /// `DOTA_UM_BeastChat`.
-    BeastChat(dota::BeastChat<'a>),
-    /// `DOTA_UM_CustomHudElement_Create`.
-    CustomHudElementCreate(dota::CustomHudElementCreate<'a>),
-    /// `DOTA_UM_CustomHudElement_Modify`.
-    CustomHudElementModify(dota::CustomHudElementModify<'a>),
-    /// `DOTA_UM_CustomHudElement_Destroy`.
-    CustomHudElementDestroy(dota::CustomHudElementDestroy<'a>),
-    /// `DOTA_UM_CompendiumState`.
-    CompendiumState(dota::CompendiumState<'a>),
-    /// `DOTA_UM_XPAlert`.
-    XpAlert(dota::XpAlert),
-    /// `DOTA_UM_UpdateQuestProgress`.
-    UpdateQuestProgress(dota::UpdateQuestProgress),
-    /// `DOTA_UM_MatchMetadata`: post-match metadata file (`CDOTAMatchMetadataFile`).
-    MatchMetadata(match_data::MatchMetadataFile<'a>),
-    /// `DOTA_UM_MatchDetails`: post-match summary (`CMsgDOTAMatch`).
-    MatchDetails(match_data::MatchDetails<'a>),
-    /// `DOTA_UM_QuestStatus`.
-    QuestStatus(dota::QuestStatus),
-    /// `DOTA_UM_SuggestHeroPick`.
-    SuggestHeroPick(dota::SuggestHeroPick),
-    /// `DOTA_UM_SuggestHeroRole`.
-    SuggestHeroRole(dota::SuggestHeroRole<'a>),
-    /// `DOTA_UM_KillcamDamageTaken`.
-    KillcamDamageTaken(dota::KillcamDamageTaken<'a>),
-    /// `DOTA_UM_RollDiceResult`.
-    RollDiceResult(dota::RollDiceResult),
-    /// `DOTA_UM_FlipCoinResult`.
-    FlipCoinResult(dota::FlipCoinResult),
-    /// `DOTA_UM_RequestItemSuggestions`.
-    RequestItemSuggestions(dota::RequestItemSuggestions),
-    /// `DOTA_UM_SendRoshanSpectatorPhase`.
-    SendRoshanSpectatorPhase(dota::SendRoshanSpectatorPhase),
-    /// `DOTA_UM_ChatWheelCooldown`.
-    ChatWheelCooldown(dota::ChatWheelCooldown),
-    /// `DOTA_UM_DismissAllStatPopups`.
-    DismissAllStatPopups(dota::DismissAllStatPopups<'a>),
-    /// `DOTA_UM_AbilityDraftRequestAbility`.
-    AbilityDraftRequestAbility(dota::AbilityDraftRequestAbility),
-    /// `DOTA_UM_ReplaceQueryUnit`.
-    ReplaceQueryUnit(dota::ReplaceQueryUnit),
-    /// `DOTA_UM_EmptyTeleportAlert`.
-    EmptyTeleportAlert(dota::EmptyTeleportAlert),
-    /// `DOTA_UM_ESArcanaCombo`.
-    EsArcanaCombo(dota::EsArcanaCombo),
-    /// `DOTA_UM_ESArcanaComboSummary`.
-    EsArcanaComboSummary(dota::EsArcanaComboSummary),
-    /// `DOTA_UM_ShovelUnearth`.
-    ShovelUnearth(dota::ShovelUnearth<'a>),
-    /// `DOTA_UM_AllStarEvent`.
-    AllStarEvent(dota::AllStarEvent<'a>),
-    /// `DOTA_UM_TalentTreeAlert`.
-    TalentTreeAlert(dota::TalentTreeAlert),
-    /// `DOTA_UM_QueuedOrderRemoved`.
-    QueuedOrderRemoved(dota::QueuedOrderRemoved<'a>),
-    /// `DOTA_UM_DebugChallenge`.
-    DebugChallenge(dota::DebugChallenge),
-    /// `DOTA_UM_OMArcanaCombo`.
-    OmArcanaCombo(dota::OmArcanaCombo),
-    /// `DOTA_UM_MoveCameraToUnit`.
-    MoveCameraToUnit(dota::MoveCameraToUnit),
-    /// `DOTA_UM_PauseMinigameData`.
-    PauseMinigameData(dota::PauseMinigameData<'a>),
-    /// `DOTA_UM_VersusScene_PlayerBehavior`.
-    VersusScenePlayerBehaviorMsg(dota::VersusScenePlayerBehaviorMsg<'a>),
-    /// `DOTA_UM_QoP_ArcanaSummary`.
-    QopArcanaSummary(dota::QopArcanaSummary),
-    /// `DOTA_UM_HotPotato_Created`.
-    HotPotatoCreated(dota::HotPotatoCreated),
-    /// `DOTA_UM_HotPotato_Exploded`.
-    HotPotatoExploded(dota::HotPotatoExploded),
-    /// `DOTA_UM_WK_Arcana_Progress`.
-    WkArcanaProgress(dota::WkArcanaProgress),
-    /// `DOTA_UM_WRArcanaProgress`.
-    WrArcanaProgress(dota::WrArcanaProgress),
-    /// `DOTA_UM_WRArcanaSummary`.
-    WrArcanaSummary(dota::WrArcanaSummary),
-    /// `DOTA_UM_EmptyItemSlotAlert`.
-    EmptyItemSlotAlert(dota::EmptyItemSlotAlert),
-    /// `DOTA_UM_AghsStatusAlert`.
-    AghsStatusAlert(dota::AghsStatusAlert),
-    /// `DOTA_UM_PingConfirmation`.
-    PingConfirmation(dota::PingConfirmation<'a>),
-    /// `DOTA_UM_ContextualTip`.
-    ContextualTip(dota::ContextualTip<'a>),
-    /// `DOTA_UM_NeutralCampAlert`.
-    NeutralCampAlert(dota::NeutralCampAlert),
-    /// `DOTA_UM_RockPaperScissorsStarted`.
-    RockPaperScissorsStarted(dota::RockPaperScissorsStarted),
-    /// `DOTA_UM_RockPaperScissorsFinished`.
-    RockPaperScissorsFinished(dota::RockPaperScissorsFinished),
-    /// `DOTA_UM_DuelOpponentKilled`.
-    DuelOpponentKilled(dota::DuelOpponentKilled),
-    /// `DOTA_UM_DuelAccepted`.
-    DuelAccepted(dota::DuelAccepted),
-    /// `DOTA_UM_DuelRequested`.
-    DuelRequested(dota::DuelRequested),
-    /// `DOTA_UM_MuertaReleaseEvent_AssignedTargetKilled`.
-    MuertaAssignedTargetKilled(dota::MuertaAssignedTargetKilled),
-    /// `DOTA_UM_PlayerDraftSuggestPick`.
-    PlayerDraftSuggestPick(dota::PlayerDraftSuggestPick),
-    /// `DOTA_UM_PlayerDraftPick`.
-    PlayerDraftPick(dota::PlayerDraftPick),
-    /// `DOTA_UM_GiftPlayer`.
-    GiftPlayer(dota::GiftPlayer),
-    /// `DOTA_UM_FacetPing`.
-    FacetPing(dota::FacetPing),
-    /// `DOTA_UM_InnatePing`.
-    InnatePing(dota::InnatePing),
-    /// `DOTA_UM_RoshanTimer`.
-    RoshanTimer(dota::RoshanTimer),
-    /// `DOTA_UM_NeutralCraftAvailable`.
-    NeutralCraftAvailable(dota::NeutralCraftAvailable),
-    /// `DOTA_UM_TimerAlert`.
-    TimerAlert(dota::TimerAlert),
-    /// `DOTA_UM_MadstoneAlert`.
-    MadstoneAlert(dota::MadstoneAlert),
-    /// `DOTA_UM_CourierLeftFountainAlert`.
-    CourierLeftFountainAlert(dota::CourierLeftFountainAlert),
-    /// `DOTA_UM_MonsterHunter_InvestigationsAvailable`.
-    MonsterHunterInvestigationsAvailable(dota::MonsterHunterInvestigationsAvailable<'a>),
-    /// `DOTA_UM_MonsterHunter_InvestigationGameState`.
-    MonsterHunterInvestigationGameState(dota::MonsterHunterInvestigationGameState<'a>),
-    /// `DOTA_UM_MonsterHunter_HuntAlert`.
-    MonsterHunterHuntAlert(dota::MonsterHunterHuntAlert),
-    /// `DOTA_UM_TormentorTimer`.
-    TormentorTimer(dota::TormentorTimer),
-    /// `DOTA_UM_GiveItem`.
-    GiveItem(dota::GiveItem),
-    /// `DOTA_UM_TidehunterArcanaProgress_Ravages`.
-    TidehunterArcanaProgressRavages(dota::TidehunterArcanaProgressRavages),
-    /// `DOTA_UM_TidehunterArcanaProgress_Fish`.
-    TidehunterArcanaProgressFish(dota::TidehunterArcanaProgressFish),
-    /// A particle system change.
-    ParticleManager(particles::ParticleManager<'a>),
-    /// A server sound event started.
-    SoundEventStart(sound::SoundEventStart<'a>),
-    /// A server sound event stopped by GUID.
-    SoundEventStop(sound::SoundEventStop),
-    /// A server sound event stopped by name hash.
-    SoundEventStopHash(sound::SoundEventStopHash),
-    /// A server sound event's parameters changed.
-    SoundEventParams(sound::SoundEventParams<'a>),
-    /// Fields of a server sound-library stack changed.
-    SoundEventStackFields(sound::SoundEventStackFields<'a>),
-    /// A kind this crate has no decoder for.
-    Other(u32),
+macro_rules! net_messages {
+    (
+        $(
+            group $kinds_mod:ident {
+                $($variant:ident($ty:ty) = $first:ident $(| $rest:ident)*),+ $(,)?
+            }
+        )+
+        custom { $($custom_variants:tt)* }
+        decode($payload:ident) { $($custom_arms:tt)* }
+    ) => {
+        /// The decoded payload of a net message.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        #[non_exhaustive]
+        pub enum Message<'a> {
+            $($(
+                #[doc = concat!("Decoded [`crate::kinds::", stringify!($kinds_mod), "::", stringify!($first), "`] message.")]
+                $variant($ty),
+            )+)+
+            $($custom_variants)*
+            /// A kind this crate has no decoder for.
+            Other(u32),
+        }
+
+        impl<'a> Message<'a> {
+            /// Decodes the payload of a net message of `kind`.
+            ///
+            /// # Errors
+            ///
+            /// When the payload is malformed.
+            pub fn decode(kind: u32, $payload: &'a [u8]) -> Result<Self, MessageError> {
+                Ok(match kind {
+                    $($(
+                        kinds::$kinds_mod::$first $(| kinds::$kinds_mod::$rest)* => {
+                            Self::$variant(<$ty as Decode>::decode($payload)?)
+                        }
+                    )+)+
+                    $($custom_arms)*
+                    other => Self::Other(other),
+                })
+            }
+        }
+    };
 }
 
-impl<'a> Message<'a> {
-    /// Decodes the payload of a net message of `kind`.
-    ///
-    /// # Errors
-    ///
-    /// When the payload is malformed.
-    pub fn decode(kind: u32, payload: &'a [u8]) -> Result<Self, MessageError> {
-        Ok(match kind {
-            kinds::net_messages::NOP => Self::Nop(net::Nop::decode(payload)?),
-            kinds::net_messages::SPLIT_SCREEN_USER => {
-                Self::SplitScreenUser(net::SplitScreenUser::decode(payload)?)
-            }
-            kinds::net_messages::TICK => Self::Tick(net::Tick::decode(payload)?),
-            kinds::net_messages::STRING_CMD => Self::StringCmd(net::StringCmd::decode(payload)?),
-            kinds::net_messages::SET_CON_VAR => Self::SetConVar(net::SetConVar::decode(payload)?),
-            kinds::net_messages::SIGNON_STATE => {
-                Self::SignonState(net::SignonStateMessage::decode(payload)?)
-            }
-            kinds::net_messages::SPAWN_GROUP_LOAD => {
-                Self::SpawnGroupLoad(net::SpawnGroupLoad::decode(payload)?)
-            }
-            kinds::net_messages::SPAWN_GROUP_MANIFEST_UPDATE => {
-                Self::SpawnGroupManifestUpdate(net::SpawnGroupManifestUpdate::decode(payload)?)
-            }
-            kinds::net_messages::SPAWN_GROUP_SET_CREATION_TICK => {
-                Self::SpawnGroupSetCreationTick(net::SpawnGroupSetCreationTick::decode(payload)?)
-            }
-            kinds::net_messages::SPAWN_GROUP_UNLOAD => {
-                Self::SpawnGroupUnload(net::SpawnGroupUnload::decode(payload)?)
-            }
-            kinds::net_messages::SPAWN_GROUP_LOAD_COMPLETED => {
-                Self::SpawnGroupLoadCompleted(net::SpawnGroupLoadCompleted::decode(payload)?)
-            }
-            kinds::net_messages::DEBUG_OVERLAY => {
-                Self::DebugOverlay(net::DebugOverlay::decode(payload)?)
-            }
-            kinds::svc_messages::SERVER_INFO => Self::ServerInfo(net::ServerInfo::decode(payload)?),
-            kinds::svc_messages::FLATTENED_SERIALIZER => {
-                Self::FlattenedSerializer(net::FlattenedSerializer::decode(payload)?)
-            }
-            kinds::svc_messages::CLASS_INFO => Self::ClassInfo(net::ClassInfo::decode(payload)?),
-            kinds::svc_messages::SET_PAUSE => Self::SetPause(net::SetPause::decode(payload)?),
-            kinds::svc_messages::CREATE_STRING_TABLE => {
-                Self::CreateStringTable(net::CreateStringTable::decode(payload)?)
-            }
-            kinds::svc_messages::UPDATE_STRING_TABLE => {
-                Self::UpdateStringTable(net::UpdateStringTable::decode(payload)?)
-            }
-            kinds::svc_messages::VOICE_INIT => Self::VoiceInit(net::VoiceInit::decode(payload)?),
-            kinds::svc_messages::VOICE_DATA => Self::VoiceData(net::VoiceData::decode(payload)?),
-            kinds::svc_messages::PRINT => Self::Print(net::Print::decode(payload)?),
-            kinds::svc_messages::SOUNDS => Self::Sounds(net::Sounds::decode(payload)?),
-            kinds::svc_messages::SET_VIEW => Self::SetView(net::SetView::decode(payload)?),
-            kinds::svc_messages::CLEAR_ALL_STRING_TABLES => {
-                Self::ClearAllStringTables(net::ClearAllStringTables::decode(payload)?)
-            }
-            kinds::svc_messages::CMD_KEY_VALUES => {
-                Self::CmdKeyValues(net::CmdKeyValues::decode(payload)?)
-            }
-            kinds::svc_messages::BSP_DECAL => Self::BspDecal(net::BspDecal::decode(payload)?),
-            kinds::svc_messages::SPLIT_SCREEN => {
-                Self::SplitScreen(net::SplitScreen::decode(payload)?)
-            }
-            kinds::svc_messages::PACKET_ENTITIES => {
-                Self::PacketEntities(net::PacketEntities::decode(payload)?)
-            }
-            kinds::svc_messages::PREFETCH => Self::Prefetch(net::Prefetch::decode(payload)?),
-            kinds::svc_messages::MENU => Self::Menu(net::Menu::decode(payload)?),
-            kinds::svc_messages::GET_CVAR_VALUE => {
-                Self::GetCvarValue(net::GetCvarValue::decode(payload)?)
-            }
-            kinds::svc_messages::STOP_SOUND => Self::StopSound(net::StopSound::decode(payload)?),
-            kinds::svc_messages::PEER_LIST => Self::PeerList(net::PeerList::decode(payload)?),
-            kinds::svc_messages::PACKET_RELIABLE => {
-                Self::PacketReliable(net::PacketReliable::decode(payload)?)
-            }
-            kinds::svc_messages::HLTV_STATUS => Self::HltvStatus(net::HltvStatus::decode(payload)?),
-            kinds::svc_messages::SERVER_STEAM_ID => {
-                Self::ServerSteamId(net::ServerSteamId::decode(payload)?)
-            }
-            kinds::svc_messages::FULL_FRAME_SPLIT => {
-                Self::FullFrameSplit(net::FullFrameSplit::decode(payload)?)
-            }
-            kinds::svc_messages::RCON_SERVER_DETAILS => {
-                Self::RconServerDetails(net::RconServerDetails::decode(payload)?)
-            }
-            kinds::svc_messages::USER_MESSAGE => {
-                Self::UserMessage(net::UserMessage::decode(payload)?)
-            }
-            kinds::svc_messages::BROADCAST_COMMAND => {
-                Self::BroadcastCommand(net::BroadcastCommand::decode(payload)?)
-            }
-            kinds::svc_messages::HLTV_FIXUP_OPERATOR_STATUS => {
-                Self::HltvFixupOperatorStatus(net::HltvFixupOperatorStatus::decode(payload)?)
-            }
-            kinds::svc_messages::USER_CMDS | kinds::svc_messages::USER_CMD_KEYFRAME => {
-                Self::UserCommands(net::UserCommands::decode(payload)?)
-            }
-            kinds::svc_messages::NEXT_MSG_PREDICTED => {
-                Self::NextMsgPredicted(net::NextMsgPredicted::decode(payload)?)
-            }
-            kinds::svc_messages::ENCRYPTED_DATA => {
-                Self::EncryptedData(net::EncryptedData::decode(payload)?)
-            }
-            kinds::base_game_events::V_DEBUG_GAME_SESSION_ID_EVENT => {
-                Self::VDebugGameSessionId(net::VDebugGameSessionId::decode(payload)?)
-            }
-            kinds::base_game_events::PLACE_DECAL_EVENT => {
-                Self::PlaceDecal(net::PlaceDecal::decode(payload)?)
-            }
-            kinds::base_game_events::CLEAR_WORLD_DECALS_EVENT => {
-                Self::ClearWorldDecals(net::ClearWorldDecals::decode(payload)?)
-            }
-            kinds::base_game_events::CLEAR_ENTITY_DECALS_EVENT => {
-                Self::ClearEntityDecals(net::ClearEntityDecals::decode(payload)?)
-            }
-            kinds::base_game_events::CLEAR_DECALS_FOR_ENTITY_EVENT => {
-                Self::ClearDecalsForEntity(net::ClearDecalsForEntity::decode(payload)?)
-            }
-            kinds::base_game_events::SOURCE1_LEGACY_GAME_EVENT_LIST => {
-                Self::GameEventList(net::GameEventList::decode(payload)?)
-            }
-            kinds::base_game_events::SOURCE1_LEGACY_LISTEN_EVENTS => {
-                Self::Source1LegacyListenEvents(net::Source1LegacyListenEvents::decode(payload)?)
-            }
-            kinds::base_game_events::SOURCE1_LEGACY_GAME_EVENT => {
-                Self::GameEvent(net::GameEvent::decode(payload)?)
-            }
-            kinds::base_game_events::CLOTH_STIFFEN_ANIM_EVENT => {
-                Self::ClothStiffenAnimEvent(net::ClothStiffenAnimEvent::decode(payload)?)
-            }
-            kinds::base_game_events::CLOTH_EFFECT_ANIM_EVENT => {
-                Self::ClothEffectAnimEvent(net::ClothEffectAnimEvent::decode(payload)?)
-            }
-            kinds::base_user_messages::ACHIEVEMENT_EVENT => {
-                Self::AchievementEvent(user::AchievementEvent::decode(payload)?)
-            }
-            kinds::base_user_messages::CURRENT_TIMESCALE => {
-                Self::CurrentTimescale(user::CurrentTimescale::decode(payload)?)
-            }
-            kinds::base_user_messages::DESIRED_TIMESCALE => {
-                Self::DesiredTimescale(user::DesiredTimescale::decode(payload)?)
-            }
-            kinds::base_user_messages::FADE => Self::Fade(user::Fade::decode(payload)?),
-            kinds::base_user_messages::GAME_TITLE => {
-                Self::GameTitle(user::GameTitle::decode(payload)?)
-            }
-            kinds::base_user_messages::HUD_MSG => Self::HudMsg(user::HudMsg::decode(payload)?),
-            kinds::base_user_messages::HUD_TEXT => Self::HudText(user::HudText::decode(payload)?),
-            kinds::base_user_messages::COLORED_TEXT => {
-                Self::ColoredText(user::ColoredText::decode(payload)?)
-            }
-            kinds::base_user_messages::REQUEST_STATE => {
-                Self::RequestState(user::RequestState::decode(payload)?)
-            }
-            kinds::base_user_messages::RESET_HUD => {
-                Self::ResetHud(user::ResetHud::decode(payload)?)
-            }
-            kinds::base_user_messages::RUMBLE => Self::Rumble(user::Rumble::decode(payload)?),
-            kinds::base_user_messages::SAY_TEXT => Self::SayText(user::SayText::decode(payload)?),
-            kinds::base_user_messages::SAY_TEXT2 => {
-                Self::SayText2(user::SayText2::decode(payload)?)
-            }
-            kinds::base_user_messages::SAY_TEXT_CHANNEL => {
-                Self::SayTextChannel(user::SayTextChannel::decode(payload)?)
-            }
-            kinds::base_user_messages::SHAKE => Self::Shake(user::Shake::decode(payload)?),
-            kinds::base_user_messages::SHAKE_DIR => {
-                Self::ShakeDir(user::ShakeDir::decode(payload)?)
-            }
-            kinds::base_user_messages::WATER_SHAKE => {
-                Self::WaterShake(user::WaterShake::decode(payload)?)
-            }
-            kinds::base_user_messages::TEXT_MSG => Self::TextMsg(user::TextMsg::decode(payload)?),
-            kinds::base_user_messages::SCREEN_TILT => {
-                Self::ScreenTilt(user::ScreenTilt::decode(payload)?)
-            }
-            kinds::base_user_messages::VOICE_MASK => {
-                Self::VoiceMask(user::VoiceMask::decode(payload)?)
-            }
-            kinds::base_user_messages::SEND_AUDIO => {
-                Self::SendAudio(user::SendAudio::decode(payload)?)
-            }
-            kinds::base_user_messages::ITEM_PICKUP => {
-                Self::ItemPickup(user::ItemPickup::decode(payload)?)
-            }
-            kinds::base_user_messages::AMMO_DENIED => {
-                Self::AmmoDenied(user::AmmoDenied::decode(payload)?)
-            }
-            kinds::base_user_messages::SHOW_MENU => {
-                Self::ShowMenu(user::ShowMenu::decode(payload)?)
-            }
-            kinds::base_user_messages::CREDITS_MSG => {
-                Self::CreditsMsg(user::CreditsMsg::decode(payload)?)
-            }
-            kinds::base_user_messages::CLOSE_CAPTION_PLACEHOLDER => {
-                Self::CloseCaptionPlaceholder(user::CloseCaptionPlaceholder::decode(payload)?)
-            }
-            kinds::base_user_messages::CAMERA_TRANSITION => {
-                Self::CameraTransition(user::CameraTransition::decode(payload)?)
-            }
-            kinds::base_user_messages::AUDIO_PARAMETER => {
-                Self::AudioParameter(user::AudioParameter::decode(payload)?)
-            }
-            kinds::base_user_messages::PARTICLE_MANAGER
-            | kinds::dota_user_messages::PARTICLE_MANAGER => {
-                Self::ParticleManager(particles::ParticleManager::decode(payload)?)
-            }
-            kinds::base_user_messages::HUD_ERROR => {
-                Self::BaseHudError(user::BaseHudError::decode(payload)?)
-            }
-            kinds::base_user_messages::CUSTOM_GAME_EVENT => {
-                Self::CustomGameEvent(user::CustomGameEvent::decode(payload)?)
-            }
-            kinds::base_user_messages::ANIM_GRAPH_UPDATE => {
-                Self::AnimStateGraphState(user::AnimStateGraphState::decode(payload)?)
-            }
-            kinds::base_user_messages::HAPTICS_MANAGER_PULSE => {
-                Self::HapticsManagerPulse(user::HapticsManagerPulse::decode(payload)?)
-            }
-            kinds::base_user_messages::HAPTICS_MANAGER_EFFECT => {
-                Self::HapticsManagerEffect(user::HapticsManagerEffect::decode(payload)?)
-            }
-            kinds::base_user_messages::UPDATE_CSS_CLASSES => {
-                Self::UpdateCssClasses(user::UpdateCssClasses::decode(payload)?)
-            }
-            kinds::base_user_messages::SERVER_FRAME_TIME => {
-                Self::ServerFrameTime(user::ServerFrameTime::decode(payload)?)
-            }
-            kinds::base_user_messages::LAG_COMPENSATION_ERROR => {
-                Self::LagCompensationError(user::LagCompensationError::decode(payload)?)
-            }
-            kinds::base_user_messages::REQUEST_DLL_STATUS => {
-                Self::RequestDllStatus(user::RequestDllStatus::decode(payload)?)
-            }
-            kinds::base_user_messages::REQUEST_UTIL_ACTION => {
-                Self::RequestUtilAction(user::RequestUtilAction::decode(payload)?)
-            }
-            kinds::base_user_messages::UTIL_ACTION_RESPONSE => {
-                Self::UtilActionResponse(user::UtilActionResponse::decode(payload)?)
-            }
-            kinds::base_user_messages::DLL_STATUS_RESPONSE => {
-                Self::DllStatusResponse(user::DllStatusResponse::decode(payload)?)
-            }
-            kinds::base_user_messages::REQUEST_INVENTORY => {
-                Self::RequestInventory(user::RequestInventory::decode(payload)?)
-            }
-            kinds::base_user_messages::INVENTORY_RESPONSE => {
-                Self::InventoryResponse(user::InventoryResponse::decode(payload)?)
-            }
-            kinds::base_user_messages::REQUEST_DIAGNOSTIC => {
-                Self::RequestDiagnostic(user::RequestDiagnostic::decode(payload)?)
-            }
-            kinds::base_user_messages::DIAGNOSTIC_RESPONSE => {
-                Self::DiagnosticResponse(user::DiagnosticResponse::decode(payload)?)
-            }
-            kinds::base_user_messages::EXTRA_USER_DATA => {
-                Self::ExtraUserData(user::ExtraUserData::decode(payload)?)
-            }
-            kinds::base_user_messages::NOTIFY_RESPONSE_FOUND => {
-                Self::NotifyResponseFound(user::NotifyResponseFound::decode(payload)?)
-            }
-            kinds::base_user_messages::PLAY_RESPONSE_CONDITIONAL => {
-                Self::PlayResponseConditional(user::PlayResponseConditional::decode(payload)?)
-            }
-            kinds::base_user_messages::USAGE_REPORT => {
-                Self::UsageReport(user::UsageReport::decode(payload)?)
-            }
-            kinds::base_user_messages::REMOTE_SERVER_COMMAND => {
-                Self::RemoteServerCommand(user::RemoteServerCommand::decode(payload)?)
-            }
-            kinds::base_user_messages::REMOTE_SERVER_RESPONSE => {
-                Self::RemoteServerResponse(user::RemoteServerResponse::decode(payload)?)
-            }
-            kinds::base_entity_messages::PLAY_JINGLE => {
-                Self::PlayJingle(user::PlayJingle::decode(payload)?)
-            }
-            kinds::base_entity_messages::SCREEN_OVERLAY => {
-                Self::ScreenOverlay(user::ScreenOverlay::decode(payload)?)
-            }
-            kinds::base_entity_messages::PROPAGATE_FORCE => {
-                Self::PropagateForce(user::PropagateForce::decode(payload)?)
-            }
-            kinds::base_entity_messages::DO_SPARK => Self::DoSpark(user::DoSpark::decode(payload)?),
-            kinds::base_entity_messages::FIX_ANGLE => {
-                Self::EntityFixAngle(user::EntityFixAngle::decode(payload)?)
-            }
-            kinds::te_messages::EFFECT_DISPATCH => {
-                Self::EffectDispatch(te::EffectDispatch::decode(payload)?)
-            }
-            kinds::te_messages::ARMOR_RICOCHET => {
-                Self::TeArmorRicochet(te::ArmorRicochet::decode(payload)?)
-            }
-            kinds::te_messages::BEAM_ENT_POINT => {
-                Self::TeBeamEntPoint(te::BeamEntPoint::decode(payload)?)
-            }
-            kinds::te_messages::BEAM_ENTS => Self::TeBeamEnts(te::BeamEnts::decode(payload)?),
-            kinds::te_messages::BEAM_POINTS => Self::TeBeamPoints(te::BeamPoints::decode(payload)?),
-            kinds::te_messages::BEAM_RING => Self::TeBeamRing(te::BeamRing::decode(payload)?),
-            kinds::te_messages::BUBBLES => Self::TeBubbles(te::Bubbles::decode(payload)?),
-            kinds::te_messages::BUBBLE_TRAIL => {
-                Self::TeBubbleTrail(te::BubbleTrail::decode(payload)?)
-            }
-            kinds::te_messages::DECAL => Self::TeDecal(te::Decal::decode(payload)?),
-            kinds::te_messages::WORLD_DECAL => Self::TeWorldDecal(te::WorldDecal::decode(payload)?),
-            kinds::te_messages::ENERGY_SPLASH => {
-                Self::TeEnergySplash(te::EnergySplash::decode(payload)?)
-            }
-            kinds::te_messages::FIZZ => Self::TeFizz(te::Fizz::decode(payload)?),
-            kinds::te_messages::SHATTER_SURFACE => {
-                Self::TeShatterSurface(te::ShatterSurface::decode(payload)?)
-            }
-            kinds::te_messages::GLOW_SPRITE => Self::TeGlowSprite(te::GlowSprite::decode(payload)?),
-            kinds::te_messages::IMPACT => Self::TeImpact(te::Impact::decode(payload)?),
-            kinds::te_messages::MUZZLE_FLASH => {
-                Self::TeMuzzleFlash(te::MuzzleFlash::decode(payload)?)
-            }
-            kinds::te_messages::BLOOD_STREAM => {
-                Self::TeBloodStream(te::BloodStream::decode(payload)?)
-            }
-            kinds::te_messages::EXPLOSION => Self::TeExplosion(te::Explosion::decode(payload)?),
-            kinds::te_messages::DUST => Self::TeDust(te::Dust::decode(payload)?),
-            kinds::te_messages::LARGE_FUNNEL => {
-                Self::TeLargeFunnel(te::LargeFunnel::decode(payload)?)
-            }
-            kinds::te_messages::SPARKS => Self::TeSparks(te::Sparks::decode(payload)?),
-            kinds::te_messages::PHYSICS_PROP => {
-                Self::TePhysicsProp(te::PhysicsProp::decode(payload)?)
-            }
-            kinds::te_messages::SMOKE => Self::TeSmoke(te::Smoke::decode(payload)?),
-            kinds::base_game_events::SOS_START_SOUND_EVENT => {
-                Self::SoundEventStart(sound::SoundEventStart::decode(payload)?)
-            }
-            kinds::base_game_events::SOS_STOP_SOUND_EVENT => {
-                Self::SoundEventStop(sound::SoundEventStop::decode(payload)?)
-            }
-            kinds::base_game_events::SOS_STOP_SOUND_EVENT_HASH => {
-                Self::SoundEventStopHash(sound::SoundEventStopHash::decode(payload)?)
-            }
-            kinds::base_game_events::SOS_SET_SOUND_EVENT_PARAMS => {
-                Self::SoundEventParams(sound::SoundEventParams::decode(payload)?)
-            }
-            kinds::base_game_events::SOS_SET_LIBRARY_STACK_FIELDS => {
-                Self::SoundEventStackFields(sound::SoundEventStackFields::decode(payload)?)
-            }
-            other => return dota::decode_message(other, payload),
-        })
+net_messages! {
+    group net_messages {
+        Nop(net::Nop) = NOP,
+        SplitScreenUser(net::SplitScreenUser) = SPLIT_SCREEN_USER,
+        Tick(net::Tick<'a>) = TICK,
+        StringCmd(net::StringCmd<'a>) = STRING_CMD,
+        SetConVar(net::SetConVar<'a>) = SET_CON_VAR,
+        SignonState(net::SignonStateMessage<'a>) = SIGNON_STATE,
+        SpawnGroupLoad(net::SpawnGroupLoad<'a>) = SPAWN_GROUP_LOAD,
+        SpawnGroupManifestUpdate(net::SpawnGroupManifestUpdate<'a>) = SPAWN_GROUP_MANIFEST_UPDATE,
+        SpawnGroupSetCreationTick(net::SpawnGroupSetCreationTick) = SPAWN_GROUP_SET_CREATION_TICK,
+        SpawnGroupUnload(net::SpawnGroupUnload) = SPAWN_GROUP_UNLOAD,
+        SpawnGroupLoadCompleted(net::SpawnGroupLoadCompleted) = SPAWN_GROUP_LOAD_COMPLETED,
+        DebugOverlay(net::DebugOverlay<'a>) = DEBUG_OVERLAY,
+    }
+    group svc_messages {
+        ServerInfo(net::ServerInfo<'a>) = SERVER_INFO,
+        FlattenedSerializer(net::FlattenedSerializer<'a>) = FLATTENED_SERIALIZER,
+        ClassInfo(net::ClassInfo<'a>) = CLASS_INFO,
+        SetPause(net::SetPause) = SET_PAUSE,
+        CreateStringTable(net::CreateStringTable<'a>) = CREATE_STRING_TABLE,
+        UpdateStringTable(net::UpdateStringTable<'a>) = UPDATE_STRING_TABLE,
+        VoiceInit(net::VoiceInit<'a>) = VOICE_INIT,
+        VoiceData(net::VoiceData<'a>) = VOICE_DATA,
+        Print(net::Print<'a>) = PRINT,
+        Sounds(net::Sounds<'a>) = SOUNDS,
+        SetView(net::SetView) = SET_VIEW,
+        ClearAllStringTables(net::ClearAllStringTables<'a>) = CLEAR_ALL_STRING_TABLES,
+        CmdKeyValues(net::CmdKeyValues<'a>) = CMD_KEY_VALUES,
+        BspDecal(net::BspDecal<'a>) = BSP_DECAL,
+        SplitScreen(net::SplitScreen) = SPLIT_SCREEN,
+        PacketEntities(net::PacketEntities<'a>) = PACKET_ENTITIES,
+        Prefetch(net::Prefetch) = PREFETCH,
+        Menu(net::Menu<'a>) = MENU,
+        GetCvarValue(net::GetCvarValue<'a>) = GET_CVAR_VALUE,
+        StopSound(net::StopSound) = STOP_SOUND,
+        PeerList(net::PeerList<'a>) = PEER_LIST,
+        PacketReliable(net::PacketReliable) = PACKET_RELIABLE,
+        HltvStatus(net::HltvStatus<'a>) = HLTV_STATUS,
+        ServerSteamId(net::ServerSteamId) = SERVER_STEAM_ID,
+        FullFrameSplit(net::FullFrameSplit<'a>) = FULL_FRAME_SPLIT,
+        RconServerDetails(net::RconServerDetails<'a>) = RCON_SERVER_DETAILS,
+        UserMessage(net::UserMessage<'a>) = USER_MESSAGE,
+        BroadcastCommand(net::BroadcastCommand<'a>) = BROADCAST_COMMAND,
+        HltvFixupOperatorStatus(net::HltvFixupOperatorStatus<'a>) = HLTV_FIXUP_OPERATOR_STATUS,
+        UserCommands(net::UserCommands<'a>) = USER_CMDS | USER_CMD_KEYFRAME,
+        NextMsgPredicted(net::NextMsgPredicted) = NEXT_MSG_PREDICTED,
+        EncryptedData(net::EncryptedData<'a>) = ENCRYPTED_DATA,
+    }
+    group base_game_events {
+        VDebugGameSessionId(net::VDebugGameSessionId<'a>) = V_DEBUG_GAME_SESSION_ID_EVENT,
+        PlaceDecal(net::PlaceDecal<'a>) = PLACE_DECAL_EVENT,
+        ClearWorldDecals(net::ClearWorldDecals) = CLEAR_WORLD_DECALS_EVENT,
+        ClearEntityDecals(net::ClearEntityDecals) = CLEAR_ENTITY_DECALS_EVENT,
+        ClearDecalsForEntity(net::ClearDecalsForEntity) = CLEAR_DECALS_FOR_ENTITY_EVENT,
+        GameEventList(net::GameEventList<'a>) = SOURCE1_LEGACY_GAME_EVENT_LIST,
+        Source1LegacyListenEvents(net::Source1LegacyListenEvents<'a>) = SOURCE1_LEGACY_LISTEN_EVENTS,
+        GameEvent(net::GameEvent<'a>) = SOURCE1_LEGACY_GAME_EVENT,
+        ClothStiffenAnimEvent(net::ClothStiffenAnimEvent) = CLOTH_STIFFEN_ANIM_EVENT,
+        ClothEffectAnimEvent(net::ClothEffectAnimEvent<'a>) = CLOTH_EFFECT_ANIM_EVENT,
+        SoundEventStart(sound::SoundEventStart<'a>) = SOS_START_SOUND_EVENT,
+        SoundEventStop(sound::SoundEventStop) = SOS_STOP_SOUND_EVENT,
+        SoundEventStopHash(sound::SoundEventStopHash) = SOS_STOP_SOUND_EVENT_HASH,
+        SoundEventParams(sound::SoundEventParams<'a>) = SOS_SET_SOUND_EVENT_PARAMS,
+        SoundEventStackFields(sound::SoundEventStackFields<'a>) = SOS_SET_LIBRARY_STACK_FIELDS,
+    }
+    group base_user_messages {
+        AchievementEvent(user::AchievementEvent) = ACHIEVEMENT_EVENT,
+        CurrentTimescale(user::CurrentTimescale) = CURRENT_TIMESCALE,
+        DesiredTimescale(user::DesiredTimescale) = DESIRED_TIMESCALE,
+        Fade(user::Fade) = FADE,
+        GameTitle(user::GameTitle) = GAME_TITLE,
+        HudMsg(user::HudMsg<'a>) = HUD_MSG,
+        HudText(user::HudText<'a>) = HUD_TEXT,
+        ColoredText(user::ColoredText<'a>) = COLORED_TEXT,
+        RequestState(user::RequestState) = REQUEST_STATE,
+        ResetHud(user::ResetHud) = RESET_HUD,
+        Rumble(user::Rumble) = RUMBLE,
+        SayText(user::SayText<'a>) = SAY_TEXT,
+        SayText2(user::SayText2<'a>) = SAY_TEXT2,
+        SayTextChannel(user::SayTextChannel<'a>) = SAY_TEXT_CHANNEL,
+        Shake(user::Shake<'a>) = SHAKE,
+        ShakeDir(user::ShakeDir<'a>) = SHAKE_DIR,
+        WaterShake(user::WaterShake) = WATER_SHAKE,
+        TextMsg(user::TextMsg<'a>) = TEXT_MSG,
+        ScreenTilt(user::ScreenTilt<'a>) = SCREEN_TILT,
+        VoiceMask(user::VoiceMask<'a>) = VOICE_MASK,
+        SendAudio(user::SendAudio<'a>) = SEND_AUDIO,
+        ItemPickup(user::ItemPickup<'a>) = ITEM_PICKUP,
+        AmmoDenied(user::AmmoDenied) = AMMO_DENIED,
+        ShowMenu(user::ShowMenu<'a>) = SHOW_MENU,
+        CreditsMsg(user::CreditsMsg) = CREDITS_MSG,
+        CloseCaptionPlaceholder(user::CloseCaptionPlaceholder<'a>) = CLOSE_CAPTION_PLACEHOLDER,
+        CameraTransition(user::CameraTransition<'a>) = CAMERA_TRANSITION,
+        AudioParameter(user::AudioParameter) = AUDIO_PARAMETER,
+        BaseHudError(user::BaseHudError) = HUD_ERROR,
+        CustomGameEvent(user::CustomGameEvent<'a>) = CUSTOM_GAME_EVENT,
+        AnimStateGraphState(user::AnimStateGraphState<'a>) = ANIM_GRAPH_UPDATE,
+        HapticsManagerPulse(user::HapticsManagerPulse) = HAPTICS_MANAGER_PULSE,
+        HapticsManagerEffect(user::HapticsManagerEffect) = HAPTICS_MANAGER_EFFECT,
+        UpdateCssClasses(user::UpdateCssClasses<'a>) = UPDATE_CSS_CLASSES,
+        ServerFrameTime(user::ServerFrameTime) = SERVER_FRAME_TIME,
+        LagCompensationError(user::LagCompensationError) = LAG_COMPENSATION_ERROR,
+        RequestDllStatus(user::RequestDllStatus<'a>) = REQUEST_DLL_STATUS,
+        RequestUtilAction(user::RequestUtilAction) = REQUEST_UTIL_ACTION,
+        UtilActionResponse(user::UtilActionResponse<'a>) = UTIL_ACTION_RESPONSE,
+        DllStatusResponse(user::DllStatusResponse<'a>) = DLL_STATUS_RESPONSE,
+        RequestInventory(user::RequestInventory) = REQUEST_INVENTORY,
+        InventoryResponse(user::InventoryResponse<'a>) = INVENTORY_RESPONSE,
+        RequestDiagnostic(user::RequestDiagnostic<'a>) = REQUEST_DIAGNOSTIC,
+        DiagnosticResponse(user::DiagnosticResponse<'a>) = DIAGNOSTIC_RESPONSE,
+        ExtraUserData(user::ExtraUserData<'a>) = EXTRA_USER_DATA,
+        NotifyResponseFound(user::NotifyResponseFound<'a>) = NOTIFY_RESPONSE_FOUND,
+        PlayResponseConditional(user::PlayResponseConditional<'a>) = PLAY_RESPONSE_CONDITIONAL,
+        UsageReport(user::UsageReport<'a>) = USAGE_REPORT,
+        RemoteServerCommand(user::RemoteServerCommand<'a>) = REMOTE_SERVER_COMMAND,
+        RemoteServerResponse(user::RemoteServerResponse<'a>) = REMOTE_SERVER_RESPONSE,
+    }
+    group base_entity_messages {
+        PlayJingle(user::PlayJingle<'a>) = PLAY_JINGLE,
+        ScreenOverlay(user::ScreenOverlay<'a>) = SCREEN_OVERLAY,
+        PropagateForce(user::PropagateForce<'a>) = PROPAGATE_FORCE,
+        DoSpark(user::DoSpark<'a>) = DO_SPARK,
+        EntityFixAngle(user::EntityFixAngle<'a>) = FIX_ANGLE,
+    }
+    group te_messages {
+        EffectDispatch(te::EffectDispatch<'a>) = EFFECT_DISPATCH,
+        TeArmorRicochet(te::ArmorRicochet<'a>) = ARMOR_RICOCHET,
+        TeBeamEntPoint(te::BeamEntPoint<'a>) = BEAM_ENT_POINT,
+        TeBeamEnts(te::BeamEnts<'a>) = BEAM_ENTS,
+        TeBeamPoints(te::BeamPoints<'a>) = BEAM_POINTS,
+        TeBeamRing(te::BeamRing<'a>) = BEAM_RING,
+        TeBubbles(te::Bubbles<'a>) = BUBBLES,
+        TeBubbleTrail(te::BubbleTrail<'a>) = BUBBLE_TRAIL,
+        TeDecal(te::Decal<'a>) = DECAL,
+        TeWorldDecal(te::WorldDecal<'a>) = WORLD_DECAL,
+        TeEnergySplash(te::EnergySplash<'a>) = ENERGY_SPLASH,
+        TeFizz(te::Fizz) = FIZZ,
+        TeShatterSurface(te::ShatterSurface<'a>) = SHATTER_SURFACE,
+        TeGlowSprite(te::GlowSprite<'a>) = GLOW_SPRITE,
+        TeImpact(te::Impact<'a>) = IMPACT,
+        TeMuzzleFlash(te::MuzzleFlash<'a>) = MUZZLE_FLASH,
+        TeBloodStream(te::BloodStream<'a>) = BLOOD_STREAM,
+        TeExplosion(te::Explosion<'a>) = EXPLOSION,
+        TeDust(te::Dust<'a>) = DUST,
+        TeLargeFunnel(te::LargeFunnel<'a>) = LARGE_FUNNEL,
+        TeSparks(te::Sparks<'a>) = SPARKS,
+        TePhysicsProp(te::PhysicsProp<'a>) = PHYSICS_PROP,
+        TeSmoke(te::Smoke<'a>) = SMOKE,
+    }
+    group dota_user_messages {
+        SpectatorUnitOrders(dota::SpectatorUnitOrders<'a>) = SPECTATOR_PLAYER_UNIT_ORDERS,
+        OverheadEvent(dota::OverheadEvent) = OVERHEAD_EVENT,
+        BloodImpact(dota::BloodImpact) = TE_DOTA_BLOOD_IMPACT,
+        ChatEvent(dota::ChatEvent) = CHAT_EVENT,
+        SharedCooldown(dota::SharedCooldown<'a>) = SHARED_COOLDOWN,
+        LocationPing(dota::LocationPing<'a>) = LOCATION_PING,
+        MapLine(dota::MapLine<'a>) = MAP_LINE,
+        SpectatorPlayerClick(dota::SpectatorPlayerClick) = SPECTATOR_PLAYER_CLICK,
+        ItemAlert(dota::ItemAlert<'a>) = ITEM_ALERT,
+        ChatWheel(dota::ChatWheel) = CHAT_WHEEL,
+        AbilityPing(dota::AbilityPing) = ABILITY_PING,
+        WillPurchaseAlert(dota::WillPurchaseAlert) = WILL_PURCHASE_ALERT,
+        BuyBackStateAlert(dota::BuyBackStateAlert) = BUY_BACK_STATE_ALERT,
+        GlyphAlert(dota::GlyphAlert) = GLYPH_ALERT,
+        ItemSold(dota::ItemSold) = ITEM_SOLD,
+        RadarAlert(dota::RadarAlert) = RADAR_ALERT,
+        FoundNeutralItem(dota::FoundNeutralItem) = FOUND_NEUTRAL_ITEM,
+        ChatMessage(dota::ChatMessage<'a>) = CHAT_MESSAGE,
+        CombatLogEntry(dota::CombatLogEntry<'a>) = COMBAT_LOG_DATA_HLTV | COMBAT_LOG_DATA,
+        CombatLogBulkData(dota::CombatLogBulkData<'a>) = COMBAT_LOG_BULK_DATA,
+        UnitEvent(dota::UnitEvent<'a>) = UNIT_EVENT,
+        MinimapEvent(dota::MinimapEvent) = MINIMAP_EVENT,
+        GamerulesStateChanged(dota::GamerulesStateChanged) = GAMERULES_STATE_CHANGED,
+        SendRoshanPopup(dota::SendRoshanPopup) = SEND_ROSHAN_POPUP,
+        AbilitySteal(dota::AbilitySteal) = ABILITY_STEAL,
+        CourierKilledAlert(dota::CourierKilledAlert<'a>) = COURIER_KILLED_ALERT,
+        ProjectionAbility(dota::ProjectionAbility<'a>) = PROJECTION_ABILITY,
+        ProjectionEvent(dota::ProjectionEvent) = PROJECTION_EVENT,
+        SelectPenaltyGold(dota::SelectPenaltyGold) = SELECT_PENALTY_GOLD,
+        TeamCaptainChanged(dota::TeamCaptainChanged) = TEAM_CAPTAIN_CHANGED,
+        HeroRelicProgress(dota::HeroRelicProgress) = HERO_RELIC_PROGRESS,
+        DamageReport(dota::DamageReport) = DAMAGE_REPORT,
+        SalutePlayer(dota::SalutePlayer<'a>) = SALUTE_PLAYER,
+        TipAlert(dota::TipAlert<'a>) = TIP_ALERT,
+        MarsArenaOfBloodAttack(dota::MarsArenaOfBloodAttack) = MARS_ARENA_OF_BLOOD_ATTACK,
+        HighFiveLeftHanging(dota::HighFiveLeftHanging) = HIGH_FIVE_LEFT_HANGING,
+        HighFiveCompleted(dota::HighFiveCompleted) = HIGH_FIVE_COMPLETED,
+        OutpostCaptured(dota::OutpostCaptured) = OUTPOST_CAPTURED,
+        OutpostGrantedXp(dota::OutpostGrantedXp) = OUTPOST_GRANTED_XP,
+        GuildChallengeProgress(dota::GuildChallengeProgress<'a>) = GUILD_CHALLENGE_PROGRESS,
+        MutedPlayers(dota::MutedPlayers<'a>) = MUTED_PLAYERS,
+        KillEffect(dota::KillEffect) = KILL_EFFECT,
+        NevermoreRequiem(dota::NevermoreRequiem<'a>) = NEVERMORE_REQUIEM,
+        GlobalLightColor(dota::GlobalLightColor) = GLOBAL_LIGHT_COLOR,
+        GlobalLightDirection(dota::GlobalLightDirection<'a>) = GLOBAL_LIGHT_DIRECTION,
+        BotChat(dota::BotChat<'a>) = BOT_CHAT,
+        MatchMetadata(match_data::MatchMetadataFile<'a>) = MATCH_METADATA,
+        MatchDetails(match_data::MatchDetails<'a>) = MATCH_DETAILS,
+        AiDebugLine(dota::AiDebugLine<'a>) = AI_DEBUG_LINE,
+        CombatHeroPositions(dota::CombatHeroPositions<'a>) = COMBAT_HERO_POSITIONS,
+        InvalidCommand(dota::InvalidCommand<'a>) = INVALID_COMMAND,
+        MiniKillCamInfo(dota::MiniKillCamInfo<'a>) = MINI_KILL_CAM_INFO,
+        MinimapDebugPoint(dota::MinimapDebugPoint<'a>) = MINIMAP_DEBUG_POINT,
+        SetNextAutobuyItem(dota::SetNextAutobuyItem<'a>) = SET_NEXT_AUTOBUY_ITEM,
+        TutorialTipInfo(dota::TutorialTipInfo<'a>) = TUTORIAL_TIP_INFO,
+        HudError(dota::HudError) = HUD_ERROR,
+        ItemPurchased(dota::ItemPurchased) = ITEM_PURCHASED,
+        Ping(dota::Ping) = PING,
+        ItemFound(dota::ItemFound) = ITEM_FOUND,
+        SwapVerify(dota::SwapVerify) = SWAP_VERIFY,
+        WorldLine(dota::WorldLine<'a>) = WORLD_LINE,
+        HalloweenDrops(dota::HalloweenDrops<'a>) = HALLOWEEN_DROPS,
+        ReceivedXmasGift(dota::ReceivedXmasGift<'a>) = RECEIVED_XMAS_GIFT,
+        UpdateSharedContent(dota::UpdateSharedContent) = UPDATE_SHARED_CONTENT,
+        TutorialRequestExp(dota::TutorialRequestExp) = TUTORIAL_REQUEST_EXP,
+        TutorialPingMinimap(dota::TutorialPingMinimap) = TUTORIAL_PING_MINIMAP,
+        ShowSurvey(dota::ShowSurvey<'a>) = SHOW_SURVEY,
+        TutorialFade(dota::TutorialFade) = TUTORIAL_FADE,
+        AddQuestLogEntry(dota::AddQuestLogEntry<'a>) = ADD_QUEST_LOG_ENTRY,
+        SendStatPopup(dota::SendStatPopup<'a>) = SEND_STAT_POPUP,
+        TutorialFinish(dota::TutorialFinish<'a>) = TUTORIAL_FINISH,
+        SendGenericToolTip(dota::SendGenericToolTip<'a>) = SEND_GENERIC_TOOL_TIP,
+        SendFinalGold(dota::SendFinalGold<'a>) = SEND_FINAL_GOLD,
+        CustomMsg(dota::CustomMsg<'a>) = CUSTOM_MSG,
+        CoachHudPing(dota::CoachHudPing<'a>) = COACH_HUD_PING,
+        ClientLoadGridNav(dota::ClientLoadGridNav) = CLIENT_LOAD_GRID_NAV,
+        ShowGenericPopup(dota::ShowGenericPopup<'a>) = SHOW_GENERIC_POPUP,
+        VoteStart(dota::VoteStart<'a>) = VOTE_START,
+        VoteUpdate(dota::VoteUpdate<'a>) = VOTE_UPDATE,
+        VoteEnd(dota::VoteEnd) = VOTE_END,
+        BoosterState(dota::BoosterState<'a>) = BOOSTER_STATE,
+        TutorialMinimapPosition(dota::TutorialMinimapPosition) = TUTORIAL_MINIMAP_POSITION,
+        EnemyItemAlert(dota::EnemyItemAlert) = ENEMY_ITEM_ALERT,
+        StatsMatchDetails(dota::StatsMatchDetails<'a>) = STATS_MATCH_DETAILS,
+        MiniTaunt(dota::MiniTaunt) = MINI_TAUNT,
+        SpeechBubble(dota::SpeechBubble) = SPEECH_BUBBLE,
+        CustomHeaderMessage(dota::CustomHeaderMessage<'a>) = CUSTOM_HEADER_MESSAGE,
+        QuickBuyAlert(dota::QuickBuyAlert) = QUICK_BUY_ALERT,
+        CombatAnalyzerStats(dota::CombatAnalyzerStats<'a>) = STATS_HERO_DETAILS,
+        ModifierAlert(dota::ModifierAlert<'a>) = MODIFIER_ALERT,
+        HpManaAlert(dota::HpManaAlert) = HP_MANA_ALERT,
+        BeastChat(dota::BeastChat<'a>) = BEAST_CHAT,
+        CustomHudElementCreate(dota::CustomHudElementCreate<'a>) = CUSTOM_HUD_ELEMENT_CREATE,
+        CustomHudElementModify(dota::CustomHudElementModify<'a>) = CUSTOM_HUD_ELEMENT_MODIFY,
+        CustomHudElementDestroy(dota::CustomHudElementDestroy<'a>) = CUSTOM_HUD_ELEMENT_DESTROY,
+        CompendiumState(dota::CompendiumState<'a>) = COMPENDIUM_STATE,
+        XpAlert(dota::XpAlert) = XP_ALERT,
+        UpdateQuestProgress(dota::UpdateQuestProgress) = UPDATE_QUEST_PROGRESS,
+        QuestStatus(dota::QuestStatus) = QUEST_STATUS,
+        SuggestHeroPick(dota::SuggestHeroPick) = SUGGEST_HERO_PICK,
+        SuggestHeroRole(dota::SuggestHeroRole<'a>) = SUGGEST_HERO_ROLE,
+        KillcamDamageTaken(dota::KillcamDamageTaken<'a>) = KILLCAM_DAMAGE_TAKEN,
+        RollDiceResult(dota::RollDiceResult) = ROLL_DICE_RESULT,
+        FlipCoinResult(dota::FlipCoinResult) = FLIP_COIN_RESULT,
+        RequestItemSuggestions(dota::RequestItemSuggestions) = REQUEST_ITEM_SUGGESTIONS,
+        SendRoshanSpectatorPhase(dota::SendRoshanSpectatorPhase) = SEND_ROSHAN_SPECTATOR_PHASE,
+        ChatWheelCooldown(dota::ChatWheelCooldown) = CHAT_WHEEL_COOLDOWN,
+        DismissAllStatPopups(dota::DismissAllStatPopups<'a>) = DISMISS_ALL_STAT_POPUPS,
+        AbilityDraftRequestAbility(dota::AbilityDraftRequestAbility) = ABILITY_DRAFT_REQUEST_ABILITY,
+        ReplaceQueryUnit(dota::ReplaceQueryUnit) = REPLACE_QUERY_UNIT,
+        EmptyTeleportAlert(dota::EmptyTeleportAlert) = EMPTY_TELEPORT_ALERT,
+        EsArcanaCombo(dota::EsArcanaCombo) = ES_ARCANA_COMBO,
+        EsArcanaComboSummary(dota::EsArcanaComboSummary) = ES_ARCANA_COMBO_SUMMARY,
+        ShovelUnearth(dota::ShovelUnearth<'a>) = SHOVEL_UNEARTH,
+        AllStarEvent(dota::AllStarEvent<'a>) = ALL_STAR_EVENT,
+        TalentTreeAlert(dota::TalentTreeAlert) = TALENT_TREE_ALERT,
+        QueuedOrderRemoved(dota::QueuedOrderRemoved<'a>) = QUEUED_ORDER_REMOVED,
+        DebugChallenge(dota::DebugChallenge) = DEBUG_CHALLENGE,
+        OmArcanaCombo(dota::OmArcanaCombo) = OM_ARCANA_COMBO,
+        MoveCameraToUnit(dota::MoveCameraToUnit) = MOVE_CAMERA_TO_UNIT,
+        PauseMinigameData(dota::PauseMinigameData<'a>) = PAUSE_MINIGAME_DATA,
+        VersusScenePlayerBehaviorMsg(dota::VersusScenePlayerBehaviorMsg<'a>) = VERSUS_SCENE_PLAYER_BEHAVIOR,
+        QopArcanaSummary(dota::QopArcanaSummary) = QO_P_ARCANA_SUMMARY,
+        HotPotatoCreated(dota::HotPotatoCreated) = HOT_POTATO_CREATED,
+        HotPotatoExploded(dota::HotPotatoExploded) = HOT_POTATO_EXPLODED,
+        WkArcanaProgress(dota::WkArcanaProgress) = WK_ARCANA_PROGRESS,
+        WrArcanaProgress(dota::WrArcanaProgress) = WR_ARCANA_PROGRESS,
+        WrArcanaSummary(dota::WrArcanaSummary) = WR_ARCANA_SUMMARY,
+        EmptyItemSlotAlert(dota::EmptyItemSlotAlert) = EMPTY_ITEM_SLOT_ALERT,
+        AghsStatusAlert(dota::AghsStatusAlert) = AGHS_STATUS_ALERT,
+        PingConfirmation(dota::PingConfirmation<'a>) = PING_CONFIRMATION,
+        ContextualTip(dota::ContextualTip<'a>) = CONTEXTUAL_TIP,
+        NeutralCampAlert(dota::NeutralCampAlert) = NEUTRAL_CAMP_ALERT,
+        RockPaperScissorsStarted(dota::RockPaperScissorsStarted) = ROCK_PAPER_SCISSORS_STARTED,
+        RockPaperScissorsFinished(dota::RockPaperScissorsFinished) = ROCK_PAPER_SCISSORS_FINISHED,
+        DuelOpponentKilled(dota::DuelOpponentKilled) = DUEL_OPPONENT_KILLED,
+        DuelAccepted(dota::DuelAccepted) = DUEL_ACCEPTED,
+        DuelRequested(dota::DuelRequested) = DUEL_REQUESTED,
+        MuertaAssignedTargetKilled(dota::MuertaAssignedTargetKilled) = MUERTA_RELEASE_EVENT_ASSIGNED_TARGET_KILLED,
+        PlayerDraftSuggestPick(dota::PlayerDraftSuggestPick) = PLAYER_DRAFT_SUGGEST_PICK,
+        PlayerDraftPick(dota::PlayerDraftPick) = PLAYER_DRAFT_PICK,
+        GiftPlayer(dota::GiftPlayer) = GIFT_PLAYER,
+        FacetPing(dota::FacetPing) = FACET_PING,
+        InnatePing(dota::InnatePing) = INNATE_PING,
+        RoshanTimer(dota::RoshanTimer) = ROSHAN_TIMER,
+        NeutralCraftAvailable(dota::NeutralCraftAvailable) = NEUTRAL_CRAFT_AVAILABLE,
+        TimerAlert(dota::TimerAlert) = TIMER_ALERT,
+        MadstoneAlert(dota::MadstoneAlert) = MADSTONE_ALERT,
+        CourierLeftFountainAlert(dota::CourierLeftFountainAlert) = COURIER_LEFT_FOUNTAIN_ALERT,
+        MonsterHunterInvestigationsAvailable(dota::MonsterHunterInvestigationsAvailable<'a>) = MONSTER_HUNTER_INVESTIGATIONS_AVAILABLE,
+        MonsterHunterInvestigationGameState(dota::MonsterHunterInvestigationGameState<'a>) = MONSTER_HUNTER_INVESTIGATION_GAME_STATE,
+        MonsterHunterHuntAlert(dota::MonsterHunterHuntAlert) = MONSTER_HUNTER_HUNT_ALERT,
+        TormentorTimer(dota::TormentorTimer) = TORMENTOR_TIMER,
+        GiveItem(dota::GiveItem) = GIVE_ITEM,
+        TidehunterArcanaProgressRavages(dota::TidehunterArcanaProgressRavages) = TIDEHUNTER_ARCANA_PROGRESS_RAVAGES,
+        TidehunterArcanaProgressFish(dota::TidehunterArcanaProgressFish) = TIDEHUNTER_ARCANA_PROGRESS_FISH,
+    }
+    custom {
+        /// A tracking projectile launch.
+        TrackingProjectile(dota::TrackingProjectile<'a>),
+        /// A tracking projectile was destroyed.
+        DestroyTrackingProjectile {
+            /// Projectile handle.
+            handle: i32,
+        },
+        /// Tracking projectiles targeting an entity were disjointed.
+        DodgeTrackingProjectiles {
+            /// Index of the entity.
+            entindex: i32,
+            /// Whether only attack projectiles were affected.
+            attacks_only: bool,
+        },
+        /// A linear projectile change.
+        LinearProjectile(dota::LinearProjectile<'a>),
+        /// A unit animation change.
+        UnitAnimation(dota::UnitAnimation),
+        /// A particle system change (`UM_ParticleManager` or `DOTA_UM_ParticleManager`).
+        ParticleManager(particles::ParticleManager<'a>),
+    }
+    decode(payload) {
+        kinds::base_user_messages::PARTICLE_MANAGER
+        | kinds::dota_user_messages::PARTICLE_MANAGER => {
+            Self::ParticleManager(particles::ParticleManager::decode(payload)?)
+        }
+        kinds::dota_user_messages::TE_PROJECTILE => {
+            Self::TrackingProjectile(dota::TrackingProjectile::Entity(
+                dota::Projectile::decode(payload)?,
+            ))
+        }
+        kinds::dota_user_messages::TE_PROJECTILE_LOC => {
+            Self::TrackingProjectile(dota::TrackingProjectile::Location(
+                dota::ProjectileLoc::decode(payload)?,
+            ))
+        }
+        kinds::dota_user_messages::TE_DESTROY_PROJECTILE => Self::DestroyTrackingProjectile {
+            handle: dota::DestroyTrackingProjectile::decode(payload)?.handle,
+        },
+        kinds::dota_user_messages::DODGE_TRACKING_PROJECTILES => {
+            let dota::DodgeTrackingProjectiles {
+                entindex,
+                attacks_only,
+            } = dota::DodgeTrackingProjectiles::decode(payload)?;
+            Self::DodgeTrackingProjectiles {
+                entindex,
+                attacks_only,
+            }
+        }
+        kinds::dota_user_messages::CREATE_LINEAR_PROJECTILE => {
+            Self::LinearProjectile(dota::LinearProjectile::Create(
+                dota::CreateLinearProjectile::decode(payload)?,
+            ))
+        }
+        kinds::dota_user_messages::DESTROY_LINEAR_PROJECTILE => {
+            Self::LinearProjectile(dota::LinearProjectile::Destroy(
+                dota::DestroyLinearProjectile::decode(payload)?,
+            ))
+        }
+        kinds::dota_user_messages::UPDATE_LINEAR_PROJECTILE_CP_DATA => {
+            Self::LinearProjectile(dota::LinearProjectile::UpdateCpData(
+                dota::UpdateLinearProjectileCpData::decode(payload)?,
+            ))
+        }
+        kinds::dota_user_messages::TE_UNIT_ANIMATION => {
+            Self::UnitAnimation(dota::UnitAnimation::Start(
+                dota::UnitAnimationStart::decode(payload)?,
+            ))
+        }
+        kinds::dota_user_messages::TE_UNIT_ANIMATION_END => {
+            Self::UnitAnimation(dota::UnitAnimation::End(
+                dota::UnitAnimationEnd::decode(payload)?,
+            ))
+        }
     }
 }
 

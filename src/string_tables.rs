@@ -759,7 +759,8 @@ impl<'d> EntryDecoder<'d> {
             })?;
             self.key.extend_from_slice(prefix);
         }
-        if !self.reader.read_terminated(&mut self.key, MAX_KEY_BYTES)? {
+        let remaining = MAX_KEY_BYTES.saturating_sub(self.key.len());
+        if !self.reader.read_terminated(&mut self.key, remaining)? {
             return Err(Fault::StringTableLimit {
                 what: "bytes in a key",
                 limit: MAX_KEY_BYTES as u64,

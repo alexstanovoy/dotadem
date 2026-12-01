@@ -119,6 +119,9 @@ struct FieldData<'m> {
     name: &'m str,
     field_type: FieldType,
     encoding: Encoding<'m>,
+    /// Named custom var serializer (`var_serializer_sym`), such as `minusone` or
+    /// `simulationTimeSerializer`.
+    var_serializer: Option<&'m str>,
     /// The serializer the field names, and the ones a polymorphic pointer may point to instead.
     serializer: Option<(&'m str, i32)>,
     alternatives: Vec<(&'m str, i32)>,
@@ -179,6 +182,10 @@ impl<'m> FieldData<'m> {
             .var_encoder_sym
             .map(|symbol| symbols.get(Some(symbol), owner, "var_encoder_sym"))
             .transpose()?;
+        let var_serializer = entry
+            .var_serializer_sym
+            .map(|symbol| symbols.get(Some(symbol), owner, "var_serializer_sym"))
+            .transpose()?;
         Ok(Self {
             name,
             category: category(&field_type, serializer.is_some()),
@@ -190,6 +197,7 @@ impl<'m> FieldData<'m> {
                 flags: entry.encode_flags,
                 encoder,
             },
+            var_serializer,
             serializer,
             alternatives,
             made: None,
@@ -224,6 +232,16 @@ fn apply_quirks(data: &mut FieldData<'_>) {
             data.field_type = FieldType::parse("uint32").expect("uint32 is a type name");
         }
         _ => {}
+    }
+    if matches!(
+        data.var_serializer,
+        Some(
+            "simulationTimeSerializer"
+                | "funcRotatingSimulationTimeSerializer"
+                | "animTimeSerializer"
+        )
+    ) {
+        data.field_type = FieldType::parse("uint32").expect("uint32 is a type name");
     }
 }
 
@@ -299,6 +317,7 @@ impl Builder<'_> {
                 version,
             };
         let kind = match data.serializer {
+            None if data.var_serializer == Some("minusone") => FieldKind::Value(Decoder::MinusOne),
             None => FieldKind::Value(
                 Decoder::resolve(&data.encoding, element_type.base()).map_err(|error| {
                     SerializerError::Decoder {

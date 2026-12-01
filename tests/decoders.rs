@@ -610,6 +610,8 @@ fn default_encoding_resolves_every_known_and_unknown_base_type() {
         ("HeroFacetKey_t", Decoder::VarUnsigned64),
         ("MatchID_t", Decoder::VarUnsigned64),
         ("itemid_t", Decoder::VarUnsigned64),
+        ("ButtonBitMask_t", Decoder::VarUnsigned64),
+        ("TakeDamageFlags_t", Decoder::VarUnsigned64),
         ("HeroID_t", Decoder::VarSigned32),
         ("AbilityID_t", Decoder::VarUnsigned32),
         ("PlayerID_t", Decoder::VarUnsigned32),

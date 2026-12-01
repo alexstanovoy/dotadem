@@ -444,7 +444,8 @@ impl Decoder {
     /// and 32-bit integer aliases (`ECourierState`, `AbilityID_t`, `PlayerID_t`). Signed boxed
     /// aliases left on `VarUnsigned32` for wire compatibility can be unzigzagged with
     /// [`Value::as_zigzag_i32`]. 64-bit unsigned aliases (`MatchID_t`, `itemid_t`,
-    /// `HeroFacetKey_t`, `ResourceId_t`, `CStrongHandle`) resolve to [`Decoder::VarUnsigned64`].
+    /// `HeroFacetKey_t`, `ResourceId_t`, `CStrongHandle`, `ButtonBitMask_t`, `TakeDamageFlags_t`)
+    /// resolve to [`Decoder::VarUnsigned64`].
     ///
     /// # Errors
     ///
@@ -478,7 +479,7 @@ impl Decoder {
             "int8" | "int16" | "int32" | "HeroID_t" => Ok(Self::VarSigned32),
             "int64" => Ok(Self::VarSigned64),
             "uint64" | "CStrongHandle" | "ResourceId_t" | "HeroFacetKey_t" | "MatchID_t"
-            | "itemid_t" => Ok(Self::VarUnsigned64),
+            | "itemid_t" | "ButtonBitMask_t" | "TakeDamageFlags_t" => Ok(Self::VarUnsigned64),
             "CUtlSymbolLarge" | "char" | "CUtlString" | "CGlobalSymbol" => Ok(Self::String),
             "CUtlBinaryBlock" => Ok(Self::Blob),
             "HSequence" => Ok(Self::MinusOne),

@@ -325,6 +325,7 @@ pub struct Spec {
     pub high: Option<f32>,
     pub flags: Option<i32>,
     pub encoder: Option<&'static str>,
+    pub var_serializer: Option<&'static str>,
     pub serializer: Option<(&'static str, i32)>,
     pub alternatives: Vec<(&'static str, i32)>,
 }
@@ -384,6 +385,9 @@ impl SerializerBuilder {
         }
         if let Some(encoder) = spec.encoder {
             parts.push(field_varint(10, self.symbol(encoder)));
+        }
+        if let Some(var_serializer) = spec.var_serializer {
+            parts.push(field_varint(12, self.symbol(var_serializer)));
         }
         for (name, version) in spec.alternatives {
             parts.push(field_bytes(

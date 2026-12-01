@@ -415,16 +415,6 @@ pub enum DemoMessage<'a> {
     FullPacket(demo::FullPacket<'a>),
     /// `DEM_SpawnGroups`.
     SpawnGroups(demo::SpawnGroups<'a>),
-    /// A server sound event started.
-    SoundEventStart(sound::SoundEventStart<'a>),
-    /// A server sound event stopped by GUID.
-    SoundEventStop(sound::SoundEventStop),
-    /// A server sound event stopped by name hash.
-    SoundEventStopHash(sound::SoundEventStopHash),
-    /// A server sound event's parameters changed.
-    SoundEventParams(sound::SoundEventParams<'a>),
-    /// Fields of a server sound-library stack changed.
-    SoundEventStackFields(sound::SoundEventStackFields<'a>),
     /// A kind this crate has no decoder for.
     Other(FrameKind),
 }

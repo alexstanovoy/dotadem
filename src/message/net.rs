@@ -129,6 +129,13 @@ messages! { NET_MESSAGES in "netmessages.proto";
         }
     }
 
+    /// Enum signedness metadata carried by a flattened serializer field.
+    ProtoEnumInfo<'a> = "ProtoFlattenedSerializerField_t.proto_enum_info_t" {
+        optional {
+            is_signed_enum: bool = 1,
+        }
+    }
+
     /// A field of a flattened serializer: its type, name and how it is encoded. Names are
     /// indices into the symbols of the message.
     SerializerFieldEntry<'a> = "ProtoFlattenedSerializerField_t" {
@@ -141,9 +148,24 @@ messages! { NET_MESSAGES in "netmessages.proto";
             encode_flags: i32 = 6,
             field_serializer_name_sym: i32 = 7,
             field_serializer_version: i32 = 8,
+            send_node_sym: i32 = 9,
             var_encoder_sym: i32 = 10,
+            var_serializer_sym: i32 = 12,
         }
+        message { var_enum_info: ProtoEnumInfo = 13 }
         messages { polymorphic_types: PolymorphicType = 11 }
+    }
+
+    /// Coordinate and angle bit-width parameters carried by `CSVCMsg_FlattenedSerializer`.
+    ProtoCoordSizeParams<'a> = "ProtoCoordSizeParams_t" {
+        optional {
+            coord_integer_bits: i32 = 1,
+            coord_fractional_bits: i32 = 2,
+            coord_integer_bits_mp: i32 = 3,
+            coord_fractional_bits_mp: i32 = 4,
+            normal_fractional_bits: i32 = 5,
+            angle_bits: i32 = 6,
+        }
     }
 
     /// A flattened serializer: a name, a version and the indices of its fields.
@@ -159,6 +181,7 @@ messages! { NET_MESSAGES in "netmessages.proto";
     /// entity classes.
     FlattenedSerializer<'a> = "CSVCMsg_FlattenedSerializer" {
         repeated { symbols: &'a str = 2 }
+        message { coord_size_params: ProtoCoordSizeParams = 4 }
         messages {
             serializers: SerializerEntry = 1,
             fields: SerializerFieldEntry = 3,

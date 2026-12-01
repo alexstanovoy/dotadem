@@ -1023,3 +1023,94 @@ fn two_classes_with_one_id_are_an_error() {
         "classes \"CFoo\" and \"CBar\" both have the id 1"
     );
 }
+
+#[test]
+fn var_serializer_sym_selects_minusone_and_tick_serializers() {
+    let mut message = Builder::default();
+    message.serializer(
+        "CWeapon",
+        vec![
+            Spec {
+                var_serializer: Some("minusone"),
+                ..value("int32", "m_iClip1")
+            },
+            Spec {
+                var_serializer: Some("simulationTimeSerializer"),
+                ..value("float32", "m_flCustomSimTime")
+            },
+            Spec {
+                var_serializer: Some("funcRotatingSimulationTimeSerializer"),
+                ..value("float32", "m_flRotSimTime")
+            },
+            Spec {
+                var_serializer: Some("animTimeSerializer"),
+                ..value("float32", "m_flCustomAnimTime")
+            },
+            value("int32", "m_iPlainSigned"),
+        ],
+    );
+    let serializers = message.build();
+    assert_eq!(
+        field(&serializers, "CWeapon", 0).decoder(),
+        Some(Decoder::MinusOne)
+    );
+    assert_eq!(
+        field(&serializers, "CWeapon", 1).decoder(),
+        Some(Decoder::VarUnsigned32)
+    );
+    assert_eq!(
+        field(&serializers, "CWeapon", 2).decoder(),
+        Some(Decoder::VarUnsigned32)
+    );
+    assert_eq!(
+        field(&serializers, "CWeapon", 3).decoder(),
+        Some(Decoder::VarUnsigned32)
+    );
+    assert_eq!(
+        field(&serializers, "CWeapon", 4).decoder(),
+        Some(Decoder::VarSigned32)
+    );
+}
+
+#[test]
+fn flattened_serializer_decodes_coord_size_params_and_enum_info() {
+    let coord_params = message(&[
+        field_varint(1, 14),
+        field_varint(2, 5),
+        field_varint(3, 11),
+        field_varint(4, 3),
+        field_varint(5, 11),
+        field_varint(6, 20),
+    ]);
+    let field_entry = message(&[
+        field_varint(1, 0),
+        field_varint(2, 1),
+        field_varint(9, 2),
+        field_varint(12, 3),
+        field_bytes(13, &field_varint(1, 1)),
+    ]);
+    let raw = message(&[
+        text(2, "int32"),
+        text(2, "m_iClip1"),
+        text(2, "m_node"),
+        text(2, "minusone"),
+        field_bytes(3, &field_entry),
+        field_bytes(4, &coord_params),
+    ]);
+    let fs = FlattenedSerializer::decode(&raw).unwrap();
+    let params = fs.coord_size_params().unwrap().unwrap();
+    assert_eq!(params.coord_integer_bits, Some(14));
+    assert_eq!(params.coord_fractional_bits, Some(5));
+    assert_eq!(params.coord_integer_bits_mp, Some(11));
+    assert_eq!(params.coord_fractional_bits_mp, Some(3));
+    assert_eq!(params.normal_fractional_bits, Some(11));
+    assert_eq!(params.angle_bits, Some(20));
+
+    let entry = fs.fields().next().unwrap().unwrap();
+    assert_eq!(entry.send_node_sym, Some(2));
+    assert_eq!(entry.var_serializer_sym, Some(3));
+    assert_eq!(
+        entry.var_enum_info().unwrap().unwrap().is_signed_enum,
+        Some(true)
+    );
+}

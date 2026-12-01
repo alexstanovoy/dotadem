@@ -727,6 +727,42 @@ fn a_key_without_an_end_is_an_error_at_the_limit() {
 }
 
 #[test]
+fn a_history_prefixed_key_cannot_exceed_max_key_bytes() {
+    let mut writer = BitWriter::default();
+    // Entry 0: 31-byte key, no value.
+    writer
+        .bits(1, 1)
+        .bits(1, 1)
+        .bits(0, 1)
+        .bytes(&[b'a'; 31])
+        .bits(0, 8)
+        .bits(0, 1);
+    // Entry 1: reuse 31 bytes from history slot 0, then append 490 bytes + NUL (521 total > 512).
+    writer
+        .bits(1, 1)
+        .bits(1, 1)
+        .bits(1, 1)
+        .bits(0, 5)
+        .bits(31, 5)
+        .bytes(&[b'b'; 490])
+        .bits(0, 8)
+        .bits(0, 1);
+    let bytes = create_message("t", 2, &writer.finish(), Packing::default());
+    let message = CreateStringTable::decode(&bytes).unwrap();
+    let err = StringTables::default()
+        .create(&message, |_, _| {})
+        .unwrap_err();
+    assert_eq!(err.entry, Some(1));
+    assert_eq!(
+        err.fault,
+        dotadem::Fault::StringTableLimit {
+            what: "bytes in a key",
+            limit: 512,
+        }
+    );
+}
+
+#[test]
 fn negative_counts_are_errors() {
     let bytes = message(&[text(1, "t"), field_varint(2, u64::MAX)]);
     let message = CreateStringTable::decode(&bytes).unwrap();

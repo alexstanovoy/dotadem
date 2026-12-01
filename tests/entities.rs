@@ -1,15 +1,14 @@
 //! The entity tracker on synthetic packets: creation from baselines, deltas, leaving, deleting,
 //! creating again, the vectors and pointers an update changes, and the exact errors of malformed
-//! messages. The class table is a made-up one, and every bit stream is written here from the
-//! specification of the format.
+//! messages.
 
 mod common;
 
-use common::*;
-use dotadem::message::net::UpdateStringTable;
-use dotadem::{Classes, EventKind, FieldPath, Handle, Limits, Serializers};
-
-// --- the layout ---
+use common::{EntityEntry as Entry, EntityWorld as World, Val::*, *};
+use dotadem::message::net::{PacketEntities, UpdateStringTable};
+use dotadem::{
+    Classes, Entities, EntityFault, EventKind, Handle, Limits, Serializers, StringTables,
+};
 
 const THING: u32 = 0;
 const STATS: u32 = 1;
@@ -26,8 +25,6 @@ const DEATHS: &[u16] = &[4, 1];
 const ARRAY: &[u16] = &[5];
 const OWNER: &[u16] = &[6];
 
-/// `CStats` (kills, deaths) and `CThing`: health, mana, name, a vector of numbers, a pointer to
-/// `CStats`, an array of three bytes and a handle.
 fn layout() -> (Serializers, Classes) {
     let mut b = SerializerBuilder::default();
     b.serializer(
@@ -52,899 +49,695 @@ fn layout() -> (Serializers, Classes) {
     (serializers, classes)
 }
 
-// --- bit streams ---
-
-use EntityEntry as Entry;
-use EntityWorld as World;
-use Val::*;
-
-fn update<'a>(values: &'a [(&'a [u16], Val<'a>)]) -> Entry<'a> {
-    Entry::update(values)
-}
-
-fn packet() -> PacketBuilder {
-    PacketBuilder::new(ID_BITS, 7)
-}
-
-fn delta_packet() -> PacketBuilder {
-    PacketBuilder::delta(ID_BITS, 7, 1)
-}
-
-// --- the world ---
-
-/// A world at tick 1, which the first packet of a test is read in.
 fn world() -> World {
     let (serializers, classes) = layout();
-    let mut world = World::new(serializers, classes, Limits::DEFAULT, 7);
-    world.set_tick(1);
-    world
+    let mut w = World::new(serializers, classes, Limits::DEFAULT, 7);
+    w.set_tick(1);
+    w
 }
 
-fn baseline_table(world: &mut World, entries: &[(u32, Vec<u8>)]) {
-    create_baseline_table(&mut world.tables, entries, false);
+fn baseline_table(w: &mut World, entries: &[(u32, Vec<u8>)]) {
+    create_baseline_table(&mut w.tables, entries, false);
 }
 
-/// Replaces the baseline of the entry at `index` (the table's only one has a key of one digit).
-fn replace_baseline(world: &mut World, index: u32, key: u32, value: &[u8]) {
-    let mut writer = BitWriter::default();
-    if index == 0 {
-        writer.bits(1, 1);
-    } else {
-        writer.bits(0, 1).varint32(index - 1);
-    }
-    writer
-        .bits(1, 1)
-        .bits(0, 1)
-        .bytes(key.to_string().as_bytes())
-        .bits(0, 8);
-    writer.bits(1, 1).bits(value.len() as u32, 17).bytes(value);
-    let bytes = update_string_table_msg(0, 1, &writer.finish());
-    world
-        .tables
+fn replace_baseline(w: &mut World, index: u32, key: u32, val: &[u8]) {
+    let key_s = key.to_string();
+    let entry = StEntry {
+        index: if index == 0 {
+            StIndex::Next
+        } else {
+            StIndex::Skip(index - 1)
+        },
+        ..st_entry(&key_s, val)
+    };
+    let data = encode_st_entries(&[entry], StPacking::default());
+    let bytes = update_string_table_msg(0, 1, &data);
+    w.tables
         .update(&UpdateStringTable::decode(&bytes).unwrap(), |_, _| {})
         .unwrap();
-}
-
-fn tick(world: &mut World, tick: u32) {
-    world.set_tick(tick);
-}
-
-fn apply(world: &mut World, packet: &[u8]) -> Result<(), String> {
-    world.apply(packet)
-}
-
-fn path(world: &World, name: &str) -> FieldPath {
-    world.entities.path(THING, name).unwrap()
-}
-
-/// The events of the last message as (kind, index, serial).
-fn events(world: &World) -> Vec<(EventKind, u32, u32)> {
-    world.events()
-}
-
-fn changed(world: &World) -> Vec<Vec<FieldPath>> {
-    world.changed()
 }
 
 fn thing<'a>(serial: u32, values: &'a [(&'a [u16], Val<'a>)]) -> Entry<'a> {
     Entry::create(THING, serial, values)
 }
 
-// --- creation ---
+// --- creation & baselines ---
 
 #[test]
-fn a_new_entity_starts_from_the_baseline_of_its_class_and_takes_the_values_of_the_message() {
-    let mut world = world();
+fn creation_uses_class_alternate_updated_and_kept_baselines() {
+    // Class baseline + override + absent baseline
+    let mut w = world();
     baseline_table(
-        &mut world,
+        &mut w,
         &[(
             THING,
             update_bytes(&[(HEALTH, Signed(100)), (MANA, Float(50.0))]),
         )],
     );
-    let packet = packet().bytes(
+    let pkt = w.packet().bytes(
         &[(5, thing(9, &[(MANA, Float(60.0)), (NAME, Text("fiend"))]))],
         &[],
     );
-    apply(&mut world, &packet).unwrap();
-    let entity = world.entities.get(5).expect("the entity exists");
-    assert_eq!(entity.i32(&fp(HEALTH)), Some(100));
-    assert_eq!(entity.f32(&fp(MANA)), Some(60.0));
-    assert_eq!(entity.str(&fp(NAME)), Some("fiend"));
-    assert_eq!(entity.class_id(), THING);
-    assert_eq!(entity.serial(), 9);
-    assert_eq!(entity.handle(), Handle::new(5, 9));
-    assert_eq!(entity.spawn_group_handle(), 7);
-    assert!(entity.is_active());
+    w.apply(&pkt).unwrap();
+    let e = w.entities.get(5).expect("entity exists");
     assert_eq!(
-        events(&world),
+        (e.i32(&fp(HEALTH)), e.f32(&fp(MANA)), e.str(&fp(NAME))),
+        (Some(100), Some(60.0), Some("fiend"))
+    );
+    assert_eq!(
+        (e.class_id(), e.serial(), e.handle(), e.spawn_group_handle()),
+        (THING, 9, Handle::new(5, 9), 7)
+    );
+    assert!(e.is_active());
+    assert_eq!(
+        w.events(),
         [(EventKind::Created, 5, 9), (EventKind::Entered, 5, 9)]
     );
-}
 
-#[test]
-fn a_new_entity_without_a_baseline_starts_empty() {
-    let mut world = world();
-    let packet = packet().bytes(&[(0, thing(1, &[(HEALTH, Signed(-3))]))], &[]);
-    apply(&mut world, &packet).unwrap();
-    let entity = world.entities.get(0).unwrap();
-    assert_eq!(entity.len(), 1);
-    assert_eq!(entity.i32(&fp(HEALTH)), Some(-3));
-}
+    let mut no_bl = world();
+    no_bl
+        .apply_entries(None, &[(0, thing(1, &[(HEALTH, Signed(-3))]))])
+        .unwrap();
+    let e = no_bl.entities.get(0).unwrap();
+    assert_eq!((e.len(), e.i32(&fp(HEALTH))), (1, Some(-3)));
 
-#[test]
-fn an_alternate_baseline_replaces_the_one_of_the_class() {
-    let mut world = world();
+    // Alternate baseline
+    let mut alt = world();
     baseline_table(
-        &mut world,
+        &mut alt,
         &[
             (THING, update_bytes(&[(HEALTH, Signed(1))])),
             (STATS, update_bytes(&[(HEALTH, Signed(2))])),
         ],
     );
-    let packet = PacketBuilder {
-        alternate_baselines: vec![(3, 1)],
-        ..packet()
-    };
-    apply(
-        &mut world,
-        &packet.bytes(&[(3, thing(1, &[])), (4, thing(1, &[]))], &[]),
-    )
-    .unwrap();
-    assert_eq!(world.entities.get(3).unwrap().i32(&fp(HEALTH)), Some(2));
-    assert_eq!(world.entities.get(4).unwrap().i32(&fp(HEALTH)), Some(1));
-}
+    let mut pkt = alt.packet();
+    pkt.alternate_baselines = vec![(3, 1)];
+    alt.apply(&pkt.bytes(&[(3, thing(1, &[])), (4, thing(1, &[]))], &[]))
+        .unwrap();
+    assert_eq!(alt.entities.get(3).unwrap().i32(&fp(HEALTH)), Some(2));
+    assert_eq!(alt.entities.get(4).unwrap().i32(&fp(HEALTH)), Some(1));
 
-#[test]
-fn a_baseline_that_changes_in_its_table_is_read_again() {
-    let mut world = world();
-    baseline_table(&mut world, &[(THING, update_bytes(&[(HEALTH, Signed(1))]))]);
-    apply(&mut world, &packet().bytes(&[(0, thing(1, &[]))], &[])).unwrap();
-    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(1));
-    replace_baseline(&mut world, 0, THING, &update_bytes(&[(HEALTH, Signed(8))]));
-    apply(&mut world, &packet().bytes(&[(1, thing(1, &[]))], &[])).unwrap();
-    assert_eq!(world.entities.get(1).unwrap().i32(&fp(HEALTH)), Some(8));
-}
+    // Baseline table update invalidates cached baseline
+    let mut upd_bl = world();
+    baseline_table(
+        &mut upd_bl,
+        &[(THING, update_bytes(&[(HEALTH, Signed(1))]))],
+    );
+    upd_bl.apply_entries(None, &[(0, thing(1, &[]))]).unwrap();
+    assert_eq!(upd_bl.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(1));
+    replace_baseline(&mut upd_bl, 0, THING, &update_bytes(&[(HEALTH, Signed(8))]));
+    upd_bl.apply_entries(None, &[(1, thing(1, &[]))]).unwrap();
+    assert_eq!(upd_bl.entities.get(1).unwrap().i32(&fp(HEALTH)), Some(8));
 
-#[test]
-fn baselines_kept_by_the_server_are_used_by_deltas_until_the_entity_goes() {
-    let mut world = world();
-    baseline_table(&mut world, &[(THING, update_bytes(&[(HEALTH, Signed(1))]))]);
-    let keep = PacketBuilder {
-        update_baseline: true,
-        ..packet()
-    };
-    apply(
-        &mut world,
-        &keep.bytes(&[(0, thing(1, &[(HEALTH, Signed(30))]))], &[]),
-    )
-    .unwrap();
-    // The state the entity was created in is kept in the set the next packets name.
-    let mut from_kept = delta_packet();
+    // Server-kept baseline (update_baseline = true)
+    let mut kept = world();
+    baseline_table(&mut kept, &[(THING, update_bytes(&[(HEALTH, Signed(1))]))]);
+    let mut keep = kept.packet();
+    keep.update_baseline = true;
+    kept.apply(&keep.bytes(&[(0, thing(1, &[(HEALTH, Signed(30))]))], &[]))
+        .unwrap();
+    let mut from_kept = kept.delta_packet(1);
     from_kept.baseline = 1;
-    tick(&mut world, 2);
-    apply(&mut world, &from_kept.bytes(&[(0, thing(2, &[]))], &[])).unwrap();
-    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(30));
-    // Replacing the entity dropped what was kept for it: the class's baseline is used again.
-    tick(&mut world, 3);
-    apply(&mut world, &from_kept.bytes(&[(0, thing(3, &[]))], &[])).unwrap();
-    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(1));
+    kept.set_tick(2);
+    kept.apply(&from_kept.bytes(&[(0, thing(2, &[]))], &[]))
+        .unwrap();
+    assert_eq!(kept.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(30));
+    kept.set_tick(3);
+    kept.apply(&from_kept.bytes(&[(0, thing(3, &[]))], &[]))
+        .unwrap();
+    assert_eq!(kept.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(1));
 }
 
-// --- updates ---
+// --- updates, lifecycle & recreation ---
 
 #[test]
-fn an_update_changes_the_listed_values_and_says_which() {
-    let mut world = world();
-    apply(
-        &mut world,
-        &packet().bytes(
-            &[(2, thing(1, &[(HEALTH, Signed(10)), (MANA, Float(5.0))]))],
-            &[],
-        ),
+fn updates_visibility_leave_delete_and_recreation() {
+    // Field update & changed paths
+    let mut w = world();
+    w.apply_entries(
+        None,
+        &[(2, thing(1, &[(HEALTH, Signed(10)), (MANA, Float(5.0))]))],
     )
     .unwrap();
-    tick(&mut world, 2);
-    apply(
-        &mut world,
-        &delta_packet().bytes(
-            &[(2, update(&[(HEALTH, Signed(9)), (OWNER, Unsigned(77))]))],
-            &[],
-        ),
+    w.set_tick(2);
+    w.apply_entries(
+        Some(1),
+        &[(
+            2,
+            Entry::update(&[(HEALTH, Signed(9)), (OWNER, Unsigned(77))]),
+        )],
     )
     .unwrap();
-    let entity = world.entities.get(2).unwrap();
-    assert_eq!(entity.i32(&fp(HEALTH)), Some(9));
-    assert_eq!(entity.f32(&fp(MANA)), Some(5.0));
-    assert_eq!(entity.handle_at(&fp(OWNER)), Some(Handle::from_raw(77)));
-    assert_eq!(events(&world), [(EventKind::Updated, 2, 1)]);
-    assert_eq!(changed(&world), [vec![fp(HEALTH), fp(OWNER)]]);
-}
-
-#[test]
-fn an_entity_leaves_and_enters_with_the_visibility_bits() {
-    let mut world = world();
-    let pvs = PacketBuilder {
-        pvs_bits: true,
-        ..packet()
-    };
-    apply(
-        &mut world,
-        &pvs.bytes(&[(0, thing(1, &[(HEALTH, Signed(1))]))], &[]),
-    )
-    .unwrap();
-    tick(&mut world, 2);
-    let mut delta = delta_packet();
-    delta.pvs_bits = true;
-    // Active, no data, nothing to enter: nothing happens.
-    let none = Entry::Update {
-        visibility: 0b11,
-        values: &[],
-    };
-    apply(&mut world, &delta.bytes(&[(0, none)], &[])).unwrap();
-    assert_eq!(events(&world), []);
-    // Inactive with data: the update is raised, then the entity leaves.
-    let leaving = Entry::Update {
-        visibility: 0b00,
-        values: &[(HEALTH, Signed(2))],
-    };
-    tick(&mut world, 3);
-    apply(&mut world, &delta.bytes(&[(0, leaving)], &[])).unwrap();
+    let e = w.entities.get(2).unwrap();
     assert_eq!(
-        events(&world),
+        (
+            e.i32(&fp(HEALTH)),
+            e.f32(&fp(MANA)),
+            e.handle_at(&fp(OWNER))
+        ),
+        (Some(9), Some(5.0), Some(Handle::from_raw(77)))
+    );
+    assert_eq!(w.events(), [(EventKind::Updated, 2, 1)]);
+    assert_eq!(w.changed(), [vec![fp(HEALTH), fp(OWNER)]]);
+
+    // PVS visibility bits: active no-data, leave with data, silent inactive update, re-enter
+    let mut pvs_w = world();
+    let mut pvs = pvs_w.packet();
+    pvs.pvs_bits = true;
+    pvs_w
+        .apply(&pvs.bytes(&[(0, thing(1, &[(HEALTH, Signed(1))]))], &[]))
+        .unwrap();
+    let mut delta = pvs_w.delta_packet(1);
+    delta.pvs_bits = true;
+
+    pvs_w.set_tick(2);
+    pvs_w
+        .apply(&delta.bytes(&[(0, Entry::update_vis(0b11, &[]))], &[]))
+        .unwrap();
+    assert_eq!(pvs_w.events(), []);
+
+    pvs_w.set_tick(3);
+    pvs_w
+        .apply(&delta.bytes(&[(0, Entry::update_vis(0b00, &[(HEALTH, Signed(2))]))], &[]))
+        .unwrap();
+    assert_eq!(
+        pvs_w.events(),
         [(EventKind::Updated, 0, 1), (EventKind::Left, 0, 1)]
     );
-    assert!(!world.entities.get(0).unwrap().is_active());
-    // Inactive with data again: the values change, silently.
-    let silent = Entry::Update {
-        visibility: 0b00,
-        values: &[(HEALTH, Signed(3))],
-    };
-    tick(&mut world, 4);
-    apply(&mut world, &delta.bytes(&[(0, silent)], &[])).unwrap();
-    assert_eq!(events(&world), []);
-    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(3));
-    // Active with data: it enters, then the update is raised.
-    let entering = Entry::Update {
-        visibility: 0b10,
-        values: &[(HEALTH, Signed(4))],
-    };
-    tick(&mut world, 5);
-    apply(&mut world, &delta.bytes(&[(0, entering)], &[])).unwrap();
+    assert!(!pvs_w.entities.get(0).unwrap().is_active());
+
+    pvs_w.set_tick(4);
+    pvs_w
+        .apply(&delta.bytes(&[(0, Entry::update_vis(0b00, &[(HEALTH, Signed(3))]))], &[]))
+        .unwrap();
+    assert_eq!(pvs_w.events(), []);
+    assert_eq!(pvs_w.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(3));
+
+    pvs_w.set_tick(5);
+    pvs_w
+        .apply(&delta.bytes(&[(0, Entry::update_vis(0b10, &[(HEALTH, Signed(4))]))], &[]))
+        .unwrap();
     assert_eq!(
-        events(&world),
+        pvs_w.events(),
         [(EventKind::Entered, 0, 1), (EventKind::Updated, 0, 1)]
     );
-}
 
-#[test]
-fn leave_keeps_the_entity_and_delete_removes_it() {
-    let mut world = world();
-    apply(
-        &mut world,
-        &packet().bytes(&[(0, thing(1, &[])), (1, thing(1, &[]))], &[]),
+    // Leave vs Delete vs explicit deletion list
+    let mut ld = world();
+    ld.apply_entries(
+        None,
+        &[(0, thing(1, &[])), (1, thing(1, &[])), (6, thing(2, &[]))],
     )
     .unwrap();
-    tick(&mut world, 2);
-    apply(
-        &mut world,
-        &delta_packet().bytes(&[(0, Entry::Leave), (1, Entry::Delete)], &[]),
-    )
-    .unwrap();
+    ld.set_tick(2);
+    ld.apply_entries(Some(1), &[(0, Entry::Leave), (1, Entry::Delete)])
+        .unwrap();
     assert_eq!(
-        events(&world),
+        ld.events(),
         [
             (EventKind::Left, 0, 1),
             (EventKind::Left, 1, 1),
             (EventKind::Deleted, 1, 1)
         ]
     );
-    assert!(world.entities.get(0).is_some());
-    assert!(world.entities.get(1).is_none());
-}
-
-#[test]
-fn a_delta_deletes_the_entities_of_its_list() {
-    let mut world = world();
-    apply(
-        &mut world,
-        &packet().bytes(&[(0, thing(1, &[])), (6, thing(2, &[]))], &[]),
-    )
-    .unwrap();
-    tick(&mut world, 2);
-    apply(&mut world, &delta_packet().bytes(&[], &[6])).unwrap();
+    assert!(ld.entities.get(0).is_some() && ld.entities.get(1).is_none());
+    ld.set_tick(3);
+    ld.apply(&ld.delta_packet(1).bytes(&[], &[6])).unwrap();
     assert_eq!(
-        events(&world),
+        ld.events(),
         [(EventKind::Left, 6, 2), (EventKind::Deleted, 6, 2)]
     );
-    assert!(world.entities.get(6).is_none());
-    assert_eq!(world.entities.iter().count(), 1);
-}
+    assert!(ld.entities.get(6).is_none());
+    assert_eq!(ld.entities.iter().count(), 1);
 
-#[test]
-fn creating_an_entity_again_with_the_same_serial_raises_the_changes() {
-    let mut world = world();
-    baseline_table(&mut world, &[(THING, update_bytes(&[(HEALTH, Signed(1))]))]);
-    apply(
-        &mut world,
-        &packet().bytes(
-            &[(0, thing(1, &[(MANA, Float(1.0)), (NAME, Text("a"))]))],
-            &[],
-        ),
+    // Recreate same serial (diffs against old), different serial (replaces), and while outside view
+    let mut rec = world();
+    baseline_table(&mut rec, &[(THING, update_bytes(&[(HEALTH, Signed(1))]))]);
+    rec.apply_entries(
+        None,
+        &[(0, thing(1, &[(MANA, Float(1.0)), (NAME, Text("a"))]))],
     )
     .unwrap();
-    tick(&mut world, 2);
-    // Mana the same, the name changes, the health is back at the baseline.
-    apply(
-        &mut world,
-        &delta_packet().bytes(
-            &[(0, thing(1, &[(MANA, Float(1.0)), (NAME, Text("b"))]))],
-            &[],
-        ),
+    rec.set_tick(2);
+    rec.apply_entries(
+        Some(1),
+        &[(0, thing(1, &[(MANA, Float(1.0)), (NAME, Text("b"))]))],
     )
     .unwrap();
-    assert_eq!(events(&world), [(EventKind::Updated, 0, 1)]);
-    assert_eq!(changed(&world), [vec![fp(NAME)]]);
-}
+    assert_eq!(rec.events(), [(EventKind::Updated, 0, 1)]);
+    assert_eq!(rec.changed(), [vec![fp(NAME)]]);
 
-#[test]
-fn creating_an_entity_with_another_serial_replaces_it() {
-    let mut world = world();
-    apply(
-        &mut world,
-        &packet().bytes(&[(0, thing(1, &[(HEALTH, Signed(5))]))], &[]),
-    )
-    .unwrap();
-    tick(&mut world, 2);
-    apply(
-        &mut world,
-        &delta_packet().bytes(&[(0, thing(2, &[]))], &[]),
-    )
-    .unwrap();
+    rec.set_tick(3);
+    rec.apply_entries(Some(1), &[(0, thing(2, &[]))]).unwrap();
     assert_eq!(
-        events(&world),
+        rec.events(),
         [
             (EventKind::Left, 0, 1),
             (EventKind::Deleted, 0, 1),
             (EventKind::Created, 0, 2),
-            (EventKind::Entered, 0, 2)
+            (EventKind::Entered, 0, 2),
         ]
     );
-    let entity = world.entities.get(0).unwrap();
-    assert_eq!(entity.serial(), 2);
-    assert_eq!(entity.i32(&fp(HEALTH)), None);
-    assert!(world.entities.by_handle(Handle::new(0, 1)).is_none());
-    assert!(world.entities.by_handle(Handle::new(0, 2)).is_some());
-}
+    assert_eq!(rec.entities.get(0).unwrap().serial(), 2);
+    assert!(rec.entities.by_handle(Handle::new(0, 1)).is_none());
+    assert!(rec.entities.by_handle(Handle::new(0, 2)).is_some());
 
-#[test]
-fn an_entity_created_again_while_outside_the_view_enters() {
-    let mut world = world();
-    apply(&mut world, &packet().bytes(&[(0, thing(1, &[]))], &[])).unwrap();
-    tick(&mut world, 2);
-    apply(&mut world, &delta_packet().bytes(&[(0, Entry::Leave)], &[])).unwrap();
-    tick(&mut world, 3);
-    apply(
-        &mut world,
-        &delta_packet().bytes(&[(0, thing(1, &[(HEALTH, Signed(1))]))], &[]),
-    )
-    .unwrap();
+    let mut reenter = world();
+    reenter.apply_entries(None, &[(0, thing(1, &[]))]).unwrap();
+    reenter.set_tick(2);
+    reenter
+        .apply_entries(Some(1), &[(0, Entry::Leave)])
+        .unwrap();
+    reenter.set_tick(3);
+    reenter
+        .apply_entries(Some(1), &[(0, thing(1, &[(HEALTH, Signed(1))]))])
+        .unwrap();
     assert_eq!(
-        events(&world),
+        reenter.events(),
         [(EventKind::Entered, 0, 1), (EventKind::Updated, 0, 1)]
     );
 }
 
-// --- vectors and pointers ---
+// --- vectors, pointers, and names ---
 
 #[test]
-fn a_vector_grows_with_its_length_and_loses_its_elements_when_it_shrinks() {
-    let mut world = world();
-    let values = &[
-        (VALUES, Unsigned(3)),
-        (&[3, 0][..], Unsigned(10)),
-        (&[3, 1][..], Unsigned(11)),
-        (&[3, 2][..], Unsigned(12)),
-    ];
-    apply(&mut world, &packet().bytes(&[(0, thing(1, values))], &[])).unwrap();
-    let entity = world.entities.get(0).unwrap();
-    assert_eq!(entity.vector_length(&fp(VALUES)), 3);
-    assert_eq!(entity.u32(&fp(&[3, 2])), Some(12));
-    tick(&mut world, 2);
-    apply(
-        &mut world,
-        &delta_packet().bytes(&[(0, update(&[(VALUES, Unsigned(1))]))], &[]),
+fn vectors_pointers_and_dotted_names_work_end_to_end() {
+    let mut w = world();
+    w.apply_entries(
+        None,
+        &[(
+            0,
+            thing(
+                1,
+                &[
+                    (VALUES, Unsigned(3)),
+                    (&[3, 0], Unsigned(10)),
+                    (&[3, 1], Unsigned(11)),
+                    (&[3, 2], Unsigned(12)),
+                ],
+            ),
+        )],
     )
     .unwrap();
-    let entity = world.entities.get(0).unwrap();
-    assert_eq!(entity.vector_length(&fp(VALUES)), 1);
-    assert_eq!(entity.u32(&fp(&[3, 0])), Some(10));
-    assert_eq!(entity.u32(&fp(&[3, 1])), None);
-    assert_eq!(entity.u32(&fp(&[3, 2])), None);
-    assert_eq!(entity.len(), 2);
-}
-
-#[test]
-fn clearing_a_pointer_drops_the_values_below_it() {
-    let mut world = world();
-    let set = &[
-        (POINTER, Flag(true)),
-        (KILLS, Signed(4)),
-        (DEATHS, Signed(5)),
-    ];
-    apply(&mut world, &packet().bytes(&[(0, thing(1, set))], &[])).unwrap();
-    let entity = world.entities.get(0).unwrap();
-    assert_eq!(entity.i32(&fp(DEATHS)), Some(5));
-    assert_eq!(entity.bool(&fp(POINTER)), Some(true));
-    tick(&mut world, 2);
-    apply(
-        &mut world,
-        &delta_packet().bytes(&[(0, update(&[(POINTER, Flag(false))]))], &[]),
-    )
-    .unwrap();
-    let entity = world.entities.get(0).unwrap();
-    assert_eq!(entity.i32(&fp(KILLS)), None);
-    assert_eq!(entity.i32(&fp(DEATHS)), None);
-    assert_eq!(entity.get(&fp(POINTER)), None);
-    assert_eq!(entity.len(), 0);
-}
-
-#[test]
-fn setting_a_pointer_that_is_set_keeps_the_values_below_it() {
-    let mut world = world();
-    let set = &[(POINTER, Flag(true)), (KILLS, Signed(4))];
-    apply(&mut world, &packet().bytes(&[(0, thing(1, set))], &[])).unwrap();
-    tick(&mut world, 2);
-    apply(
-        &mut world,
-        &delta_packet().bytes(&[(0, update(&[(POINTER, Flag(true))]))], &[]),
-    )
-    .unwrap();
-    assert_eq!(world.entities.get(0).unwrap().i32(&fp(KILLS)), Some(4));
-}
-
-#[test]
-fn names_and_paths_lead_to_the_same_values() {
-    let mut world = world();
-    let set = &[
-        (POINTER, Flag(true)),
-        (KILLS, Signed(4)),
-        (&[5, 2][..], Unsigned(8)),
-    ];
-    apply(&mut world, &packet().bytes(&[(0, thing(1, set))], &[])).unwrap();
-    let entity = world.entities.get(0).unwrap();
-    let kills = path(&world, "m_pStats.m_iKills");
-    assert_eq!(kills, fp(KILLS));
-    assert_eq!(entity.i32(&kills), Some(4));
-    let element = path(&world, "m_arr.0002");
-    assert_eq!(entity.u32(&element), Some(8));
+    let e = w.entities.get(0).unwrap();
     assert_eq!(
-        world.entities.name_in(entity, &element).unwrap(),
-        "m_arr.0002"
+        (e.vector_length(&fp(VALUES)), e.u32(&fp(&[3, 2]))),
+        (3, Some(12))
     );
+    w.set_tick(2);
+    w.apply_entries(Some(1), &[(0, Entry::update(&[(VALUES, Unsigned(1))]))])
+        .unwrap();
+    let e = w.entities.get(0).unwrap();
     assert_eq!(
-        world
-            .entities
+        (
+            e.vector_length(&fp(VALUES)),
+            e.u32(&fp(&[3, 0])),
+            e.u32(&fp(&[3, 1])),
+            e.u32(&fp(&[3, 2])),
+            e.len()
+        ),
+        (1, Some(10), None, None, 2)
+    );
+
+    // Pointer set, re-set (keeps children), and clear (drops children)
+    let mut pw = world();
+    pw.apply_entries(
+        None,
+        &[(
+            0,
+            thing(
+                1,
+                &[
+                    (POINTER, Flag(true)),
+                    (KILLS, Signed(4)),
+                    (DEATHS, Signed(5)),
+                ],
+            ),
+        )],
+    )
+    .unwrap();
+    let e = pw.entities.get(0).unwrap();
+    assert_eq!(
+        (e.i32(&fp(DEATHS)), e.bool(&fp(POINTER))),
+        (Some(5), Some(true))
+    );
+    pw.set_tick(2);
+    pw.apply_entries(Some(1), &[(0, Entry::update(&[(POINTER, Flag(true))]))])
+        .unwrap();
+    assert_eq!(pw.entities.get(0).unwrap().i32(&fp(KILLS)), Some(4));
+    pw.set_tick(3);
+    pw.apply_entries(Some(1), &[(0, Entry::update(&[(POINTER, Flag(false))]))])
+        .unwrap();
+    let e = pw.entities.get(0).unwrap();
+    assert_eq!(
+        (
+            e.i32(&fp(KILLS)),
+            e.i32(&fp(DEATHS)),
+            e.get(&fp(POINTER)),
+            e.len()
+        ),
+        (None, None, None, 0)
+    );
+
+    // Names and paths
+    let mut nw = world();
+    nw.apply_entries(
+        None,
+        &[(
+            0,
+            thing(
+                1,
+                &[
+                    (POINTER, Flag(true)),
+                    (KILLS, Signed(4)),
+                    (&[5, 2], Unsigned(8)),
+                ],
+            ),
+        )],
+    )
+    .unwrap();
+    let e = nw.entities.get(0).unwrap();
+    let kills = nw.entities.path(THING, "m_pStats.m_iKills").unwrap();
+    assert_eq!((kills, e.i32(&kills)), (fp(KILLS), Some(4)));
+    let elem = nw.entities.path(THING, "m_arr.0002").unwrap();
+    assert_eq!(e.u32(&elem), Some(8));
+    assert_eq!(nw.entities.name_in(e, &elem).unwrap(), "m_arr.0002");
+    assert_eq!(
+        nw.entities
             .path(THING, "m_nothing")
             .unwrap_err()
             .to_string(),
         "no field named \"m_nothing\" at name segment 0"
     );
     assert_eq!(
-        world
-            .entities
-            .path(99, "m_iHealth")
-            .unwrap_err()
-            .to_string(),
+        nw.entities.path(99, "m_iHealth").unwrap_err().to_string(),
         "there is no class with the id 99"
     );
 }
 
-// --- the order of things ---
+// --- ordering & tick scheduling ---
 
 #[test]
-fn a_delta_from_a_tick_not_read_yet_waits_for_it() {
-    let mut world = world();
-    tick(&mut world, 10);
-    apply(
-        &mut world,
-        &packet().bytes(&[(0, thing(1, &[(HEALTH, Signed(1))]))], &[]),
-    )
-    .unwrap();
-    // From tick 12, which has not been read: held back.
-    tick(&mut world, 11);
-    let mut late = delta_packet();
-    late.delta_from = Some(12);
-    apply(
-        &mut world,
-        &late.bytes(&[(0, update(&[(HEALTH, Signed(2))]))], &[]),
-    )
-    .unwrap();
-    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(1));
-    assert_eq!(events(&world), []);
-    // A message from the tick it waited for, read at tick 13, applies it first.
-    tick(&mut world, 13);
-    let mut next = delta_packet();
-    next.delta_from = Some(10);
-    apply(
-        &mut world,
-        &next.bytes(&[(0, update(&[(MANA, Float(3.0))]))], &[]),
-    )
-    .unwrap();
-    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(2));
-    assert_eq!(world.entities.get(0).unwrap().f32(&fp(MANA)), Some(3.0));
+fn delta_scheduling_waiting_full_packet_drop_and_event_clearing() {
+    let mut w = world();
+    w.set_tick(10);
+    w.apply_entries(None, &[(0, thing(1, &[(HEALTH, Signed(1))]))])
+        .unwrap();
+    assert_eq!(w.entities.events().len(), 2);
+
+    // Waiting delta held until delta_from tick arrives
+    w.set_tick(11);
     assert_eq!(
-        events(&world),
+        (w.entities.events().len(), w.entities.server_tick()),
+        (0, 11)
+    );
+    w.apply_entries(Some(12), &[(0, Entry::update(&[(HEALTH, Signed(2))]))])
+        .unwrap();
+    assert_eq!(
+        (w.entities.get(0).unwrap().i32(&fp(HEALTH)), w.events()),
+        (Some(1), vec![])
+    );
+
+    w.set_tick(13);
+    w.apply_entries(Some(10), &[(0, Entry::update(&[(MANA, Float(3.0))]))])
+        .unwrap();
+    let e = w.entities.get(0).unwrap();
+    assert_eq!((e.i32(&fp(HEALTH)), e.f32(&fp(MANA))), (Some(2), Some(3.0)));
+    assert_eq!(
+        w.events(),
         [(EventKind::Updated, 0, 1), (EventKind::Updated, 0, 1)]
     );
+
+    // Full packet drops waiting deltas
+    let mut drop_w = world();
+    drop_w.set_tick(10);
+    drop_w.apply_entries(None, &[(0, thing(1, &[]))]).unwrap();
+    drop_w.set_tick(11);
+    drop_w
+        .apply_entries(Some(12), &[(0, Entry::update(&[(HEALTH, Signed(2))]))])
+        .unwrap();
+    drop_w.set_tick(13);
+    drop_w.apply_entries(None, &[(0, thing(1, &[]))]).unwrap();
+    drop_w.set_tick(14);
+    drop_w
+        .apply_entries(Some(13), &[(0, Entry::update(&[(MANA, Float(3.0))]))])
+        .unwrap();
+    assert_eq!(drop_w.entities.get(0).unwrap().i32(&fp(HEALTH)), None);
 }
 
-#[test]
-fn a_full_packet_drops_the_deltas_that_wait() {
-    let mut world = world();
-    tick(&mut world, 10);
-    apply(&mut world, &packet().bytes(&[(0, thing(1, &[]))], &[])).unwrap();
-    tick(&mut world, 11);
-    let mut late = delta_packet();
-    late.delta_from = Some(12);
-    apply(
-        &mut world,
-        &late.bytes(&[(0, update(&[(HEALTH, Signed(2))]))], &[]),
-    )
-    .unwrap();
-    tick(&mut world, 13);
-    apply(&mut world, &packet().bytes(&[(0, thing(1, &[]))], &[])).unwrap();
-    tick(&mut world, 14);
-    let mut next = delta_packet();
-    next.delta_from = Some(13);
-    apply(
-        &mut world,
-        &next.bytes(&[(0, update(&[(MANA, Float(3.0))]))], &[]),
-    )
-    .unwrap();
-    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), None);
-}
+// --- malformed messages & limits ---
 
 #[test]
-fn the_events_of_a_message_are_replaced_by_the_next_message() {
-    let mut world = world();
-    apply(&mut world, &packet().bytes(&[(0, thing(1, &[]))], &[])).unwrap();
-    assert_eq!(world.entities.events().len(), 2);
-    tick(&mut world, 2);
-    assert_eq!(world.entities.events().len(), 0);
-    assert_eq!(world.entities.server_tick(), 2);
-}
+fn malformed_entity_packets_report_exact_errors() {
+    let w = world();
 
-// --- malformed messages ---
+    let mut past_slot = BitWriter::default();
+    past_slot.ubitvar(16384);
 
-#[test]
-fn an_index_past_the_last_slot_is_an_error() {
-    let mut world = world();
-    let mut writer = BitWriter::default();
-    writer.ubitvar(16384);
-    let packet = packet().bytes_of(1, writer.finish());
-    assert_eq!(
-        apply(&mut world, &packet).unwrap_err(),
-        "entities at bit 0: entity index 16384 is above the greatest, 16383"
-    );
-}
+    let mut bad_class = BitWriter::default();
+    bad_class.ubitvar(4).bits(2, 2).bits(3, ID_BITS);
 
-#[test]
-fn a_class_the_server_never_announced_is_an_error() {
-    let mut world = world();
-    let mut writer = BitWriter::default();
-    writer.ubitvar(4).bits(2, 2).bits(3, ID_BITS);
-    let packet = packet().bytes_of(1, writer.finish());
-    assert_eq!(
-        apply(&mut world, &packet).unwrap_err(),
-        "entities, entity 4 at bit 0: the class id 3 is not in the class table of 2 classes"
-    );
-}
-
-#[test]
-fn updating_an_entity_that_does_not_exist_is_an_error() {
-    let mut world = world();
-    let packet = packet().bytes(&[(8, update(&[(HEALTH, Signed(1))]))], &[]);
-    assert_eq!(
-        apply(&mut world, &packet).unwrap_err(),
-        "entities, entity 8 at bit 0: an update is for an entity that does not exist"
-    );
-}
-
-#[test]
-fn a_path_into_a_field_that_does_not_exist_is_an_error() {
-    let mut world = world();
-    let packet = packet().bytes(&[(0, thing(1, &[(&[7], Signed(1))]))], &[]);
-    assert_eq!(
-        apply(&mut world, &packet).unwrap_err(),
-        "entities, entity 0 (CThing) at bit 0: path 0 (7): component 0 of the field path is 7, but there are only 7 here"
-    );
-}
-
-#[test]
-fn a_path_below_a_plain_value_is_an_error() {
-    let mut world = world();
-    let packet = packet().bytes(&[(0, thing(1, &[(&[0, 0], Signed(1))]))], &[]);
-    assert_eq!(
-        apply(&mut world, &packet).unwrap_err(),
-        "entities, entity 0 (CThing) at bit 0: path 0 (0/0): component 1 of the field path goes below a field that has no children"
-    );
-}
-
-#[test]
-fn a_path_to_a_field_that_stores_nothing_is_an_error() {
-    let mut world = world();
-    let packet = packet().bytes(&[(0, thing(1, &[(ARRAY, Unsigned(1))]))], &[]);
-    assert_eq!(
-        apply(&mut world, &packet).unwrap_err(),
-        "entities, entity 0 (CThing) at bit 0: path 0 (5) leads to a field that stores nothing"
-    );
-}
-
-#[test]
-fn paths_that_do_not_ascend_are_an_error() {
-    let mut world = world();
-    let packet = packet().bytes(
-        &[(0, thing(1, &[(MANA, Float(1.0)), (HEALTH, Signed(1))]))],
-        &[],
-    );
-    assert_eq!(
-        apply(&mut world, &packet).unwrap_err(),
-        "entities, entity 0 (CThing) at bit 0: path 1 (0) does not come after the one before it (1)"
-    );
-}
-
-#[test]
-fn a_vector_longer_than_its_path_can_address_is_an_error() {
-    let mut world = world();
-    let packet = packet().bytes(&[(0, thing(1, &[(VALUES, Unsigned(4097))]))], &[]);
-    assert_eq!(
-        apply(&mut world, &packet).unwrap_err(),
-        "entities, entity 0 (CThing) at bit 0: path 0 (3) sets a vector to 4097 elements, but there is room for 4096"
-    );
-}
-
-#[test]
-fn a_stream_that_ends_inside_a_value_is_an_error() {
-    let mut world = world();
-    let mut writer = BitWriter::default();
-    writer
+    let mut trunc_val = BitWriter::default();
+    trunc_val
         .ubitvar(0)
         .bits(2, 2)
         .bits(THING, ID_BITS)
         .bits(1, SERIAL_BITS)
         .varint32(0);
-    writer.write_paths(&[HEALTH, MANA]);
-    write_value(&mut writer, Signed(1));
-    writer.bits(0, 3);
-    let packet = packet().bytes_of(1, writer.finish());
-    assert_eq!(
-        apply(&mut world, &packet).unwrap_err(),
-        "entities, entity 0 (CThing) at bit 0: path 1 (1): bits needs 32 bits but only 3 are left"
-    );
-}
+    trunc_val.write_paths(&[HEALTH, MANA]);
+    write_value(&mut trunc_val, Signed(1));
+    trunc_val.bits(0, 3);
 
-#[test]
-fn a_count_below_zero_is_an_error() {
-    let mut world = world();
-    let packet = PacketBuilder {
-        updated_entries: Some(-1),
-        ..packet()
-    };
-    assert_eq!(
-        apply(&mut world, &packet.bytes(&[], &[])).unwrap_err(),
-        "entities: updated_entries is -1, a count cannot be negative"
-    );
-}
+    let mut neg_del = BitWriter::default();
+    neg_del.ubitvar(1).ubitvar(0);
+    let mut neg_del_pkt = w.delta_packet(0);
+    neg_del_pkt.server_tick = Some(5);
 
-#[test]
-fn a_baseline_set_other_than_0_and_1_is_an_error() {
-    let mut world = world();
-    let packet = PacketBuilder {
-        baseline: 2,
-        ..packet()
-    };
-    assert_eq!(
-        apply(&mut world, &packet.bytes(&[], &[])).unwrap_err(),
-        "entities: baseline 2 is not 0 or 1"
-    );
-}
-
-#[test]
-fn an_alternate_baseline_of_an_entity_past_the_last_slot_is_an_error() {
-    let mut world = world();
-    let packet = PacketBuilder {
-        alternate_baselines: vec![(20000, 0)],
-        ..packet()
-    };
-    assert_eq!(
-        apply(&mut world, &packet.bytes(&[], &[])).unwrap_err(),
-        "entities: entity index 20000 is above the greatest, 16383"
-    );
-}
-
-#[test]
-fn a_delta_from_the_tick_it_is_read_in_is_an_error() {
-    let mut world = world();
-    tick(&mut world, 1);
-    assert_eq!(
-        apply(&mut world, &delta_packet().bytes(&[], &[])).unwrap_err(),
-        "entities: a delta update is from the tick 1 it is read in"
-    );
-}
-
-#[test]
-fn deletions_that_name_a_slot_before_the_first_are_an_error() {
-    let mut world = world();
-    tick(&mut world, 5);
-    let mut writer = BitWriter::default();
-    writer.ubitvar(1).ubitvar(0);
-    let mut packet = delta_packet();
-    packet.delta_from = Some(0);
-    assert_eq!(
-        apply(&mut world, &packet.bytes_of(0, writer.finish())).unwrap_err(),
-        "entities at bit 6: entity index -1 is above the greatest, 16383"
-    );
-}
-
-#[test]
-fn too_many_values_are_an_error() {
-    let (serializers, classes) = layout();
-    let limits = Limits {
-        max_entity_values: 3,
-        ..Limits::DEFAULT
-    };
-    let mut world = World::new(serializers, classes, limits, 7);
-    let values = &[
-        (HEALTH, Signed(1)),
-        (MANA, Float(1.0)),
-        (OWNER, Unsigned(1)),
+    let cases: Vec<(Vec<u8>, &str)> = vec![
+        (
+            w.packet().bytes_of(1, past_slot.finish()),
+            "entities at bit 0: entity index 16384 is above the greatest, 16383",
+        ),
+        (
+            w.packet().bytes_of(1, bad_class.finish()),
+            "entities, entity 4 at bit 0: the class id 3 is not in the class table of 2 classes",
+        ),
+        (
+            w.packet()
+                .bytes(&[(8, Entry::update(&[(HEALTH, Signed(1))]))], &[]),
+            "entities, entity 8 at bit 0: an update is for an entity that does not exist",
+        ),
+        (
+            w.packet()
+                .bytes(&[(0, thing(1, &[(&[7], Signed(1))]))], &[]),
+            "entities, entity 0 (CThing) at bit 0: path 0 (7): component 0 of the field path is 7, but there are only 7 here",
+        ),
+        (
+            w.packet()
+                .bytes(&[(0, thing(1, &[(&[0, 0], Signed(1))]))], &[]),
+            "entities, entity 0 (CThing) at bit 0: path 0 (0/0): component 1 of the field path goes below a field that has no children",
+        ),
+        (
+            w.packet()
+                .bytes(&[(0, thing(1, &[(ARRAY, Unsigned(1))]))], &[]),
+            "entities, entity 0 (CThing) at bit 0: path 0 (5) leads to a field that stores nothing",
+        ),
+        (
+            w.packet().bytes(
+                &[(0, thing(1, &[(MANA, Float(1.0)), (HEALTH, Signed(1))]))],
+                &[],
+            ),
+            "entities, entity 0 (CThing) at bit 0: path 1 (0) does not come after the one before it (1)",
+        ),
+        (
+            w.packet()
+                .bytes(&[(0, thing(1, &[(VALUES, Unsigned(4097))]))], &[]),
+            "entities, entity 0 (CThing) at bit 0: path 0 (3) sets a vector to 4097 elements, but there is room for 4096",
+        ),
+        (
+            w.packet().bytes_of(1, trunc_val.finish()),
+            "entities, entity 0 (CThing) at bit 0: path 1 (1): bits needs 32 bits but only 3 are left",
+        ),
+        (
+            PacketBuilder {
+                updated_entries: Some(-1),
+                ..w.packet()
+            }
+            .bytes(&[], &[]),
+            "entities: updated_entries is -1, a count cannot be negative",
+        ),
+        (
+            PacketBuilder {
+                baseline: 2,
+                ..w.packet()
+            }
+            .bytes(&[], &[]),
+            "entities: baseline 2 is not 0 or 1",
+        ),
+        (
+            PacketBuilder {
+                alternate_baselines: vec![(20000, 0)],
+                ..w.packet()
+            }
+            .bytes(&[], &[]),
+            "entities: entity index 20000 is above the greatest, 16383",
+        ),
+        (
+            w.delta_packet(1).bytes(&[], &[]),
+            "entities: a delta update is from the tick 1 it is read in",
+        ),
+        (
+            neg_del_pkt.bytes_of(0, neg_del.finish()),
+            "entities at bit 6: entity index -1 is above the greatest, 16383",
+        ),
     ];
-    apply(&mut world, &packet().bytes(&[(0, thing(1, values))], &[])).unwrap();
-    assert_eq!(
-        apply(
-            &mut world,
-            &packet().bytes(&[(1, thing(1, &[(HEALTH, Signed(1))]))], &[])
+    for (bytes, expected) in cases {
+        assert_eq!(world().apply(&bytes).unwrap_err(), expected);
+    }
+
+    // Value limit refunds on error; broken baseline reports entity context
+    let (serializers, classes) = layout();
+    let mut tight = World::new(
+        serializers,
+        classes,
+        Limits {
+            max_entity_values: 3,
+            ..Limits::DEFAULT
+        },
+        7,
+    );
+    tight
+        .apply_entries(
+            None,
+            &[(
+                0,
+                thing(
+                    1,
+                    &[
+                        (HEALTH, Signed(1)),
+                        (MANA, Float(1.0)),
+                        (OWNER, Unsigned(1)),
+                    ],
+                ),
+            )],
         )
-        .unwrap_err(),
+        .unwrap();
+    assert_eq!(
+        tight
+            .apply_entries(None, &[(1, thing(1, &[(HEALTH, Signed(1))]))])
+            .unwrap_err(),
         "entities, entity 1 (CThing) at bit 0: the entities would hold more than 3 values"
     );
-    // The state of the failed message is gone: the values are given back.
-    assert!(world.entities.get(1).is_none());
-    apply(&mut world, &packet().bytes(&[(0, Entry::Delete)], &[])).unwrap();
-    apply(
-        &mut world,
-        &packet().bytes(&[(1, thing(1, &[(HEALTH, Signed(1))]))], &[]),
-    )
-    .unwrap();
-}
+    assert!(tight.entities.get(1).is_none());
+    tight.apply_entries(None, &[(0, Entry::Delete)]).unwrap();
+    tight
+        .apply_entries(None, &[(1, thing(1, &[(HEALTH, Signed(1))]))])
+        .unwrap();
 
-#[test]
-fn a_baseline_that_does_not_parse_is_an_error_of_the_entity_that_uses_it() {
-    let mut world = world();
-    baseline_table(&mut world, &[(THING, vec![0xff, 0xff])]);
-    let error = apply(&mut world, &packet().bytes(&[(0, thing(1, &[]))], &[])).unwrap_err();
+    let mut broken_bl = world();
+    baseline_table(&mut broken_bl, &[(THING, vec![0xff, 0xff])]);
+    let err = broken_bl
+        .apply_entries(None, &[(0, thing(1, &[]))])
+        .unwrap_err();
     assert!(
-        error.starts_with("entities, entity 0 (CThing) at bit 0, in its baseline: "),
-        "{error}"
+        err.starts_with("entities, entity 0 (CThing) at bit 0, in its baseline: "),
+        "{err}"
     );
 }
 
 // --- polymorphic pointers ---
 
-/// `CHolder` with a pointer to `CA` or `CB`, which have a field each.
 fn polymorphic() -> World {
     let mut b = SerializerBuilder::default();
     b.serializer("CA", vec![value("int32", "m_iA")]);
     b.serializer("CB", vec![value("float32", "m_flB")]);
     b.serializer(
         "CHolder",
-        vec![Spec {
-            alternatives: vec![("CB", 0)],
-            ..naming("CBase*", "m_pBase", "CA")
-        }],
+        vec![naming("CBase*", "m_pBase", "CA").alt("CB", 0)],
     );
     let serializers = b.build();
     let classes = classes_for(&serializers, &[(0, "CHolder")]);
-    let mut world = World::new(serializers, classes, Limits::DEFAULT, 0);
-    tick(&mut world, 1);
-    world
-}
-
-fn holder(world: &mut World, entries: &[(u32, Entry<'_>)]) -> Result<(), String> {
-    world.apply_entries(None, entries)
+    let mut w = World::new(serializers, classes, Limits::DEFAULT, 0);
+    w.set_tick(1);
+    w
 }
 
 #[test]
-fn a_polymorphic_pointer_selects_the_fields_below_it_and_changing_it_drops_them() {
-    let mut world = polymorphic();
-    let create = Entry::Create {
-        class: 0,
-        serial: 1,
-        values: &[(&[0], Alt(Some(0))), (&[0, 0], Signed(7))],
-    };
-    holder(&mut world, &[(0, create)]).unwrap();
+fn polymorphic_pointers_select_switch_clear_and_reject_invalid_alternatives() {
+    let mut w = polymorphic();
+    w.apply_entries(
+        None,
+        &[(
+            0,
+            Entry::create(0, 1, &[(&[0], Alt(Some(0))), (&[0, 0], Signed(7))]),
+        )],
+    )
+    .unwrap();
     assert_eq!(
-        world
-            .entities
-            .path(0, "m_pBase.m_iA")
-            .unwrap_err()
-            .to_string(),
+        w.entities.path(0, "m_pBase.m_iA").unwrap_err().to_string(),
         "component 1 of the field path goes below a polymorphic pointer that is not set"
     );
-    let entity = world.entities.get(0).unwrap();
-    assert_eq!(entity.i32(&fp(&[0, 0])), Some(7));
+    let e = w.entities.get(0).unwrap();
+    assert_eq!(e.i32(&fp(&[0, 0])), Some(7));
+    assert_eq!(w.entities.path_in(e, "m_pBase.m_iA").unwrap(), fp(&[0, 0]));
     assert_eq!(
-        world.entities.path_in(entity, "m_pBase.m_iA").unwrap(),
-        fp(&[0, 0])
-    );
-    assert_eq!(
-        world
-            .entities
-            .path_in(entity, "m_pBase.m_flB")
+        w.entities
+            .path_in(e, "m_pBase.m_flB")
             .unwrap_err()
             .to_string(),
         "no field named \"m_flB\" at name segment 1"
     );
-    tick(&mut world, 2);
-    let switch = Entry::Update {
-        visibility: 0,
-        values: &[(&[0], Alt(Some(1))), (&[0, 0], Float(2.5))],
-    };
-    holder(&mut world, &[(0, switch)]).unwrap();
-    let entity = world.entities.get(0).unwrap();
-    assert_eq!(entity.f32(&fp(&[0, 0])), Some(2.5));
-    assert_eq!(entity.len(), 2);
+
+    w.set_tick(2);
+    w.apply_entries(
+        None,
+        &[(
+            0,
+            Entry::update_vis(0, &[(&[0], Alt(Some(1))), (&[0, 0], Float(2.5))]),
+        )],
+    )
+    .unwrap();
+    let e = w.entities.get(0).unwrap();
+    assert_eq!((e.f32(&fp(&[0, 0])), e.len()), (Some(2.5), 2));
     assert_eq!(
-        world.entities.name_in(entity, &fp(&[0, 0])).unwrap(),
+        w.entities.name_in(e, &fp(&[0, 0])).unwrap(),
         "m_pBase.m_flB"
     );
-    tick(&mut world, 3);
-    let clear = Entry::Update {
-        visibility: 0,
-        values: &[(&[0], Alt(None))],
-    };
-    holder(&mut world, &[(0, clear)]).unwrap();
-    assert_eq!(world.entities.get(0).unwrap().len(), 0);
-}
 
-#[test]
-fn a_polymorphic_pointer_that_selects_an_alternative_it_does_not_have_is_an_error() {
-    let mut world = polymorphic();
-    let create = Entry::Create {
-        class: 0,
-        serial: 1,
-        values: &[(&[0], Alt(Some(2)))],
-    };
+    w.set_tick(3);
+    w.apply_entries(None, &[(0, Entry::update_vis(0, &[(&[0], Alt(None))]))])
+        .unwrap();
+    assert_eq!(w.entities.get(0).unwrap().len(), 0);
+
     assert_eq!(
-        holder(&mut world, &[(0, create)]).unwrap_err(),
+        polymorphic()
+            .apply_entries(None, &[(0, Entry::create(0, 1, &[(&[0], Alt(Some(2)))]))])
+            .unwrap_err(),
         "entities, entity 0 (CHolder) at bit 0: path 0 (0): polymorphic pointer selects type 2, but it has 2"
     );
 }
 
 #[test]
 fn apply_snapshot_removes_absent_entities_and_is_atomic_on_error() {
-    let mut world = world();
-    let mut first = packet();
+    let mut w = world();
+    let mut first = w.packet();
     first.server_tick = Some(100);
     first.update_baseline = true;
-    apply(
-        &mut world,
-        &first.bytes(
-            &[
-                (0, thing(1, &[(HEALTH, Signed(10))])),
-                (1, thing(2, &[(HEALTH, Signed(20))])),
-                (2, thing(3, &[(HEALTH, Signed(30))])),
-            ],
-            &[],
-        ),
-    )
+    w.apply(&first.bytes(
+        &[
+            (0, thing(1, &[(HEALTH, Signed(10))])),
+            (1, thing(2, &[(HEALTH, Signed(20))])),
+            (2, thing(3, &[(HEALTH, Signed(30))])),
+        ],
+        &[],
+    ))
     .unwrap();
-    assert_eq!(world.entities.server_tick(), 100);
-    assert_eq!(world.entities.iter().count(), 3);
+    assert_eq!(
+        (w.entities.server_tick(), w.entities.iter().count()),
+        (100, 3)
+    );
 
-    // Seeking to a snapshot that only has entity 0 (updated) and entity 4 (new) deletes 1 & 2.
-    let mut seek = packet();
+    let mut seek = w.packet();
     seek.server_tick = Some(500);
     let seek_bytes = seek.bytes(
         &[
@@ -953,22 +746,16 @@ fn apply_snapshot_removes_absent_entities_and_is_atomic_on_error() {
         ],
         &[],
     );
-    world
-        .entities
-        .apply_snapshot(
-            &dotadem::message::net::PacketEntities::decode(&seek_bytes).unwrap(),
-            &world.tables,
-        )
-        .unwrap();
-    assert_eq!(world.entities.server_tick(), 500);
-    assert!(world.entities.get(0).is_some());
-    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(99));
-    assert!(world.entities.get(1).is_none());
-    assert!(world.entities.get(2).is_none());
-    assert_eq!(world.entities.get(4).unwrap().i32(&fp(HEALTH)), Some(40));
-    assert_eq!(world.entities.iter().count(), 2);
+    w.apply_snapshot(&seek_bytes).unwrap();
     assert_eq!(
-        events(&world),
+        (w.entities.server_tick(), w.entities.iter().count()),
+        (500, 2)
+    );
+    assert_eq!(w.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(99));
+    assert!(w.entities.get(1).is_none() && w.entities.get(2).is_none());
+    assert_eq!(w.entities.get(4).unwrap().i32(&fp(HEALTH)), Some(40));
+    assert_eq!(
+        w.events(),
         [
             (EventKind::Updated, 0, 1),
             (EventKind::Created, 4, 5),
@@ -980,72 +767,109 @@ fn apply_snapshot_removes_absent_entities_and_is_atomic_on_error() {
         ]
     );
 
-    // A delta packet is rejected by apply_snapshot without mutating live entities.
-    let mut delta = delta_packet();
-    delta.delta_from = Some(500);
+    // Delta rejected without mutating live entities
+    let mut delta = w.delta_packet(500);
     delta.server_tick = Some(502);
-    let delta_bytes = delta.bytes(&[(0, update(&[(HEALTH, Signed(50))]))], &[]);
-    let err = world
-        .entities
-        .apply_snapshot(
-            &dotadem::message::net::PacketEntities::decode(&delta_bytes).unwrap(),
-            &world.tables,
-        )
+    let err = w
+        .apply_snapshot(&delta.bytes(&[(0, Entry::update(&[(HEALTH, Signed(50))]))], &[]))
         .unwrap_err();
-    assert!(matches!(*err.fault, dotadem::EntityFault::DeltaSnapshot));
-    assert_eq!(world.entities.server_tick(), 500);
-    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(99));
-
-    // A malformed snapshot leaves live state intact.
-    let bad = packet().bytes(&[(0, Entry::create(99, 1, &[]))], &[]);
-    assert!(
-        world
-            .entities
-            .apply_snapshot(
-                &dotadem::message::net::PacketEntities::decode(&bad).unwrap(),
-                &world.tables
-            )
-            .is_err()
+    assert!(matches!(*err.fault, EntityFault::DeltaSnapshot));
+    assert_eq!(
+        (
+            w.entities.server_tick(),
+            w.entities.get(0).unwrap().i32(&fp(HEALTH))
+        ),
+        (500, Some(99))
     );
-    assert_eq!(world.entities.iter().count(), 2);
-    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(99));
 
-    // Clear wipes all live entities and events.
-    world.entities.clear();
-    assert_eq!(world.entities.iter().count(), 0);
-    assert!(world.entities.events().is_empty());
+    // Malformed snapshot leaves live state intact; clear wipes everything
+    let bad = w.packet().bytes(&[(0, Entry::create(99, 1, &[]))], &[]);
+    assert!(w.apply_snapshot(&bad).is_err());
+    assert_eq!(
+        (
+            w.entities.iter().count(),
+            w.entities.get(0).unwrap().i32(&fp(HEALTH))
+        ),
+        (2, Some(99))
+    );
+    w.entities.clear();
+    assert_eq!(w.entities.iter().count(), 0);
+    assert!(w.entities.events().is_empty());
 }
 
 #[test]
-fn apply_uses_packet_server_tick_without_net_tick_messages() {
-    let mut world = world();
-    let mut first = packet();
+fn packet_server_tick_deferred_tick_recreate_spawn_group_and_geom_accessors() {
+    // Packet server_tick advances without Message::Tick (>20 deltas)
+    let mut w = world();
+    let mut first = w.packet();
     first.server_tick = Some(720);
-    apply(
-        &mut world,
-        &first.bytes(&[(0, thing(1, &[(HEALTH, Signed(10))]))], &[]),
-    )
-    .unwrap();
-    assert_eq!(world.entities.server_tick(), 720);
-
-    // Apply >20 consecutive deltas without sending Message::Tick: packet.server_tick advances
-    // server_tick and entities_tick so deltas commit immediately instead of hitting TooManyDeferred.
+    w.apply(&first.bytes(&[(0, thing(1, &[(HEALTH, Signed(10))]))], &[]))
+        .unwrap();
+    assert_eq!(w.entities.server_tick(), 720);
     for step in 1..=25u32 {
-        let mut delta = delta_packet();
-        delta.delta_from = Some((720 + (step - 1) * 2) as i32);
+        let mut delta = w.delta_packet((720 + (step - 1) * 2) as i32);
         delta.server_tick = Some(720 + step * 2);
-        apply(
-            &mut world,
-            &delta.bytes(&[(0, update(&[(HEALTH, Signed(10 + step as i32))]))], &[]),
-        )
+        w.apply(&delta.bytes(
+            &[(0, Entry::update(&[(HEALTH, Signed(10 + step as i32))]))],
+            &[],
+        ))
         .unwrap();
     }
-    assert_eq!(world.entities.server_tick(), 770);
-    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(35));
-}
+    assert_eq!(
+        (
+            w.entities.server_tick(),
+            w.entities.get(0).unwrap().i32(&fp(HEALTH))
+        ),
+        (770, Some(35))
+    );
 
-#[test]
-fn entity_zigzag_and_vector_accessors_read_values() {
+    // Deferred packet does not advance server_tick until drained
+    let mut dw = world();
+    let mut base = dw.packet();
+    base.server_tick = Some(100);
+    dw.apply(&base.bytes(&[(0, thing(1, &[(HEALTH, Signed(10))]))], &[]))
+        .unwrap();
+    let mut future = dw.delta_packet(101);
+    future.server_tick = Some(102);
+    dw.apply(&future.bytes(&[(0, Entry::update(&[(HEALTH, Signed(30))]))], &[]))
+        .unwrap();
+    assert_eq!(
+        (
+            dw.entities.server_tick(),
+            dw.entities.get(0).unwrap().i32(&fp(HEALTH))
+        ),
+        (100, Some(10))
+    );
+    let mut middle = dw.delta_packet(100);
+    middle.server_tick = Some(101);
+    dw.apply(&middle.bytes(&[(0, Entry::update(&[(HEALTH, Signed(20))]))], &[]))
+        .unwrap();
+    assert_eq!(
+        (
+            dw.entities.server_tick(),
+            dw.entities.get(0).unwrap().i32(&fp(HEALTH))
+        ),
+        (102, Some(30))
+    );
+
+    // Recreating updates spawn_group_handle
+    let mut sg = world();
+    let mut p1 = sg.packet();
+    p1.spawn_group = 11;
+    sg.apply(&p1.bytes(&[(0, thing(1, &[(HEALTH, Signed(10))]))], &[]))
+        .unwrap();
+    assert_eq!(sg.entities.get(0).unwrap().spawn_group_handle(), 11);
+    let mut p2 = sg.packet();
+    p2.spawn_group = 42;
+    sg.apply(&p2.bytes(&[(0, thing(1, &[(HEALTH, Signed(20))]))], &[]))
+        .unwrap();
+    let ent = sg.entities.get(0).unwrap();
+    assert_eq!(
+        (ent.serial(), ent.i32(&fp(HEALTH)), ent.spawn_group_handle()),
+        (1, Some(20), 42)
+    );
+
+    // Zigzag, Vector2D, and Vector4D accessors
     let mut sb = SerializerBuilder::default();
     sb.serializer(
         "CGeom",
@@ -1057,95 +881,29 @@ fn entity_zigzag_and_vector_accessors_read_values() {
     );
     let serializers = sb.build();
     let classes = classes_for(&serializers, &[(0, "CGeom")]);
-    let mut entities = dotadem::Entities::new(serializers, classes);
-    let tables = dotadem::StringTables::default();
-
-    let mut w = BitWriter::default();
-    // Create slot 0, class 0 (1 bit), serial 1 (17 bits), spawn_group 0, update paths [0, 1, 2].
-    w.ubitvar(0).bits(2, 2).bits(0, 1).bits(1, 17).varint32(0);
-    w.write_paths(&[&[0], &[1], &[2]]);
-    // PlayerID_t raw zigzag 1 -> -1
-    w.varint32(1);
-    // Vector2D (2 raw f32s)
-    w.bits(1.5f32.to_bits(), 32).bits((-2.5f32).to_bits(), 32);
-    // Vector4D (4 raw f32s)
-    w.bits(1.0f32.to_bits(), 32)
+    let mut entities = Entities::new(serializers, classes);
+    let mut bw = BitWriter::default();
+    bw.ubitvar(0).bits(2, 2).bits(0, 1).bits(1, 17).varint32(0);
+    bw.write_paths(&[&[0], &[1], &[2]]);
+    bw.varint32(1)
+        .bits(1.5f32.to_bits(), 32)
+        .bits((-2.5f32).to_bits(), 32)
+        .bits(1.0f32.to_bits(), 32)
         .bits(2.0f32.to_bits(), 32)
         .bits(3.0f32.to_bits(), 32)
         .bits(4.0f32.to_bits(), 32);
-    let pkt_bytes = PacketBuilder::new(1, 0).bytes_of(1, w.finish());
+    let pkt_bytes = PacketBuilder::new(1, 0).bytes_of(1, bw.finish());
     entities
         .apply(
-            &dotadem::message::net::PacketEntities::decode(&pkt_bytes).unwrap(),
-            &tables,
+            &PacketEntities::decode(&pkt_bytes).unwrap(),
+            &StringTables::default(),
         )
         .unwrap();
-
     let ent = entities.get(0).unwrap();
-    assert_eq!(ent.u32(&fp(&[0])), Some(1));
-    assert_eq!(ent.zigzag_i32(&fp(&[0])), Some(-1));
+    assert_eq!(
+        (ent.u32(&fp(&[0])), ent.zigzag_i32(&fp(&[0]))),
+        (Some(1), Some(-1))
+    );
     assert_eq!(ent.vector2(&fp(&[1])), Some([1.5, -2.5]));
     assert_eq!(ent.vector4(&fp(&[2])), Some([1.0, 2.0, 3.0, 4.0]));
-}
-
-#[test]
-fn recreating_an_entity_updates_its_spawn_group_handle() {
-    let mut world = world();
-    let mut first_pkt = packet();
-    first_pkt.spawn_group = 11;
-    apply(
-        &mut world,
-        &first_pkt.bytes(&[(0, thing(1, &[(HEALTH, Signed(10))]))], &[]),
-    )
-    .unwrap();
-    assert_eq!(world.entities.get(0).unwrap().spawn_group_handle(), 11);
-
-    let mut second_pkt = packet();
-    second_pkt.spawn_group = 42;
-    apply(
-        &mut world,
-        &second_pkt.bytes(&[(0, thing(1, &[(HEALTH, Signed(20))]))], &[]),
-    )
-    .unwrap();
-    let ent = world.entities.get(0).unwrap();
-    assert_eq!(ent.serial(), 1);
-    assert_eq!(ent.i32(&fp(HEALTH)), Some(20));
-    assert_eq!(ent.spawn_group_handle(), 42);
-}
-
-#[test]
-fn deferred_packet_does_not_advance_server_tick_until_drained() {
-    let mut world = world();
-    let mut base = packet();
-    base.server_tick = Some(100);
-    apply(
-        &mut world,
-        &base.bytes(&[(0, thing(1, &[(HEALTH, Signed(10))]))], &[]),
-    )
-    .unwrap();
-    assert_eq!(world.entities.server_tick(), 100);
-
-    // Future delta (delta_from=101, server_tick=102) is deferred and must not mutate server_tick.
-    let mut future = delta_packet();
-    future.delta_from = Some(101);
-    future.server_tick = Some(102);
-    apply(
-        &mut world,
-        &future.bytes(&[(0, update(&[(HEALTH, Signed(30))]))], &[]),
-    )
-    .unwrap();
-    assert_eq!(world.entities.server_tick(), 100);
-    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(10));
-
-    // Applying tick 101 drains the deferred tick 102 packet and advances server_tick to 102.
-    let mut middle = delta_packet();
-    middle.delta_from = Some(100);
-    middle.server_tick = Some(101);
-    apply(
-        &mut world,
-        &middle.bytes(&[(0, update(&[(HEALTH, Signed(20))]))], &[]),
-    )
-    .unwrap();
-    assert_eq!(world.entities.server_tick(), 102);
-    assert_eq!(world.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(30));
 }

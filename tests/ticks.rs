@@ -12,35 +12,43 @@ fn ended(clock: &mut TickClock, kind: FrameKind, stored: Option<u32>) -> (i64, V
     )
 }
 
+fn synced_clock(limits: Option<Limits>) -> TickClock {
+    let mut clock = limits.map_or_else(TickClock::new, TickClock::with_limits);
+    ended(&mut clock, FrameKind::FileHeader, None);
+    ended(&mut clock, FrameKind::SyncTick, Some(0));
+    clock
+}
+
 #[test]
-fn the_header_is_tick_minus_one_and_the_frames_up_to_the_sync_tick_are_tick_zero() {
+fn header_is_minus_one_and_frames_through_sync_tick_are_zero() {
     let mut clock = TickClock::new();
+    assert_eq!(clock.finish(), None);
     assert_eq!(ended(&mut clock, FrameKind::FileHeader, None), (-1, vec![]));
+    assert_eq!(clock.finish(), None);
     assert_eq!(
         ended(&mut clock, FrameKind::ClassInfo, Some(0)),
         (0, vec![])
     );
     assert_eq!(ended(&mut clock, FrameKind::SyncTick, Some(0)), (0, vec![]));
-}
-
-#[test]
-fn a_frame_with_another_tick_starts_a_new_one_and_ends_the_one_before() {
-    let mut clock = TickClock::new();
-    ended(&mut clock, FrameKind::FileHeader, None);
-    ended(&mut clock, FrameKind::SyncTick, Some(0));
     assert_eq!(ended(&mut clock, FrameKind::Packet, Some(0)), (0, vec![]));
     assert_eq!(
         ended(&mut clock, FrameKind::Packet, Some(1)),
         (1, vec![(0, false)])
     );
     assert_eq!(ended(&mut clock, FrameKind::Packet, Some(1)), (1, vec![]));
+    ended(&mut clock, FrameKind::Packet, Some(3));
+    assert_eq!(
+        clock.finish(),
+        Some(TickEnd {
+            tick: 3,
+            synthetic: false
+        })
+    );
 }
 
 #[test]
 fn ticks_without_a_frame_are_synthetic_and_end_too() {
-    let mut clock = TickClock::new();
-    ended(&mut clock, FrameKind::FileHeader, None);
-    ended(&mut clock, FrameKind::SyncTick, Some(0));
+    let mut clock = synced_clock(None);
     ended(&mut clock, FrameKind::Packet, Some(2));
     let step = clock.frame(FrameKind::Packet, Some(5)).unwrap();
     assert_eq!(step.ended.range(), 2..5);
@@ -55,11 +63,8 @@ fn ticks_without_a_frame_are_synthetic_and_end_too() {
 
 #[test]
 fn missing_tick_holds_clock_and_regressed_tick_errors_without_advancing() {
-    let mut clock = TickClock::new();
-    ended(&mut clock, FrameKind::FileHeader, None);
-    ended(&mut clock, FrameKind::SyncTick, Some(0));
+    let mut clock = synced_clock(None);
     ended(&mut clock, FrameKind::Packet, Some(4));
-
     assert_eq!(ended(&mut clock, FrameKind::Packet, None), (4, vec![]));
     assert_eq!(ended(&mut clock, FrameKind::Stop, None), (4, vec![]));
 
@@ -76,17 +81,15 @@ fn missing_tick_holds_clock_and_regressed_tick_errors_without_advancing() {
         "frame tick 3 regressed before current tick 4"
     );
 
-    let neg = clock
-        .frame(FrameKind::Packet, Some(u32::MAX - 1))
-        .unwrap_err();
     assert_eq!(
-        neg,
+        clock
+            .frame(FrameKind::Packet, Some(u32::MAX - 1))
+            .unwrap_err(),
         TickError::Regression {
             current: 4,
             stored: -2
         }
     );
-
     // Clock remained at tick 4 after both errors.
     assert_eq!(
         ended(&mut clock, FrameKind::Packet, Some(6)),
@@ -96,14 +99,11 @@ fn missing_tick_holds_clock_and_regressed_tick_errors_without_advancing() {
 
 #[test]
 fn forward_jump_above_limit_errors_without_fabricating_synthetic_ticks() {
-    let mut default_clock = TickClock::new();
-    ended(&mut default_clock, FrameKind::FileHeader, None);
-    ended(&mut default_clock, FrameKind::SyncTick, Some(0));
-    let huge = default_clock
-        .frame(FrameKind::Packet, Some(i32::MAX as u32))
-        .unwrap_err();
+    let mut default_clock = synced_clock(None);
     assert_eq!(
-        huge,
+        default_clock
+            .frame(FrameKind::Packet, Some(i32::MAX as u32))
+            .unwrap_err(),
         TickError::JumpTooLarge {
             from: 0,
             to: i64::from(i32::MAX),
@@ -115,13 +115,10 @@ fn forward_jump_above_limit_errors_without_fabricating_synthetic_ticks() {
         (2, vec![(0, false), (1, true)])
     );
 
-    let limits = Limits {
+    let mut bounded = synced_clock(Some(Limits {
         max_tick_jump: 10,
         ..Limits::DEFAULT
-    };
-    let mut bounded = TickClock::with_limits(limits);
-    ended(&mut bounded, FrameKind::FileHeader, None);
-    ended(&mut bounded, FrameKind::SyncTick, Some(0));
+    }));
     assert_eq!(bounded.frame(FrameKind::Packet, Some(10)).unwrap().tick, 10);
     let err = bounded.frame(FrameKind::Packet, Some(21)).unwrap_err();
     assert_eq!(
@@ -129,21 +126,4 @@ fn forward_jump_above_limit_errors_without_fabricating_synthetic_ticks() {
         "frame tick jumped from 10 to 21 (11 ticks), above the 10 limit"
     );
     assert_eq!(bounded.frame(FrameKind::Packet, Some(20)).unwrap().tick, 20);
-}
-
-#[test]
-fn the_last_tick_ends_with_the_last_frame() {
-    let mut clock = TickClock::new();
-    assert_eq!(clock.finish(), None);
-    ended(&mut clock, FrameKind::FileHeader, None);
-    assert_eq!(clock.finish(), None);
-    ended(&mut clock, FrameKind::SyncTick, Some(0));
-    ended(&mut clock, FrameKind::Packet, Some(3));
-    assert_eq!(
-        clock.finish(),
-        Some(TickEnd {
-            tick: 3,
-            synthetic: false
-        })
-    );
 }

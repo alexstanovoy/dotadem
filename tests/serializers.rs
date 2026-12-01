@@ -5,12 +5,11 @@ mod common;
 
 use common::*;
 use dotadem::decoder::{Decoder, FloatDecoder, QAngleDecoder};
-use dotadem::message::demo::ClassInfo;
 use dotadem::message::net::FlattenedSerializer;
 use dotadem::serializers::{
     Field, FieldKind, MAX_ARRAY_LENGTH, SerializerError, SerializerId, Serializers,
 };
-use dotadem::{Classes, FieldPath, Limits};
+use dotadem::{FieldPath, Limits};
 
 type Builder = SerializerBuilder;
 
@@ -24,20 +23,45 @@ fn field<'a>(serializers: &'a Serializers, serializer: &str, index: usize) -> &'
         .expect("the field exists")
 }
 
-fn path(components: &[u16]) -> FieldPath {
-    FieldPath::new(components).unwrap()
-}
-
 fn never(_: &FieldPath) -> Option<u32> {
     None
 }
 
-// --- fields and decoders ---
+fn tree() -> Serializers {
+    let mut m = Builder::default();
+    m.serializer(
+        "CTeam",
+        vec![value("int32", "m_iKills"), value("int32", "m_iDeaths")],
+    );
+    m.serializer("CFoo", vec![value("int32", "m_iX")]);
+    m.serializer("CA", vec![value("int32", "m_iA")]);
+    m.serializer("CB", vec![value("bool", "m_bB"), value("bool", "m_bC")]);
+    m.serializer(
+        "CRoot",
+        vec![
+            naming("CUtlVector< CTeam >", "m_vecTeams", "CTeam"),
+            value("uint8[3]", "m_arr"),
+            naming("CFoo*", "m_pFoo", "CFoo"),
+            naming("CBase*", "m_pPoly", "CA").alt("CB", 0),
+            value("int32", "m_iPlain"),
+        ],
+    );
+    m.build()
+}
+
+fn two_serializers() -> Serializers {
+    let mut m = Builder::default();
+    m.serializer("CFoo", vec![value("int32", "m_i")]);
+    m.serializer("CBar", vec![]);
+    m.build()
+}
+
+// --- fields, decoders, and quirks ---
 
 #[test]
-fn a_serializer_lists_its_fields_with_names_types_and_decoders() {
-    let mut message = Builder::default();
-    message.serializer(
+fn serializers_list_shared_fields_choose_decoders_and_apply_quirks() {
+    let mut m = Builder::default();
+    m.serializer(
         "CFoo",
         vec![
             value("int32", "m_iHealth"),
@@ -45,17 +69,11 @@ fn a_serializer_lists_its_fields_with_names_types_and_decoders() {
             value("CHandle< CBaseEntity >", "m_hOwner"),
         ],
     );
-    let serializers = message.build();
-    let foo = id(&serializers, "CFoo");
-    let described: Vec<_> = serializers
+    let s = m.build();
+    let foo = id(&s, "CFoo");
+    let described: Vec<_> = s
         .fields(foo)
-        .map(|field| {
-            (
-                field.name(),
-                field.field_type().to_string(),
-                field.decoder(),
-            )
-        })
+        .map(|f| (f.name(), f.field_type().to_string(), f.decoder()))
         .collect();
     assert_eq!(
         described,
@@ -69,41 +87,50 @@ fn a_serializer_lists_its_fields_with_names_types_and_decoders() {
             ),
         ]
     );
-    assert_eq!(serializers.serializer(foo).name(), "CFoo");
-    assert_eq!(serializers.serializer(foo).len(), 3);
-}
-
-#[test]
-fn a_field_listed_by_two_serializers_is_one_field_in_both() {
-    let mut message = Builder::default();
-    let shared = message.field(value("int32", "m_iShared"));
-    let own = message.field(value("bool", "m_bOwn"));
-    message.listing("CA", 0, &[shared, own]);
-    message.listing("CB", 0, &[shared]);
-    let serializers = message.build();
-    assert_eq!(field(&serializers, "CA", 0), field(&serializers, "CB", 0));
-    assert_eq!(field(&serializers, "CA", 1).name(), "m_bOwn");
-}
-
-#[test]
-fn quantized_floats_get_their_bits_range_and_flags() {
-    let mut message = Builder::default();
-    message.serializer(
-        "CFoo",
-        vec![Spec {
-            bit_count: Some(8),
-            flags: Some(2),
-            low: Some(0.0),
-            high: Some(60.0),
-            ..value("float32", "m_flQuantized")
-        }],
+    assert_eq!(
+        (s.serializer(foo).name(), s.serializer(foo).len()),
+        ("CFoo", 3)
     );
-    let serializers = message.build();
-    let Some(Decoder::Float(FloatDecoder::Quantized(quantized))) =
-        field(&serializers, "CFoo", 0).decoder()
-    else {
-        panic!("a quantized float");
-    };
+
+    // Shared field across serializers
+    let mut shared_b = Builder::default();
+    let shared = shared_b.field(value("int32", "m_iShared"));
+    let own = shared_b.field(value("bool", "m_bOwn"));
+    shared_b.listing("CA", 0, &[shared, own]);
+    shared_b.listing("CB", 0, &[shared]);
+    let s = shared_b.build();
+    assert_eq!(field(&s, "CA", 0), field(&s, "CB", 0));
+    assert_eq!(field(&s, "CA", 1).name(), "m_bOwn");
+
+    // Quantized float, named encoders, sim/anim time quirks, rune time quirk, var_serializer_sym
+    let mut q = Builder::default();
+    q.serializer(
+        "CFoo",
+        vec![
+            value("float32", "m_flQuantized")
+                .bits(8)
+                .flags(2)
+                .range(0.0, 60.0),
+            value("float32", "m_flCoord").encoder("coord"),
+            value("Vector", "m_vecNormal").encoder("normal"),
+            value("uint64", "m_ulFixed").encoder("fixed64"),
+            value("QAngle", "m_angle").bits(13),
+            value("float32", "m_flSimulationTime").bits(8),
+            value("float32", "m_flAnimTime").bits(8),
+            value("float32", "m_flRuneTime").range(-f32::MAX, f32::MAX),
+            value("float32", "m_flRuneTime").bits(8).range(0.0, 1.0),
+            value("int32", "m_iClip1").var_ser("minusone"),
+            value("float32", "m_flCustomSimTime").var_ser("simulationTimeSerializer"),
+            value("float32", "m_flRotSimTime").var_ser("funcRotatingSimulationTimeSerializer"),
+            value("float32", "m_flCustomAnimTime").var_ser("animTimeSerializer"),
+            value("int32", "m_iPlainSigned"),
+        ],
+    );
+    let s = q.build();
+    let quantized = unwrap_pat!(
+        field(&s, "CFoo", 0).decoder(),
+        Some(Decoder::Float(FloatDecoder::Quantized(qf))) => qf
+    );
     assert_eq!(
         (
             quantized.bits(),
@@ -113,310 +140,126 @@ fn quantized_floats_get_their_bits_range_and_flags() {
         ),
         (8, 0.234375, 60.0, 2)
     );
-}
-
-#[test]
-fn encoders_choose_decoders_by_name() {
-    let mut message = Builder::default();
-    message.serializer(
-        "CFoo",
-        vec![
-            Spec {
-                encoder: Some("coord"),
-                ..value("float32", "m_flCoord")
-            },
-            Spec {
-                encoder: Some("normal"),
-                ..value("Vector", "m_vecNormal")
-            },
-            Spec {
-                encoder: Some("fixed64"),
-                ..value("uint64", "m_ulFixed")
-            },
-            Spec {
-                bit_count: Some(13),
-                ..value("QAngle", "m_angle")
-            },
-        ],
-    );
-    let serializers = message.build();
-    let decoders: Vec<_> = serializers
-        .fields(id(&serializers, "CFoo"))
-        .map(Field::decoder)
-        .collect();
-    assert_eq!(
-        decoders,
-        [
-            Some(Decoder::Float(FloatDecoder::Coord)),
-            Some(Decoder::VectorNormal),
-            Some(Decoder::Fixed64),
-            Some(Decoder::QAngle(QAngleDecoder::Bits(13))),
-        ]
-    );
-}
-
-#[test]
-fn the_ranges_of_simulation_time_fields_are_ignored_because_they_are_integers() {
-    let mut message = Builder::default();
-    message.serializer(
-        "CFoo",
-        vec![
-            Spec {
-                bit_count: Some(8),
-                ..value("float32", "m_flSimulationTime")
-            },
-            Spec {
-                bit_count: Some(8),
-                ..value("float32", "m_flAnimTime")
-            },
-        ],
-    );
-    let serializers = message.build();
-    for index in 0..2 {
-        let field = field(&serializers, "CFoo", index);
-        assert_eq!(field.decoder(), Some(Decoder::VarUnsigned32));
-        assert_eq!(field.field_type().to_string(), "uint32");
+    let expected_decoders = [
+        (1, Some(Decoder::Float(FloatDecoder::Coord))),
+        (2, Some(Decoder::VectorNormal)),
+        (3, Some(Decoder::Fixed64)),
+        (4, Some(Decoder::QAngle(QAngleDecoder::Bits(13)))),
+        (5, Some(Decoder::VarUnsigned32)),
+        (6, Some(Decoder::VarUnsigned32)),
+        (7, Some(Decoder::Float(FloatDecoder::NoScale))),
+        (9, Some(Decoder::MinusOne)),
+        (10, Some(Decoder::VarUnsigned32)),
+        (11, Some(Decoder::VarUnsigned32)),
+        (12, Some(Decoder::VarUnsigned32)),
+        (13, Some(Decoder::VarSigned32)),
+    ];
+    for (idx, dec) in expected_decoders {
+        assert_eq!(field(&s, "CFoo", idx).decoder(), dec, "field {idx}");
     }
-}
-
-#[test]
-fn a_rune_time_declared_with_the_range_of_all_floats_is_read_whole() {
-    let mut message = Builder::default();
-    message.serializer(
-        "CFoo",
-        vec![
-            Spec {
-                low: Some(-f32::MAX),
-                high: Some(f32::MAX),
-                ..value("float32", "m_flRuneTime")
-            },
-            Spec {
-                bit_count: Some(8),
-                low: Some(0.0),
-                high: Some(1.0),
-                ..value("float32", "m_flRuneTime")
-            },
-        ],
-    );
-    let serializers = message.build();
-    assert_eq!(
-        field(&serializers, "CFoo", 0).decoder(),
-        Some(Decoder::Float(FloatDecoder::NoScale))
-    );
+    assert_eq!(field(&s, "CFoo", 5).field_type().to_string(), "uint32");
+    assert_eq!(field(&s, "CFoo", 6).field_type().to_string(), "uint32");
     assert!(matches!(
-        field(&serializers, "CFoo", 1).decoder(),
+        field(&s, "CFoo", 8).decoder(),
         Some(Decoder::Float(FloatDecoder::Quantized(_)))
     ));
 }
 
-// --- arrays, vectors, structs and pointers ---
+// --- arrays, vectors, structs, and pointers ---
 
 #[test]
-fn an_array_has_a_length_and_an_element_without_a_name() {
-    let mut message = Builder::default();
-    message.serializer("CFoo", vec![value("uint8[3]", "m_arr")]);
-    let serializers = message.build();
-    let array = field(&serializers, "CFoo", 0);
-    assert_eq!(array.decoder(), None);
-    let FieldKind::Array { length, element } = array.kind() else {
-        panic!("an array");
-    };
-    assert_eq!(*length, 3);
-    assert_eq!(element.kind(), &FieldKind::Value(Decoder::VarUnsigned32));
-    assert_eq!(element.field_type().to_string(), "uint8");
-    assert_eq!(element.name(), "");
-    assert_eq!(array.field_type().to_string(), "uint8[3]");
-}
-
-#[test]
-fn array_lengths_may_be_named_constants() {
-    let mut message = Builder::default();
-    message.serializer(
+fn arrays_vectors_structs_and_pointers_build_expected_kinds() {
+    let mut m = Builder::default();
+    m.serializer("CBar", vec![value("int32", "m_iKills")]);
+    m.serializer("CA", vec![value("int32", "m_iA")]);
+    m.serializer("CB", vec![value("int32", "m_iB")]);
+    m.serializer(
         "CFoo",
         vec![
+            value("uint8[3]", "m_arr"),
             value("int32[MAX_ITEM_STOCKS]", "m_stocks"),
             value("int32[MAX_ABILITY_DRAFT_ABILITIES]", "m_draft"),
-        ],
-    );
-    let serializers = message.build();
-    let lengths: Vec<_> = (0..2)
-        .map(|index| match field(&serializers, "CFoo", index).kind() {
-            FieldKind::Array { length, .. } => *length,
-            other => panic!("{other:?}"),
-        })
-        .collect();
-    assert_eq!(lengths, [8, 48]);
-}
-
-#[test]
-fn a_char_array_is_a_string() {
-    let mut message = Builder::default();
-    message.serializer("CFoo", vec![value("char[16]", "m_szName")]);
-    let serializers = message.build();
-    let name = field(&serializers, "CFoo", 0);
-    assert_eq!(name.kind(), &FieldKind::Value(Decoder::String));
-    assert_eq!(name.field_type().to_string(), "char[16]");
-}
-
-#[test]
-fn an_array_length_that_is_no_number_is_an_error() {
-    let mut message = Builder::default();
-    message.serializer("CFoo", vec![value("int32[MAX_SOMETHING]", "m_arr")]);
-    assert_eq!(
-        message.error().to_string(),
-        "field 0 (m_arr) is an array of \"MAX_SOMETHING\", which is not a number from 0 to 4096"
-    );
-}
-
-#[test]
-fn an_array_longer_than_the_limit_is_an_error() {
-    let mut message = Builder::default();
-    message.serializer("CFoo", vec![value("int32[4097]", "m_arr")]);
-    assert!(matches!(
-        message.error(),
-        SerializerError::ArrayLength { .. }
-    ));
-    let mut message = Builder::default();
-    message.serializer("CFoo", vec![value("int32[4096]", "m_arr")]);
-    assert_eq!(MAX_ARRAY_LENGTH, 4096);
-    message.build();
-}
-
-#[test]
-fn a_vector_has_its_length_as_its_value_and_elements_of_the_generic_type() {
-    let mut message = Builder::default();
-    message.serializer(
-        "CFoo",
-        vec![value("CNetworkUtlVectorBase< int32 >", "m_vec")],
-    );
-    let serializers = message.build();
-    let vector = field(&serializers, "CFoo", 0);
-    assert_eq!(vector.decoder(), Some(Decoder::VarUnsigned32));
-    let FieldKind::Vector { element } = vector.kind() else {
-        panic!("a vector");
-    };
-    assert_eq!(element.kind(), &FieldKind::Value(Decoder::VarSigned32));
-    assert_eq!(element.field_type().to_string(), "int32");
-}
-
-#[test]
-fn a_vector_of_serializers_has_struct_elements() {
-    let mut message = Builder::default();
-    message.serializer("CBar", vec![value("int32", "m_iKills")]);
-    message.serializer(
-        "CFoo",
-        vec![naming(
-            "CUtlVectorEmbeddedNetworkVar< CBar >",
-            "m_vec",
-            "CBar",
-        )],
-    );
-    let serializers = message.build();
-    let FieldKind::Vector { element } = field(&serializers, "CFoo", 0).kind() else {
-        panic!("a vector");
-    };
-    assert_eq!(element.kind(), &FieldKind::Struct(id(&serializers, "CBar")));
-}
-
-#[test]
-fn a_field_naming_a_serializer_without_a_pointer_or_vector_type_is_a_vector() {
-    // The game's data does this for fields it nests in place; the layout follows the name of
-    // the serializer, not the type.
-    let mut message = Builder::default();
-    message.serializer("CBar", vec![value("int32", "m_iKills")]);
-    message.serializer("CFoo", vec![naming("CBar", "m_bar", "CBar")]);
-    let serializers = message.build();
-    let bar = field(&serializers, "CFoo", 0);
-    assert_eq!(bar.decoder(), Some(Decoder::VarUnsigned32));
-    assert!(matches!(bar.kind(), FieldKind::Vector { .. }));
-}
-
-#[test]
-fn a_vector_of_values_without_an_element_type_is_an_error() {
-    let mut message = Builder::default();
-    message.serializer("CFoo", vec![value("CUtlVector", "m_vec")]);
-    assert_eq!(
-        message.error().to_string(),
-        "field 0 (m_vec) is a vector of type \"CUtlVector\", which names no element type"
-    );
-}
-
-#[test]
-fn a_pointer_is_a_flag_in_front_of_its_serializers_fields() {
-    let mut message = Builder::default();
-    message.serializer("CBar", vec![value("int32", "m_iKills")]);
-    message.serializer(
-        "CFoo",
-        vec![
+            value("char[16]", "m_szName"),
+            value("int32[4096]", "m_max"),
+            value("CNetworkUtlVectorBase< int32 >", "m_vec"),
+            naming("CUtlVectorEmbeddedNetworkVar< CBar >", "m_vecBar", "CBar"),
+            naming("CBar", "m_inlineBar", "CBar"),
             naming("CBar*", "m_pBar", "CBar"),
             naming("CBodyComponent", "CBodyComponent", "CBar"),
+            naming("CBase*", "m_pBase", "CA").alt("CB", 0),
         ],
     );
-    let serializers = message.build();
-    let bar = id(&serializers, "CBar");
-    for index in 0..2 {
-        let pointer = field(&serializers, "CFoo", index);
-        assert_eq!(pointer.kind(), &FieldKind::Pointer(bar));
-        assert_eq!(pointer.decoder(), Some(Decoder::Pointer));
-    }
-}
+    assert_eq!(MAX_ARRAY_LENGTH, 4096);
+    let s = m.build();
 
-#[test]
-fn a_pointer_with_alternatives_is_polymorphic() {
-    let mut message = Builder::default();
-    message.serializer("CA", vec![value("int32", "m_iA")]);
-    message.serializer("CB", vec![value("int32", "m_iB")]);
-    message.serializer(
-        "CFoo",
-        vec![Spec {
-            alternatives: vec![("CB", 0)],
-            ..naming("CBase*", "m_pBase", "CA")
-        }],
-    );
-    let serializers = message.build();
-    let pointer = field(&serializers, "CFoo", 0);
+    let array = field(&s, "CFoo", 0);
     assert_eq!(
-        pointer.kind(),
-        &FieldKind::PolymorphicPointer(vec![id(&serializers, "CA"), id(&serializers, "CB")].into())
+        (array.decoder(), array.field_type().to_string()),
+        (None, "uint8[3]".to_owned())
+    );
+    let (length, element) =
+        unwrap_pat!(array.kind(), FieldKind::Array { length, element } => (*length, element));
+    assert_eq!(length, 3);
+    assert_eq!(element.kind(), &FieldKind::Value(Decoder::VarUnsigned32));
+    assert_eq!(
+        (element.field_type().to_string(), element.name()),
+        ("uint8".to_owned(), "")
+    );
+
+    assert_eq!(
+        [1, 2].map(
+            |i| unwrap_pat!(field(&s, "CFoo", i).kind(), FieldKind::Array { length, .. } => *length)
+        ),
+        [8, 48]
+    );
+    let ch = field(&s, "CFoo", 3);
+    assert_eq!(
+        (ch.kind(), ch.field_type().to_string()),
+        (&FieldKind::Value(Decoder::String), "char[16]".to_owned())
+    );
+
+    let vec_f = field(&s, "CFoo", 5);
+    assert_eq!(vec_f.decoder(), Some(Decoder::VarUnsigned32));
+    let el = unwrap_pat!(vec_f.kind(), FieldKind::Vector { element } => element);
+    assert_eq!(
+        (el.kind(), el.field_type().to_string()),
+        (&FieldKind::Value(Decoder::VarSigned32), "int32".to_owned())
+    );
+
+    let vec_bar =
+        unwrap_pat!(field(&s, "CFoo", 6).kind(), FieldKind::Vector { element } => element);
+    assert_eq!(vec_bar.kind(), &FieldKind::Struct(id(&s, "CBar")));
+
+    let inline_bar = field(&s, "CFoo", 7);
+    assert_eq!(inline_bar.decoder(), Some(Decoder::VarUnsigned32));
+    assert!(matches!(inline_bar.kind(), FieldKind::Vector { .. }));
+
+    let bar = id(&s, "CBar");
+    for idx in [8, 9] {
+        let ptr = field(&s, "CFoo", idx);
+        assert_eq!(
+            (ptr.kind(), ptr.decoder()),
+            (&FieldKind::Pointer(bar), Some(Decoder::Pointer))
+        );
+    }
+
+    let poly = field(&s, "CFoo", 10);
+    assert_eq!(
+        poly.kind(),
+        &FieldKind::PolymorphicPointer(vec![id(&s, "CA"), id(&s, "CB")].into())
     );
     assert_eq!(
-        pointer.decoder(),
+        poly.decoder(),
         Some(Decoder::PolymorphicPointer { types: 2 })
     );
 }
 
 // --- paths and names ---
 
-/// `CRoot` has a vector of `CTeam`, an array, a pointer to `CFoo` and a polymorphic pointer.
-fn tree() -> Serializers {
-    let mut message = Builder::default();
-    message.serializer(
-        "CTeam",
-        vec![value("int32", "m_iKills"), value("int32", "m_iDeaths")],
-    );
-    message.serializer("CFoo", vec![value("int32", "m_iX")]);
-    message.serializer("CA", vec![value("int32", "m_iA")]);
-    message.serializer("CB", vec![value("bool", "m_bB"), value("bool", "m_bC")]);
-    message.serializer(
-        "CRoot",
-        vec![
-            naming("CUtlVector< CTeam >", "m_vecTeams", "CTeam"),
-            value("uint8[3]", "m_arr"),
-            naming("CFoo*", "m_pFoo", "CFoo"),
-            Spec {
-                alternatives: vec![("CB", 0)],
-                ..naming("CBase*", "m_pPoly", "CA")
-            },
-            value("int32", "m_iPlain"),
-        ],
-    );
-    message.build()
-}
-
 #[test]
-fn a_path_leads_to_the_field_and_has_a_dotted_name() {
-    let serializers = tree();
-    let root = id(&serializers, "CRoot");
+fn paths_and_names_resolve_through_arrays_vectors_and_polymorphic_pointers() {
+    let s = tree();
+    let root = id(&s, "CRoot");
     let cases: [(&[u16], &str, Option<Decoder>); 6] = [
         (&[4], "m_iPlain", Some(Decoder::VarSigned32)),
         (&[0], "m_vecTeams", Some(Decoder::VarUnsigned32)),
@@ -430,208 +273,115 @@ fn a_path_leads_to_the_field_and_has_a_dotted_name() {
         (&[2, 0], "m_pFoo.m_iX", Some(Decoder::VarSigned32)),
     ];
     for (components, name, decoder) in cases {
-        let path = path(components);
-        let field = serializers.resolve(root, &path, never).unwrap();
-        assert_eq!(field.decoder(), decoder, "{path}");
-        assert_eq!(serializers.name_of(root, &path, never).unwrap(), name);
+        let p = fp(components);
         assert_eq!(
-            serializers.path_of(root, name, never).unwrap(),
-            path,
-            "{name}"
+            s.resolve(root, &p, never).unwrap().decoder(),
+            decoder,
+            "{p}"
         );
+        assert_eq!(s.name_of(root, &p, never).unwrap(), name);
+        assert_eq!(s.path_of(root, name, never).unwrap(), p, "{name}");
     }
-}
-
-#[test]
-fn an_array_has_no_decoder_of_its_own_but_its_path_resolves() {
-    let serializers = tree();
-    let field = serializers
-        .resolve(id(&serializers, "CRoot"), &path(&[1]), never)
-        .unwrap();
-    assert_eq!(field.decoder(), None);
-}
-
-#[test]
-fn the_children_of_a_polymorphic_pointer_are_those_of_the_alternative_it_is_set_to() {
-    let serializers = tree();
-    let root = id(&serializers, "CRoot");
-    let set_to = |alternative| move |_: &FieldPath| Some(alternative);
-    let first = serializers
-        .resolve(root, &path(&[3, 0]), set_to(0))
-        .unwrap();
+    assert_eq!(s.resolve(root, &fp(&[1]), never).unwrap().decoder(), None);
     assert_eq!(
-        (first.name(), first.decoder()),
+        s.resolve(root, &fp(&[0, 2000, 0]), never).unwrap().name(),
+        "m_iKills"
+    );
+
+    // Polymorphic pointer callback & alternatives
+    let set_to = |alt| move |_: &FieldPath| Some(alt);
+    let f0 = s.resolve(root, &fp(&[3, 0]), set_to(0)).unwrap();
+    assert_eq!(
+        (f0.name(), f0.decoder()),
         ("m_iA", Some(Decoder::VarSigned32))
     );
-    let second = serializers
-        .resolve(root, &path(&[3, 1]), set_to(1))
-        .unwrap();
+    let f1 = s.resolve(root, &fp(&[3, 1]), set_to(1)).unwrap();
+    assert_eq!((f1.name(), f1.decoder()), ("m_bC", Some(Decoder::Bool)));
     assert_eq!(
-        (second.name(), second.decoder()),
-        ("m_bC", Some(Decoder::Bool))
-    );
-    assert_eq!(
-        serializers
-            .name_of(root, &path(&[3, 1]), set_to(1))
-            .unwrap(),
+        s.name_of(root, &fp(&[3, 1]), set_to(1)).unwrap(),
         "m_pPoly.m_bC"
     );
     assert_eq!(
-        serializers
-            .path_of(root, "m_pPoly.m_bB", set_to(1))
-            .unwrap(),
-        path(&[3, 0])
+        s.path_of(root, "m_pPoly.m_bB", set_to(1)).unwrap(),
+        fp(&[3, 0])
     );
-}
-
-#[test]
-fn the_pointer_callback_is_given_the_path_of_the_pointer() {
-    let serializers = tree();
-    let mut asked = Vec::new();
-    serializers
-        .resolve(
-            id(&serializers, "CRoot"),
-            &path(&[3, 0]),
-            |pointer: &FieldPath| {
-                asked.push(*pointer);
-                Some(0)
-            },
-        )
-        .unwrap();
-    assert_eq!(asked, [path(&[3])]);
-}
-
-#[test]
-fn the_polymorphic_pointer_itself_resolves_without_being_set() {
-    let serializers = tree();
-    let field = serializers
-        .resolve(id(&serializers, "CRoot"), &path(&[3]), never)
-        .unwrap();
     assert_eq!(
-        field.decoder(),
+        s.resolve(root, &fp(&[3]), never).unwrap().decoder(),
         Some(Decoder::PolymorphicPointer { types: 2 })
     );
+
+    let mut asked = Vec::new();
+    s.resolve(root, &fp(&[3, 0]), |p| {
+        asked.push(*p);
+        Some(0)
+    })
+    .unwrap();
+    assert_eq!(asked, [fp(&[3])]);
 }
 
 #[test]
-fn a_path_below_a_polymorphic_pointer_that_is_not_set_is_an_error() {
-    let serializers = tree();
+fn path_and_name_resolution_errors_report_exact_messages() {
+    let s = tree();
+    let root = id(&s, "CRoot");
     assert_eq!(
-        serializers
-            .resolve(id(&serializers, "CRoot"), &path(&[3, 0]), never)
+        s.resolve(root, &fp(&[3, 0]), never)
             .unwrap_err()
             .to_string(),
         "component 1 of the field path goes below a polymorphic pointer that is not set"
     );
-}
-
-#[test]
-fn a_polymorphic_pointer_set_to_a_missing_alternative_is_an_error() {
-    let serializers = tree();
     assert_eq!(
-        serializers
-            .resolve(
-                id(&serializers, "CRoot"),
-                &path(&[3, 0]),
-                |_: &FieldPath| Some(2)
-            )
+        s.resolve(root, &fp(&[3, 0]), |_| Some(2))
             .unwrap_err()
             .to_string(),
         "a polymorphic pointer is set to type 2, but it has 2"
     );
-}
+    for (components, expected) in [
+        (
+            &[5][..],
+            "component 0 of the field path is 5, but there are only 5 here",
+        ),
+        (
+            &[1, 3][..],
+            "component 1 of the field path is 3, but there are only 3 here",
+        ),
+        (
+            &[4, 0][..],
+            "component 1 of the field path goes below a field that has no children",
+        ),
+    ] {
+        assert_eq!(
+            s.resolve(root, &fp(components), never)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
+    for (name, expected) in [
+        ("m_pFoo.m_iY", "no field named \"m_iY\" at name segment 1"),
+        (
+            "m_vecTeams.x.m_iKills",
+            "\"x\" at name segment 1 is not an element index",
+        ),
+        (
+            "m_arr.0003",
+            "component 1 of the field path is 3, but there are only 3 here",
+        ),
+        (
+            "m_iPlain.m_iX",
+            "component 1 of the field path goes below a field that has no children",
+        ),
+    ] {
+        assert_eq!(
+            s.path_of(root, name, never).unwrap_err().to_string(),
+            expected
+        );
+    }
 
-#[test]
-fn a_component_past_the_fields_of_a_serializer_is_an_error() {
-    let serializers = tree();
-    assert_eq!(
-        serializers
-            .resolve(id(&serializers, "CRoot"), &path(&[5]), never)
-            .unwrap_err()
-            .to_string(),
-        "component 0 of the field path is 5, but there are only 5 here"
-    );
-}
-
-#[test]
-fn a_component_past_the_length_of_an_array_is_an_error() {
-    let serializers = tree();
-    assert_eq!(
-        serializers
-            .resolve(id(&serializers, "CRoot"), &path(&[1, 3]), never)
-            .unwrap_err()
-            .to_string(),
-        "component 1 of the field path is 3, but there are only 3 here"
-    );
-}
-
-#[test]
-fn any_element_of_a_vector_resolves() {
-    let serializers = tree();
-    let field = serializers
-        .resolve(id(&serializers, "CRoot"), &path(&[0, 2000, 0]), never)
-        .unwrap();
-    assert_eq!(field.name(), "m_iKills");
-}
-
-#[test]
-fn a_path_below_a_value_is_an_error() {
-    let serializers = tree();
-    assert_eq!(
-        serializers
-            .resolve(id(&serializers, "CRoot"), &path(&[4, 0]), never)
-            .unwrap_err()
-            .to_string(),
-        "component 1 of the field path goes below a field that has no children"
-    );
-}
-
-#[test]
-fn a_name_that_matches_no_field_is_an_error() {
-    let serializers = tree();
-    let root = id(&serializers, "CRoot");
-    assert_eq!(
-        serializers
-            .path_of(root, "m_pFoo.m_iY", never)
-            .unwrap_err()
-            .to_string(),
-        "no field named \"m_iY\" at name segment 1"
-    );
-    assert_eq!(
-        serializers
-            .path_of(root, "m_vecTeams.x.m_iKills", never)
-            .unwrap_err()
-            .to_string(),
-        "\"x\" at name segment 1 is not an element index"
-    );
-    assert_eq!(
-        serializers
-            .path_of(root, "m_arr.0003", never)
-            .unwrap_err()
-            .to_string(),
-        "component 1 of the field path is 3, but there are only 3 here"
-    );
-}
-
-#[test]
-fn a_name_below_a_value_is_an_error() {
-    let serializers = tree();
-    assert_eq!(
-        serializers
-            .path_of(id(&serializers, "CRoot"), "m_iPlain.m_iX", never)
-            .unwrap_err()
-            .to_string(),
-        "component 1 of the field path goes below a field that has no children"
-    );
-}
-
-#[test]
-fn a_name_deeper_than_a_path_may_be_is_an_error() {
-    // Eight nested pointers, each the only field of a serializer, then a value.
-    let mut message = Builder::default();
-    message.serializer("C7", vec![value("int32", "m_i")]);
+    // Path depth limit (7 levels)
+    let mut deep = Builder::default();
+    deep.serializer("C7", vec![value("int32", "m_i")]);
     let mut inner = "C7";
-    for (serializer, field) in [
+    for (ser, f) in [
         ("C6", "c6"),
         ("C5", "c5"),
         ("C4", "c4"),
@@ -640,448 +390,325 @@ fn a_name_deeper_than_a_path_may_be_is_an_error() {
         ("C1", "c1"),
         ("C0", "c0"),
     ] {
-        message.serializer(serializer, vec![naming("CX*", field, inner)]);
-        inner = serializer;
+        deep.serializer(ser, vec![naming("CX*", f, inner)]);
+        inner = ser;
     }
-    let serializers = message.build();
-    let root = id(&serializers, "C0");
+    let ds = deep.build();
+    let r = id(&ds, "C0");
     assert_eq!(
-        serializers
-            .path_of(root, "c0.c1.c2.c3.c4.c5.c6", never)
+        ds.path_of(r, "c0.c1.c2.c3.c4.c5.c6", never)
             .unwrap()
             .components()
             .len(),
         7
     );
     assert_eq!(
-        serializers
-            .path_of(root, "c0.c1.c2.c3.c4.c5.c6.m_i", never)
+        ds.path_of(r, "c0.c1.c2.c3.c4.c5.c6.m_i", never)
             .unwrap_err()
             .to_string(),
         "field path would get deeper than 7 levels"
     );
 }
 
-// --- malformed messages ---
+// --- versions, malformed messages, and limits ---
 
 #[test]
-fn an_empty_message_has_no_serializers() {
-    let serializers = Serializers::from_bytes(&[]).unwrap();
-    assert!(serializers.is_empty());
-    assert_eq!(serializers.find("CFoo", 0), None);
-}
+fn empty_versions_unused_fields_and_malformed_serializers() {
+    let empty = Serializers::from_bytes(&[]).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty.find("CFoo", 0), None);
 
-#[test]
-fn serializers_are_found_by_name_and_version() {
-    let mut message = Builder::default();
-    let field = message.field(value("int32", "m_i"));
-    message.listing("CFoo", 0, &[field]);
-    message.listing("CFoo", 3, &[]);
-    let serializers = message.build();
+    let mut m = Builder::default();
+    let f = m.field(value("int32", "m_i"));
+    m.listing("CFoo", 0, &[f]);
+    m.listing("CFoo", 3, &[]);
+    let s = m.build();
     assert_eq!(
-        serializers.find("CFoo", 0).map(SerializerId::index),
-        Some(0)
+        (
+            s.find("CFoo", 0).map(SerializerId::index),
+            s.find("CFoo", 3).map(SerializerId::index),
+            s.find("CFoo", 1),
+        ),
+        (Some(0), Some(1), None)
     );
-    assert_eq!(
-        serializers.find("CFoo", 3).map(SerializerId::index),
-        Some(1)
-    );
-    assert_eq!(serializers.find("CFoo", 1), None);
-    let versions: Vec<_> = serializers
-        .iter()
-        .map(|(_, serializer)| serializer.version())
-        .collect();
+    let versions: Vec<_> = s.iter().map(|(_, ser)| ser.version()).collect();
     assert_eq!(versions, [0, 3]);
-    assert!(serializers.iter().nth(1).unwrap().1.is_empty());
-}
+    assert!(s.iter().nth(1).unwrap().1.is_empty());
 
-#[test]
-fn a_truncated_message_is_a_protobuf_error() {
-    let mut message = Builder::default();
-    message.serializer("CFoo", vec![value("int32", "m_i")]);
-    let bytes = message.bytes();
-    let error = Serializers::from_bytes(&bytes[..bytes.len() - 1]).unwrap_err();
+    // Unused broken field is ignored
+    let mut unused = Builder::default();
+    unused.field(value("CUtlVector", "m_broken"));
+    unused.serializer("CFoo", vec![value("int32", "m_i")]);
+    assert_eq!(unused.build().len(), 1);
+
+    // Truncated protobuf error
+    let mut trunc = Builder::default();
+    trunc.serializer("CFoo", vec![value("int32", "m_i")]);
+    let bytes = trunc.bytes();
+    let err = Serializers::from_bytes(&bytes[..bytes.len() - 1]).unwrap_err();
     assert!(
-        error
-            .to_string()
+        err.to_string()
             .starts_with("CSVCMsg_FlattenedSerializer at byte "),
-        "{error}"
+        "{err}"
     );
+
+    // Array length overflow
+    let mut big_arr = Builder::default();
+    big_arr.serializer("CFoo", vec![value("int32[4097]", "m_arr")]);
+    assert!(matches!(
+        big_arr.error(),
+        SerializerError::ArrayLength { .. }
+    ));
+
+    // Table of exact build errors
+    let bad_builders: Vec<(Builder, &str)> = vec![
+        (
+            {
+                let mut b = Builder::default();
+                b.serializer("CFoo", vec![value("int32[MAX_SOMETHING]", "m_arr")]);
+                b
+            },
+            "field 0 (m_arr) is an array of \"MAX_SOMETHING\", which is not a number from 0 to 4096",
+        ),
+        (
+            {
+                let mut b = Builder::default();
+                b.serializer("CFoo", vec![value("CUtlVector", "m_vec")]);
+                b
+            },
+            "field 0 (m_vec) is a vector of type \"CUtlVector\", which names no element type",
+        ),
+        (
+            {
+                let mut b = Builder::default();
+                b.serializer("CFoo", vec![value("int32", "m_i")]);
+                b.fields[0] = message(&[field_varint(1, 99), field_varint(2, 1)]);
+                b
+            },
+            "field 0 has var_type_sym 99, but the message has only 3 symbols",
+        ),
+        (
+            {
+                let mut b = Builder::default();
+                b.serializer("CFoo", vec![value("int32", "m_i")]);
+                b.fields[0] = message(&[field_i32(1, -1), field_varint(2, 1)]);
+                b
+            },
+            "field 0 has var_type_sym -1, but the message has only 3 symbols",
+        ),
+        (
+            {
+                let mut b = Builder::default();
+                let f = b.field(value("int32", "m_i"));
+                b.listing("CFoo", 2, &[f, 5]);
+                b
+            },
+            "serializer CFoo/2 lists field 5 at position 1, but the message has only 1 fields",
+        ),
+        (
+            {
+                let mut b = Builder::default();
+                b.serializers.push(field_varint(1, 7));
+                b
+            },
+            "serializer 0 has serializer_name_sym 7, but the message has only 0 symbols",
+        ),
+        (
+            {
+                let mut b = Builder::default();
+                b.serializer("CFoo", vec![naming("CBar*", "m_pBar", "CBar")]);
+                b.serializer("CBar", vec![value("int32", "m_i")]);
+                b
+            },
+            "field 0 (m_pBar) uses the serializer CBar/0, which is not defined before it",
+        ),
+        (
+            {
+                let mut b = Builder::default();
+                b.serializer("CA", vec![value("int32", "m_i")]);
+                b.serializer(
+                    "CFoo",
+                    vec![naming("CBase*", "m_pBase", "CA").alt("CMissing", 4)],
+                );
+                b
+            },
+            "field 1 (m_pBase) uses the serializer CMissing/4, which is not defined before it",
+        ),
+        (
+            {
+                let mut b = Builder::default();
+                b.listing("CFoo", 1, &[]);
+                b.listing("CBar", 1, &[]);
+                b.listing("CFoo", 1, &[]);
+                b
+            },
+            "serializers 0 and 2 are both CFoo/1",
+        ),
+        (
+            {
+                let mut b = Builder::default();
+                b.serializer("CFoo", vec![value("int\n32", "m_i")]);
+                b
+            },
+            "field 0 (m_i): type name \"int\\n32\" contains a line break",
+        ),
+        (
+            {
+                let mut b = Builder::default();
+                b.serializer("CFoo", vec![value("QAngle", "m_angle").bits(-3)]);
+                b
+            },
+            "field 0 (m_angle): an angle cannot have -3 bits, only 0 to 32",
+        ),
+    ];
+    for (b, expected) in bad_builders {
+        assert_eq!(b.error().to_string(), expected);
+    }
 }
 
 #[test]
-fn a_symbol_index_past_the_symbols_is_an_error() {
-    let mut builder = Builder::default();
-    builder.serializer("CFoo", vec![value("int32", "m_i")]);
-    // Field 0's type symbol, rewritten to symbol 99.
-    builder.fields[0] = message(&[field_varint(1, 99), field_varint(2, 1)]);
-    assert_eq!(
-        builder.error().to_string(),
-        "field 0 has var_type_sym 99, but the message has only 3 symbols"
-    );
-}
-
-#[test]
-fn a_negative_symbol_index_is_an_error() {
-    let mut builder = Builder::default();
-    builder.serializer("CFoo", vec![value("int32", "m_i")]);
-    builder.fields[0] = message(&[field_varint(1, (-1i64) as u64), field_varint(2, 1)]);
-    assert_eq!(
-        builder.error().to_string(),
-        "field 0 has var_type_sym -1, but the message has only 3 symbols"
-    );
-}
-
-#[test]
-fn a_serializer_naming_a_field_the_message_does_not_have_is_an_error() {
-    let mut builder = Builder::default();
-    let field = builder.field(value("int32", "m_i"));
-    builder.listing("CFoo", 2, &[field, 5]);
-    assert_eq!(
-        builder.error().to_string(),
-        "serializer CFoo/2 lists field 5 at position 1, but the message has only 1 fields"
-    );
-}
-
-#[test]
-fn a_serializer_with_a_symbol_past_the_symbols_is_an_error() {
-    let mut builder = Builder::default();
-    builder.serializers.push(message(&[field_varint(1, 7)]));
-    assert_eq!(
-        builder.error().to_string(),
-        "serializer 0 has serializer_name_sym 7, but the message has only 0 symbols"
-    );
-}
-
-#[test]
-fn a_field_using_a_serializer_defined_later_is_an_error() {
-    let mut message = Builder::default();
-    message.serializer("CFoo", vec![naming("CBar*", "m_pBar", "CBar")]);
-    message.serializer("CBar", vec![value("int32", "m_i")]);
-    assert_eq!(
-        message.error().to_string(),
-        "field 0 (m_pBar) uses the serializer CBar/0, which is not defined before it"
-    );
-}
-
-#[test]
-fn a_polymorphic_alternative_that_is_not_defined_is_an_error() {
-    let mut message = Builder::default();
-    message.serializer("CA", vec![value("int32", "m_i")]);
-    message.serializer(
-        "CFoo",
-        vec![Spec {
-            alternatives: vec![("CMissing", 4)],
-            ..naming("CBase*", "m_pBase", "CA")
-        }],
-    );
-    assert_eq!(
-        message.error().to_string(),
-        "field 1 (m_pBase) uses the serializer CMissing/4, which is not defined before it"
-    );
-}
-
-#[test]
-fn two_serializers_of_one_name_and_version_are_an_error() {
-    let mut message = Builder::default();
-    message.listing("CFoo", 1, &[]);
-    message.listing("CBar", 1, &[]);
-    message.listing("CFoo", 1, &[]);
-    assert_eq!(
-        message.error().to_string(),
-        "serializers 0 and 2 are both CFoo/1"
-    );
-}
-
-#[test]
-fn a_type_with_a_line_break_is_an_error() {
-    let mut message = Builder::default();
-    message.serializer("CFoo", vec![value("int\n32", "m_i")]);
-    assert_eq!(
-        message.error().to_string(),
-        "field 0 (m_i): type name \"int\\n32\" contains a line break"
-    );
-}
-
-#[test]
-fn a_decoder_that_cannot_be_made_names_the_field() {
-    let mut message = Builder::default();
-    message.serializer(
-        "CFoo",
-        vec![Spec {
-            bit_count: Some(-3),
-            ..value("QAngle", "m_angle")
-        }],
-    );
-    assert_eq!(
-        message.error().to_string(),
-        "field 0 (m_angle): an angle cannot have -3 bits, only 0 to 32"
-    );
-}
-
-#[test]
-fn a_field_that_no_serializer_lists_is_never_made() {
-    let mut message = Builder::default();
-    message.field(value("CUtlVector", "m_broken"));
-    message.serializer("CFoo", vec![value("int32", "m_i")]);
-    assert_eq!(message.build().len(), 1);
-}
-
-#[test]
-fn the_limits_bound_symbols_fields_serializers_and_listings() {
-    let mut message = Builder::default();
-    let a = message.field(value("int32", "m_a"));
-    let b = message.field(value("int32", "m_b"));
-    message.listing("CFoo", 0, &[a, b]);
-    message.listing("CBar", 0, &[a, b]);
-    let bytes = message.bytes();
+fn limits_bound_symbols_fields_serializers_listings_and_alternatives() {
+    let mut m = Builder::default();
+    let a = m.field(value("int32", "m_a"));
+    let b = m.field(value("int32", "m_b"));
+    m.listing("CFoo", 0, &[a, b]);
+    m.listing("CBar", 0, &[a, b]);
+    let bytes = m.bytes();
     let decoded = FlattenedSerializer::decode(&bytes).unwrap();
-    let check = |limits: Limits| {
-        Serializers::with_limits(&decoded, &limits)
-            .expect_err("a limit is exceeded")
-            .to_string()
-    };
-    assert_eq!(
-        check(Limits {
-            max_symbols: 3,
-            ..Limits::DEFAULT
-        }),
-        "4 symbols, more than the limit of 3"
-    );
-    assert_eq!(
-        check(Limits {
-            max_serializer_fields: 1,
-            ..Limits::DEFAULT
-        }),
-        "2 fields, more than the limit of 1"
-    );
-    assert_eq!(
-        check(Limits {
-            max_serializers: 1,
-            ..Limits::DEFAULT
-        }),
-        "2 serializers, more than the limit of 1"
-    );
-    assert_eq!(
-        check(Limits {
-            max_field_listings: 3,
-            ..Limits::DEFAULT
-        }),
-        "4 field listings, more than the limit of 3"
-    );
-    assert_eq!(
-        check(Limits {
-            max_symbol_bytes: 3,
-            ..Limits::DEFAULT
-        }),
-        "symbol 0 is 5 bytes, above the 3 limit"
-    );
-}
+    for (limits, expected) in [
+        (
+            Limits {
+                max_symbols: 3,
+                ..Limits::DEFAULT
+            },
+            "4 symbols, more than the limit of 3",
+        ),
+        (
+            Limits {
+                max_serializer_fields: 1,
+                ..Limits::DEFAULT
+            },
+            "2 fields, more than the limit of 1",
+        ),
+        (
+            Limits {
+                max_serializers: 1,
+                ..Limits::DEFAULT
+            },
+            "2 serializers, more than the limit of 1",
+        ),
+        (
+            Limits {
+                max_field_listings: 3,
+                ..Limits::DEFAULT
+            },
+            "4 field listings, more than the limit of 3",
+        ),
+        (
+            Limits {
+                max_symbol_bytes: 3,
+                ..Limits::DEFAULT
+            },
+            "symbol 0 is 5 bytes, above the 3 limit",
+        ),
+    ] {
+        assert_eq!(
+            Serializers::with_limits(&decoded, &limits)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
 
-#[test]
-fn the_limit_on_alternatives_bounds_a_polymorphic_pointer() {
-    let mut message = Builder::default();
-    message.serializer("CA", vec![]);
-    message.serializer(
+    let mut poly = Builder::default();
+    poly.serializer("CA", vec![]);
+    poly.serializer(
         "CFoo",
-        vec![Spec {
-            alternatives: vec![("CA", 0), ("CA", 0)],
-            ..naming("CBase*", "m_pBase", "CA")
-        }],
+        vec![naming("CBase*", "m_pBase", "CA").alt("CA", 0).alt("CA", 0)],
     );
-    let bytes = message.bytes();
-    let decoded = FlattenedSerializer::decode(&bytes).unwrap();
+    let pbytes = poly.bytes();
+    let pdec = FlattenedSerializer::decode(&pbytes).unwrap();
     let limits = Limits {
         max_polymorphic_types: 2,
         ..Limits::DEFAULT
     };
     assert_eq!(
-        Serializers::with_limits(&decoded, &limits)
+        Serializers::with_limits(&pdec, &limits)
             .unwrap_err()
             .to_string(),
         "3 polymorphic types of a field, more than the limit of 2"
     );
 }
 
-// --- classes ---
-
-fn class_info(classes: &[(i32, &str)]) -> Vec<u8> {
-    let entries: Vec<Vec<u8>> = classes
-        .iter()
-        .map(|&(id, name)| {
-            field_bytes(
-                1,
-                &message(&[
-                    field_varint(1, id as i64 as u64),
-                    field_bytes(2, name.as_bytes()),
-                ]),
-            )
-        })
-        .collect();
-    message(&entries)
-}
-
-fn classes_of(
-    serializers: &Serializers,
-    classes: &[(i32, &str)],
-    max_classes: i32,
-) -> Result<Classes, SerializerError> {
-    let bytes = class_info(classes);
-    Classes::new(
-        serializers,
-        &ClassInfo::decode(&bytes).unwrap(),
-        max_classes,
-    )
-}
-
-fn two_serializers() -> Serializers {
-    let mut message = Builder::default();
-    message.serializer("CFoo", vec![value("int32", "m_i")]);
-    message.serializer("CBar", vec![]);
-    message.build()
-}
+// --- classes & FlattenedSerializer extras ---
 
 #[test]
-fn classes_map_ids_to_the_serializers_of_their_names() {
-    let serializers = two_serializers();
-    let classes = classes_of(&serializers, &[(7, "CBar"), (2, "CFoo")], 8).unwrap();
-    let class = classes.get(7).unwrap();
-    assert_eq!((class.id(), class.name()), (7, "CBar"));
-    assert_eq!(class.serializer(), id(&serializers, "CBar"));
+fn classes_map_ids_bits_and_report_errors() {
+    let s = two_serializers();
+    let classes = try_classes_for(&s, &[(7, "CBar"), (2, "CFoo")], 8).unwrap();
+    let c = classes.get(7).unwrap();
+    assert_eq!(
+        (c.id(), c.name(), c.serializer()),
+        (7, "CBar", id(&s, "CBar"))
+    );
     assert_eq!(classes.get(2).unwrap().name(), "CFoo");
     assert!(classes.get(3).is_none() && classes.get(8).is_none());
     assert_eq!(classes.len(), 2);
-    let ids: Vec<u32> = classes.iter().map(|class| class.id()).collect();
-    assert_eq!(ids, [2, 7]);
-}
+    assert_eq!(classes.iter().map(|c| c.id()).collect::<Vec<_>>(), [2, 7]);
 
-#[test]
-fn a_class_id_takes_the_bits_of_the_class_count() {
-    let serializers = two_serializers();
-    let bits = |max_classes| {
-        classes_of(&serializers, &[], max_classes)
-            .unwrap()
-            .id_bits()
-    };
     assert_eq!(
-        [
-            bits(1),
-            bits(2),
-            bits(3),
-            bits(3229),
-            bits(2047),
-            bits(2048)
-        ],
+        [1, 2, 3, 3229, 2047, 2048].map(|n| try_classes_for(&s, &[], n).unwrap().id_bits()),
         [1, 2, 2, 12, 11, 12]
     );
-}
 
-#[test]
-fn a_class_count_that_is_not_positive_is_an_error() {
-    let serializers = two_serializers();
-    assert_eq!(
-        classes_of(&serializers, &[], 0).unwrap_err().to_string(),
-        "the server states 0 classes, which is not a positive number"
-    );
-}
-
-#[test]
-fn a_class_without_a_serializer_is_an_error() {
-    let serializers = two_serializers();
-    assert_eq!(
-        classes_of(&serializers, &[(4, "CBaz")], 8)
-            .unwrap_err()
-            .to_string(),
-        "class 4 \"CBaz\" has no serializer CBaz/0"
-    );
-}
-
-#[test]
-fn a_negative_or_oversized_class_id_is_an_error() {
-    let serializers = two_serializers();
-    assert_eq!(
-        classes_of(&serializers, &[(-1, "CFoo")], 8)
-            .unwrap_err()
-            .to_string(),
-        "class \"CFoo\" has the id -1, but ids are 0 to 65535"
-    );
-    assert_eq!(
-        classes_of(&serializers, &[(65536, "CFoo")], 8)
-            .unwrap_err()
-            .to_string(),
-        "class \"CFoo\" has the id 65536, but ids are 0 to 65535"
-    );
-}
-
-#[test]
-fn two_classes_with_one_id_are_an_error() {
-    let serializers = two_serializers();
-    assert_eq!(
-        classes_of(&serializers, &[(1, "CFoo"), (1, "CBar")], 8)
-            .unwrap_err()
-            .to_string(),
-        "classes \"CFoo\" and \"CBar\" both have the id 1"
-    );
-}
-
-#[test]
-fn var_serializer_sym_selects_minusone_and_tick_serializers() {
-    let mut message = Builder::default();
-    message.serializer(
-        "CWeapon",
-        vec![
-            Spec {
-                var_serializer: Some("minusone"),
-                ..value("int32", "m_iClip1")
-            },
-            Spec {
-                var_serializer: Some("simulationTimeSerializer"),
-                ..value("float32", "m_flCustomSimTime")
-            },
-            Spec {
-                var_serializer: Some("funcRotatingSimulationTimeSerializer"),
-                ..value("float32", "m_flRotSimTime")
-            },
-            Spec {
-                var_serializer: Some("animTimeSerializer"),
-                ..value("float32", "m_flCustomAnimTime")
-            },
-            value("int32", "m_iPlainSigned"),
-        ],
-    );
-    let serializers = message.build();
-    assert_eq!(
-        field(&serializers, "CWeapon", 0).decoder(),
-        Some(Decoder::MinusOne)
-    );
-    assert_eq!(
-        field(&serializers, "CWeapon", 1).decoder(),
-        Some(Decoder::VarUnsigned32)
-    );
-    assert_eq!(
-        field(&serializers, "CWeapon", 2).decoder(),
-        Some(Decoder::VarUnsigned32)
-    );
-    assert_eq!(
-        field(&serializers, "CWeapon", 3).decoder(),
-        Some(Decoder::VarUnsigned32)
-    );
-    assert_eq!(
-        field(&serializers, "CWeapon", 4).decoder(),
-        Some(Decoder::VarSigned32)
-    );
+    type ClassErr<'a> = (&'a [(i32, &'a str)], i32, &'a str);
+    let err_cases: &[ClassErr<'_>] = &[
+        (
+            &[],
+            0,
+            "the server states 0 classes, which is not a positive number",
+        ),
+        (
+            &[(4, "CBaz")],
+            8,
+            "class 4 \"CBaz\" has no serializer CBaz/0",
+        ),
+        (
+            &[(-1, "CFoo")],
+            8,
+            "class \"CFoo\" has the id -1, but ids are 0 to 65535",
+        ),
+        (
+            &[(65536, "CFoo")],
+            8,
+            "class \"CFoo\" has the id 65536, but ids are 0 to 65535",
+        ),
+        (
+            &[(1, "CFoo"), (1, "CBar")],
+            8,
+            "classes \"CFoo\" and \"CBar\" both have the id 1",
+        ),
+    ];
+    for &(entries, max_classes, expected) in err_cases {
+        assert_eq!(
+            try_classes_for(&s, entries, max_classes)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
 }
 
 #[test]
 fn flattened_serializer_decodes_coord_size_params_and_enum_info() {
-    let coord_params = message(&[
-        field_varint(1, 14),
-        field_varint(2, 5),
-        field_varint(3, 11),
-        field_varint(4, 3),
-        field_varint(5, 11),
-        field_varint(6, 20),
-    ]);
+    let coord_params = message(&varints(&[
+        (1, 14),
+        (2, 5),
+        (3, 11),
+        (4, 3),
+        (5, 11),
+        (6, 20),
+    ]));
     let field_entry = message(&[
         field_varint(1, 0),
         field_varint(2, 1),
@@ -1099,16 +726,17 @@ fn flattened_serializer_decodes_coord_size_params_and_enum_info() {
     ]);
     let fs = FlattenedSerializer::decode(&raw).unwrap();
     let params = fs.coord_size_params().unwrap().unwrap();
-    assert_eq!(params.coord_integer_bits, Some(14));
-    assert_eq!(params.coord_fractional_bits, Some(5));
-    assert_eq!(params.coord_integer_bits_mp, Some(11));
-    assert_eq!(params.coord_fractional_bits_mp, Some(3));
-    assert_eq!(params.normal_fractional_bits, Some(11));
-    assert_eq!(params.angle_bits, Some(20));
-
+    fields!(
+        params,
+        coord_integer_bits = 14,
+        coord_fractional_bits = 5,
+        coord_integer_bits_mp = 11,
+        coord_fractional_bits_mp = 3,
+        normal_fractional_bits = 11,
+        angle_bits = 20
+    );
     let entry = fs.fields().next().unwrap().unwrap();
-    assert_eq!(entry.send_node_sym, Some(2));
-    assert_eq!(entry.var_serializer_sym, Some(3));
+    fields!(entry, send_node_sym = 2, var_serializer_sym = 3);
     assert_eq!(
         entry.var_enum_info().unwrap().unwrap().is_signed_enum,
         Some(true)

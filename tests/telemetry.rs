@@ -7,30 +7,17 @@ use dotadem::Message;
 use dotadem::kinds::{base_user_messages as base, dota_user_messages as dota, unit_orders};
 use dotadem::message::demo::FileHeader;
 use dotadem::message::dota::{
-    AbilityPingType, ChatEventType, LinearProjectile, OverheadAlert, PingSource,
-    TrackingProjectile, UnitAnimation, UnitOrder,
+    AbilityPing, AbilityPingType, ChatEventType, LinearProjectile, LocationPing, OverheadAlert,
+    PingSource, ProjectileParticleCpData, TrackingProjectile, UnitAnimation, UnitOrder,
 };
 use dotadem::message::particles::{ParticleManager, ParticleMessageType};
 
 fn float(tag: u32) -> Vec<u8> {
-    field_fixed32(tag, 1.25f32.to_bits())
-}
-
-fn fixed64(tag: u32, value: u64) -> Vec<u8> {
-    let mut bytes = varint(u64::from(tag) << 3 | 1);
-    bytes.extend(value.to_le_bytes());
-    bytes
+    field_f32(tag, 1.25)
 }
 
 fn vector(tag: u32) -> Vec<u8> {
     field_bytes(tag, &float(1))
-}
-
-fn varints(fields: &[(u32, u64)]) -> Vec<Vec<u8>> {
-    fields
-        .iter()
-        .map(|&(tag, value)| field_varint(tag, value))
-        .collect()
 }
 
 fn with_unknown(mut fields: Vec<Vec<u8>>) -> Vec<u8> {
@@ -45,17 +32,11 @@ fn checked_message(kind: u32, bytes: &[u8]) -> Message<'_> {
     Message::decode(kind, bytes).unwrap()
 }
 
-macro_rules! fields {
-    ($record:ident, $($field:ident = $value:expr),+ $(,)?) => {
-        $(assert_eq!($record.$field, Some($value), stringify!($field));)+
-    };
-}
-
 #[test]
-fn location_ping_reads_coordinates_source_and_waypoint_path() {
+fn location_ping_and_map_line_read_nested_coordinates_and_waypoint_path() {
     let path = with_unknown(vec![
         field_varint(1, 123),
-        field_varint(2, u64::MAX),
+        field_i32(2, -1),
         field_bytes(3, &[0, 0xff, 2]),
     ]);
     let mut ping = varints(&[
@@ -71,11 +52,12 @@ fn location_ping_reads_coordinates_source_and_waypoint_path() {
         field_varint(1, 4),
         field_bytes(2, &with_unknown(ping)),
     ]);
-    let Message::LocationPing(message) = checked_message(dota::LOCATION_PING, &bytes) else {
-        panic!("expected a location ping");
-    };
-    fields!(message, player_id = 4);
-    let ping = message.location_ping().unwrap().unwrap();
+    let msg = unwrap_pat!(
+        checked_message(dota::LOCATION_PING, &bytes),
+        Message::LocationPing(m) => m
+    );
+    fields!(msg, player_id = 4);
+    let ping = msg.location_ping().unwrap().unwrap();
     fields!(
         ping,
         x = -20,
@@ -92,49 +74,54 @@ fn location_ping_reads_coordinates_source_and_waypoint_path() {
         y = -1,
         grid_nav_directions = &[0, 0xff, 2][..]
     );
-}
 
-#[test]
-fn map_line_reads_coordinates_and_initial_flag() {
     let line = with_unknown(varints(&[(1, 100), (2, u64::MAX - 1), (3, 0)]));
     let bytes = with_unknown(vec![field_varint(1, 5), field_bytes(2, &line)]);
-    let Message::MapLine(message) = checked_message(dota::MAP_LINE, &bytes) else {
-        panic!("expected a map line");
-    };
-    fields!(message, player_id = 5);
-    let line = message.mapline().unwrap().unwrap();
-    fields!(line, x = 100, y = -2, initial = false);
+    let msg = unwrap_pat!(
+        checked_message(dota::MAP_LINE, &bytes),
+        Message::MapLine(m) => m
+    );
+    fields!(msg, player_id = 5);
+    fields!(
+        msg.mapline().unwrap().unwrap(),
+        x = 100,
+        y = -2,
+        initial = false
+    );
 }
 
 #[test]
-fn spectator_player_click_reads_entity_order_and_target() {
-    let bytes = with_unknown(varints(&[(1, u64::MAX), (2, 4), (3, 32)]));
-    let Message::SpectatorPlayerClick(click) =
-        checked_message(dota::SPECTATOR_PLAYER_CLICK, &bytes)
-    else {
-        panic!("expected a spectator player click");
-    };
+fn alerts_clicks_chat_wheel_ability_ping_and_neutral_items_read_all_fields() {
+    let click = unwrap_pat!(
+        checked_message(
+            dota::SPECTATOR_PLAYER_CLICK,
+            &with_unknown(varints(&[(1, u64::MAX), (2, 4), (3, 32)])),
+        ),
+        Message::SpectatorPlayerClick(m) => m
+    );
     fields!(click, entindex = -1, order_type = 4, target_index = 32);
-}
 
-#[test]
-fn item_alert_reads_coordinates_and_item() {
     let alert = with_unknown(varints(&[(1, 31), (2, 40), (3, 1289)]));
-    let bytes = with_unknown(vec![field_varint(1, u64::MAX), field_bytes(2, &alert)]);
-    let Message::ItemAlert(message) = checked_message(dota::ITEM_ALERT, &bytes) else {
-        panic!("expected an item alert");
-    };
-    fields!(message, player_id = -1);
-    let alert = message.item_alert().unwrap().unwrap();
-    fields!(alert, x = 31, y = 40, item_ability_id = 1289);
-}
+    let item_bytes = with_unknown(vec![field_i32(1, -1), field_bytes(2, &alert)]);
+    let item_alert = unwrap_pat!(
+        checked_message(dota::ITEM_ALERT, &item_bytes),
+        Message::ItemAlert(m) => m
+    );
+    fields!(item_alert, player_id = -1);
+    fields!(
+        item_alert.item_alert().unwrap().unwrap(),
+        x = 31,
+        y = 40,
+        item_ability_id = 1289
+    );
 
-#[test]
-fn chat_wheel_reads_message_player_account_hero_and_emoticon() {
-    let bytes = with_unknown(varints(&[(1, 400), (2, 8), (3, 678_901), (4, 89), (5, 9)]));
-    let Message::ChatWheel(chat) = checked_message(dota::CHAT_WHEEL, &bytes) else {
-        panic!("expected a chat wheel message");
-    };
+    let chat = unwrap_pat!(
+        checked_message(
+            dota::CHAT_WHEEL,
+            &with_unknown(varints(&[(1, 400), (2, 8), (3, 678_901), (4, 89), (5, 9)])),
+        ),
+        Message::ChatWheel(m) => m
+    );
     fields!(
         chat,
         chat_message_id = 400,
@@ -143,10 +130,7 @@ fn chat_wheel_reads_message_player_account_hero_and_emoticon() {
         param_hero_id = 89,
         emoticon_id = 9
     );
-}
 
-#[test]
-fn ability_ping_reads_cooldown_charges_and_owner() {
     let mut ping = varints(&[
         (1, 3),
         (2, 5123),
@@ -163,12 +147,12 @@ fn ability_ping_reads_cooldown_charges_and_owner() {
         (14, 136),
     ]);
     ping.push(float(13));
-    let bytes = with_unknown(ping);
-    let Message::AbilityPing(ping) = checked_message(dota::ABILITY_PING, &bytes) else {
-        panic!("expected an ability ping");
-    };
+    let ap = unwrap_pat!(
+        checked_message(dota::ABILITY_PING, &with_unknown(ping)),
+        Message::AbilityPing(m) => m
+    );
     fields!(
-        ping,
+        ap,
         player_id = 3,
         ability_id = 5123,
         ping_type = AbilityPingType::COOLDOWN,
@@ -183,77 +167,63 @@ fn ability_ping_reads_cooldown_charges_and_owner() {
         reclaim_time = 1.25,
         owner_entity = 136
     );
-}
 
-#[test]
-fn purchase_alert_reads_item_player_gold_and_suggestion() {
-    let bytes = with_unknown(varints(&[(1, 164), (2, 2), (3, 450), (4, 1)]));
-    let Message::WillPurchaseAlert(alert) = checked_message(dota::WILL_PURCHASE_ALERT, &bytes)
-    else {
-        panic!("expected a purchase alert");
-    };
+    let purchase = unwrap_pat!(
+        checked_message(
+            dota::WILL_PURCHASE_ALERT,
+            &with_unknown(varints(&[(1, 164), (2, 2), (3, 450), (4, 1)])),
+        ),
+        Message::WillPurchaseAlert(m) => m
+    );
     fields!(
-        alert,
+        purchase,
         item_ability_id = 164,
         player_id = 2,
         gold_remaining = 450,
         suggestion_player_id = 1
     );
-}
 
-#[test]
-fn buyback_alert_reads_player() {
-    let bytes = with_unknown(vec![field_varint(1, 3)]);
-    let Message::BuyBackStateAlert(alert) = checked_message(dota::BUY_BACK_STATE_ALERT, &bytes)
-    else {
-        panic!("expected a buyback alert");
-    };
-    fields!(alert, player_id = 3);
-}
+    let buyback = unwrap_pat!(
+        checked_message(dota::BUY_BACK_STATE_ALERT, &with_unknown(vec![field_varint(1, 3)])),
+        Message::BuyBackStateAlert(m) => m
+    );
+    fields!(buyback, player_id = 3);
 
-#[test]
-fn glyph_alert_reads_player_and_negative_flag() {
-    let bytes = with_unknown(varints(&[(1, 4), (2, 0)]));
-    let Message::GlyphAlert(alert) = checked_message(dota::GLYPH_ALERT, &bytes) else {
-        panic!("expected a glyph alert");
-    };
-    fields!(alert, player_id = 4, negative = false);
-}
+    let glyph = unwrap_pat!(
+        checked_message(dota::GLYPH_ALERT, &with_unknown(varints(&[(1, 4), (2, 0)]))),
+        Message::GlyphAlert(m) => m
+    );
+    fields!(glyph, player_id = 4, negative = false);
 
-#[test]
-fn item_sold_reads_item() {
-    let bytes = with_unknown(vec![field_varint(1, 84)]);
-    let Message::ItemSold(sale) = checked_message(dota::ITEM_SOLD, &bytes) else {
-        panic!("expected an item sale");
-    };
+    let sale = unwrap_pat!(
+        checked_message(dota::ITEM_SOLD, &with_unknown(vec![field_varint(1, 84)])),
+        Message::ItemSold(m) => m
+    );
     fields!(sale, item_ability_id = 84);
-}
 
-#[test]
-fn radar_alert_reads_player_and_negative_flag() {
-    let bytes = with_unknown(varints(&[(1, 5), (2, 1)]));
-    let Message::RadarAlert(alert) = checked_message(dota::RADAR_ALERT, &bytes) else {
-        panic!("expected a radar alert");
-    };
-    fields!(alert, player_id = 5, negative = true);
-}
+    let radar = unwrap_pat!(
+        checked_message(dota::RADAR_ALERT, &with_unknown(varints(&[(1, 5), (2, 1)]))),
+        Message::RadarAlert(m) => m
+    );
+    fields!(radar, player_id = 5, negative = true);
 
-#[test]
-fn found_neutral_item_reads_tier_count_and_enhancement() {
-    let bytes = with_unknown(varints(&[
-        (1, 6),
-        (2, 1134),
-        (3, 4),
-        (4, 3),
-        (5, 1151),
-        (6, 2),
-        (7, 1),
-    ]));
-    let Message::FoundNeutralItem(item) = checked_message(dota::FOUND_NEUTRAL_ITEM, &bytes) else {
-        panic!("expected a found neutral item");
-    };
+    let neutral = unwrap_pat!(
+        checked_message(
+            dota::FOUND_NEUTRAL_ITEM,
+            &with_unknown(varints(&[
+                (1, 6),
+                (2, 1134),
+                (3, 4),
+                (4, 3),
+                (5, 1151),
+                (6, 2),
+                (7, 1),
+            ])),
+        ),
+        Message::FoundNeutralItem(m) => m
+    );
     fields!(
-        item,
+        neutral,
         player_id = 6,
         item_ability_id = 1134,
         item_tier = 4,
@@ -265,16 +235,17 @@ fn found_neutral_item_reads_tier_count_and_enhancement() {
 }
 
 #[test]
-fn chat_message_borrows_utf8_text_and_reads_sender_and_channel() {
+fn chat_message_borrows_utf8_text_and_rejects_malformed_wire() {
     let text_value = "Добрая игра";
     let bytes = with_unknown(vec![
         field_varint(1, 7),
         field_varint(2, 2),
         text(3, text_value),
     ]);
-    let Message::ChatMessage(chat) = checked_message(dota::CHAT_MESSAGE, &bytes) else {
-        panic!("expected a chat message");
-    };
+    let chat = unwrap_pat!(
+        checked_message(dota::CHAT_MESSAGE, &bytes),
+        Message::ChatMessage(m) => m
+    );
     fields!(
         chat,
         source_player_id = 7,
@@ -282,41 +253,43 @@ fn chat_message_borrows_utf8_text_and_reads_sender_and_channel() {
         message_text = text_value
     );
     assert_eq!(chat.message_text.unwrap().as_ptr(), bytes[6..].as_ptr());
-}
 
-#[test]
-fn pings_preserve_absent_fields_and_unrecognized_enum_values() {
-    use dotadem::message::dota::{AbilityPing, LocationPing};
-
-    let ping = LocationPing::decode(&[]).unwrap();
-    assert_eq!(ping.player_id, None);
-    assert_eq!(ping.location_ping().unwrap(), None);
-
-    let bytes = field_bytes(2, &field_varint(6, 128));
-    let ping = LocationPing::decode(&bytes)
+    // Absent fields & unrecognized enum values on pings
+    let empty = LocationPing::decode(&[]).unwrap();
+    assert_eq!(
+        (empty.player_id, empty.location_ping().unwrap()),
+        (None, None)
+    );
+    let unknown_ping = field_bytes(2, &field_varint(6, 128));
+    let ping = LocationPing::decode(&unknown_ping)
         .unwrap()
         .location_ping()
         .unwrap()
         .unwrap();
     fields!(ping, ping_source = PingSource(128));
-    assert_eq!(ping.ping_type, None);
-    assert_eq!(ping.waypoint_path().unwrap(), None);
-
-    let ping = AbilityPing::decode(&field_varint(3, 128)).unwrap();
-    fields!(ping, ping_type = AbilityPingType(128));
-    assert_eq!(AbilityPing::decode(&[]).unwrap().ping_type, None);
-}
-
-#[test]
-fn malformed_nested_ping_is_rejected_when_read() {
-    let bytes = field_bytes(2, &field_bytes(7, &[0x08]));
-    let Message::LocationPing(message) = Message::decode(dota::LOCATION_PING, &bytes).unwrap()
-    else {
-        panic!("expected a location ping");
-    };
-    let ping = message.location_ping().unwrap().unwrap();
     assert_eq!(
-        ping.waypoint_path().unwrap_err().to_string(),
+        (ping.ping_type, ping.waypoint_path().unwrap()),
+        (None, None)
+    );
+    fields!(
+        AbilityPing::decode(&field_varint(3, 128)).unwrap(),
+        ping_type = AbilityPingType(128)
+    );
+    assert_eq!(AbilityPing::decode(&[]).unwrap().ping_type, None);
+
+    // Malformed nested ping & wire errors
+    let bad_nested = field_bytes(2, &field_bytes(7, &[0x08]));
+    let lp = unwrap_pat!(
+        Message::decode(dota::LOCATION_PING, &bad_nested).unwrap(),
+        Message::LocationPing(m) => m
+    );
+    assert_eq!(
+        lp.location_ping()
+            .unwrap()
+            .unwrap()
+            .waypoint_path()
+            .unwrap_err()
+            .to_string(),
         "CDOTAMsg_PingWaypointPath at byte 0: varint field needs 1 bytes but only 0 are left"
     );
     assert_eq!(
@@ -325,21 +298,17 @@ fn malformed_nested_ping_is_rejected_when_read() {
             .to_string(),
         "CDOTAUserMsg_LocationPing at byte 0: length-delimited field needs 2 bytes but only 1 are left"
     );
-}
-
-#[test]
-fn malformed_chat_text_and_truncated_unknown_fields_are_rejected() {
     assert_eq!(
         Message::decode(dota::CHAT_MESSAGE, &field_bytes(3, &[0xff]))
             .unwrap_err()
             .to_string(),
         "CDOTAUserMsg_ChatMessage at byte 0: field 3 is not valid UTF-8: valid up to byte 0"
     );
-    let mut bytes = field_varint(1, 7);
-    bytes.extend(varint(900 << 3 | 2));
-    bytes.extend([3, 0xff]);
+    let mut trunc_unknown = field_varint(1, 7);
+    trunc_unknown.extend(varint(900 << 3 | 2));
+    trunc_unknown.extend([3, 0xff]);
     assert_eq!(
-        Message::decode(dota::CHAT_MESSAGE, &bytes)
+        Message::decode(dota::CHAT_MESSAGE, &trunc_unknown)
             .unwrap_err()
             .to_string(),
         "CDOTAUserMsg_ChatMessage at byte 2: length-delimited field needs 3 bytes but only 1 are left"
@@ -353,7 +322,7 @@ fn malformed_chat_text_and_truncated_unknown_fields_are_rejected() {
 }
 
 #[test]
-fn spectator_orders_keep_fields_and_mixed_packed_units_in_wire_order() {
+fn spectator_orders_decode_fields_mixed_packed_units_opcodes_and_errors() {
     let mut payload = varints(&[
         (1, 12),
         (2, 6),
@@ -373,11 +342,10 @@ fn spectator_orders_keep_fields_and_mixed_packed_units_in_wire_order() {
         field_varint(3, 5),
     ]);
     let bytes = with_unknown(payload);
-    let Message::SpectatorUnitOrders(order) =
-        checked_message(dota::SPECTATOR_PLAYER_UNIT_ORDERS, &bytes)
-    else {
-        panic!("expected spectator unit orders");
-    };
+    let order = unwrap_pat!(
+        checked_message(dota::SPECTATOR_PLAYER_UNIT_ORDERS, &bytes),
+        Message::SpectatorUnitOrders(o) => o
+    );
     fields!(
         order,
         entindex = 12,
@@ -396,48 +364,46 @@ fn spectator_orders_keep_fields_and_mixed_packed_units_in_wire_order() {
         order.units().collect::<Result<Vec<_>, _>>().unwrap(),
         [9, 257, -1, 5]
     );
-}
 
-#[test]
-fn unit_orders_recognize_interact_43_and_preserve_unknown_opcodes() {
-    assert_eq!(unit_orders::INTERACT, 43);
-    assert_eq!(UnitOrder::INTERACT, UnitOrder(43));
-
+    // Interact 43 and unknown opcodes
+    assert_eq!(
+        (unit_orders::INTERACT, UnitOrder::INTERACT),
+        (43, UnitOrder(43))
+    );
     for (raw, expected) in [
         (43, UnitOrder::INTERACT),
         (44, UnitOrder(44)),
         (999, UnitOrder(999)),
     ] {
         let bytes = with_unknown(varints(&[(1, 7), (2, raw as u64), (4, 128)]));
-        let Message::SpectatorUnitOrders(order) =
-            checked_message(dota::SPECTATOR_PLAYER_UNIT_ORDERS, &bytes)
-        else {
-            panic!("expected spectator unit orders");
-        };
-        assert_eq!(order.order_type, Some(raw));
-        assert_eq!(order.order(), Some(expected));
-        assert_eq!(order.target_index, Some(128));
+        let order = unwrap_pat!(
+            checked_message(dota::SPECTATOR_PLAYER_UNIT_ORDERS, &bytes),
+            Message::SpectatorUnitOrders(o) => o
+        );
+        assert_eq!(
+            (order.order_type, order.order(), order.target_index),
+            (Some(raw), Some(expected), Some(128))
+        );
     }
-}
 
-#[test]
-fn malformed_packed_units_stop_at_the_error() {
+    // Malformed packed units stop at error and fuse
     for malformed in [
         field_bytes(3, &[0x80]),
         field_bytes(3, &[0xff; 10]),
         field_fixed32(3, 0),
     ] {
         let bytes = message(&[field_varint(3, 10), malformed, field_varint(3, 20)]);
-        let Message::SpectatorUnitOrders(order) =
-            checked_message(dota::SPECTATOR_PLAYER_UNIT_ORDERS, &bytes)
-        else {
-            panic!("expected spectator unit orders");
-        };
+        let order = unwrap_pat!(
+            checked_message(dota::SPECTATOR_PLAYER_UNIT_ORDERS, &bytes),
+            Message::SpectatorUnitOrders(o) => o
+        );
         let mut units = order.units();
         assert_eq!(units.next(), Some(Ok(10)));
-        let error = units.next().unwrap().unwrap_err();
-        assert_eq!(error.message, "CDOTAUserMsg_SpectatorPlayerUnitOrders");
-        assert_eq!(error.offset, 2);
+        let err = units.next().unwrap().unwrap_err();
+        assert_eq!(
+            (err.message, err.offset),
+            ("CDOTAUserMsg_SpectatorPlayerUnitOrders", 2)
+        );
         assert!(units.next().is_none());
     }
 }
@@ -445,9 +411,10 @@ fn malformed_packed_units_stop_at_the_error() {
 #[test]
 fn overhead_alerts_keep_their_type_and_participants() {
     let bytes = with_unknown(varints(&[(1, 27), (2, 10), (3, 3), (4, 4), (5, 5)]));
-    let Message::OverheadEvent(event) = checked_message(dota::OVERHEAD_EVENT, &bytes) else {
-        panic!("expected overhead");
-    };
+    let event = unwrap_pat!(
+        checked_message(dota::OVERHEAD_EVENT, &bytes),
+        Message::OverheadEvent(e) => e
+    );
     fields!(
         event,
         message_type = OverheadAlert::DISPEL,
@@ -456,11 +423,10 @@ fn overhead_alerts_keep_their_type_and_participants() {
         target_entindex = 4,
         source_player_entindex = 5
     );
-    let bytes = field_varint(1, 333);
-    let Message::OverheadEvent(future) = Message::decode(dota::OVERHEAD_EVENT, &bytes).unwrap()
-    else {
-        panic!("expected overhead");
-    };
+    let future = unwrap_pat!(
+        Message::decode(dota::OVERHEAD_EVENT, &field_varint(1, 333)).unwrap(),
+        Message::OverheadEvent(e) => e
+    );
     assert_eq!(future.message_type, Some(OverheadAlert(333)));
 }
 
@@ -468,8 +434,18 @@ fn projectile_points(tag: u32) -> Vec<u8> {
     field_bytes(tag, &with_unknown(vec![field_varint(1, 5), vector(2)]))
 }
 
+fn check_points<'a>(
+    mut points: impl Iterator<Item = Result<ProjectileParticleCpData<'a>, dotadem::MessageError>>,
+) {
+    let point = points.next().unwrap().unwrap();
+    assert_eq!(point.control_point, Some(5));
+    assert_eq!(point.vector().unwrap().unwrap().x, Some(1.25));
+    assert!(points.next().is_none());
+}
+
 #[test]
-fn entity_tracking_projectiles_keep_fields_and_control_points() {
+fn tracking_and_linear_projectiles_decode_all_variants_and_errors() {
+    // Entity tracking projectile
     let mut payload = varints(&[
         (1, 7),
         (2, 8),
@@ -492,12 +468,11 @@ fn entity_tracking_projectiles_keep_fields_and_control_points() {
         vector(14),
         projectile_points(15),
     ]);
-    let bytes = with_unknown(payload);
-    let Message::TrackingProjectile(TrackingProjectile::Entity(entity)) =
-        checked_message(dota::TE_PROJECTILE, &bytes)
-    else {
-        panic!("expected an entity projectile");
-    };
+    let entity_bytes = with_unknown(payload);
+    let entity = unwrap_pat!(
+        checked_message(dota::TE_PROJECTILE, &entity_bytes),
+        Message::TrackingProjectile(TrackingProjectile::Entity(e)) => e
+    );
     fields!(
         entity,
         source = 7,
@@ -519,10 +494,8 @@ fn entity_tracking_projectiles_keep_fields_and_control_points() {
     );
     assert_eq!(entity.target_loc().unwrap().unwrap().x, Some(1.25));
     check_points(entity.particle_cp_data());
-}
 
-#[test]
-fn location_tracking_projectiles_keep_fields_and_control_points() {
+    // Location tracking projectile
     let mut payload = varints(&[
         (2, 8),
         (3, 275),
@@ -543,12 +516,11 @@ fn location_tracking_projectiles_keep_fields_and_control_points() {
         field_fixed32(11, 0x12345678),
         projectile_points(16),
     ]);
-    let bytes = with_unknown(payload);
-    let Message::TrackingProjectile(TrackingProjectile::Location(location)) =
-        checked_message(dota::TE_PROJECTILE_LOC, &bytes)
-    else {
-        panic!("expected a location projectile");
-    };
+    let loc_bytes = with_unknown(payload);
+    let location = unwrap_pat!(
+        checked_message(dota::TE_PROJECTILE_LOC, &loc_bytes),
+        Message::TrackingProjectile(TrackingProjectile::Location(l)) => l
+    );
     fields!(
         location,
         source = 7,
@@ -568,29 +540,20 @@ fn location_tracking_projectiles_keep_fields_and_control_points() {
     assert_eq!(location.source_loc().unwrap().unwrap().x, Some(1.25));
     assert_eq!(location.target_loc().unwrap().unwrap().x, Some(1.25));
     check_points(location.particle_cp_data());
-}
 
-fn check_points<'a>(
-    mut points: impl Iterator<
-        Item = Result<dotadem::message::dota::ProjectileParticleCpData<'a>, dotadem::MessageError>,
-    >,
-) {
-    let point = points.next().unwrap().unwrap();
-    assert_eq!(point.control_point, Some(5));
-    assert_eq!(point.vector().unwrap().unwrap().x, Some(1.25));
-    assert!(points.next().is_none());
-}
-
-#[test]
-fn tracking_projectiles_decode_destroy_and_dodge() {
-    let bytes = with_unknown(varints(&[(1, 24)]));
+    // Destroy & dodge
     assert_eq!(
-        checked_message(dota::TE_DESTROY_PROJECTILE, &bytes),
+        checked_message(
+            dota::TE_DESTROY_PROJECTILE,
+            &with_unknown(varints(&[(1, 24)]))
+        ),
         Message::DestroyTrackingProjectile { handle: 24 }
     );
-    let bytes = with_unknown(varints(&[(1, 42), (2, 1)]));
     assert_eq!(
-        checked_message(dota::DODGE_TRACKING_PROJECTILES, &bytes),
+        checked_message(
+            dota::DODGE_TRACKING_PROJECTILES,
+            &with_unknown(varints(&[(1, 42), (2, 1)])),
+        ),
         Message::DodgeTrackingProjectiles {
             entindex: 42,
             attacks_only: true
@@ -603,10 +566,8 @@ fn tracking_projectiles_decode_destroy_and_dodge() {
             attacks_only: false
         }
     );
-}
 
-#[test]
-fn linear_projectiles_decode_create_destroy_and_control_point_updates() {
+    // Linear projectiles: create, destroy, update CP
     let mut payload = varints(&[(4, 25), (5, u64::MAX), (6, 123), (10, 1)]);
     payload.extend([
         vector(1),
@@ -618,12 +579,11 @@ fn linear_projectiles_decode_create_destroy_and_control_point_updates() {
         field_fixed32(12, 0x4321),
         projectile_points(13),
     ]);
-    let bytes = with_unknown(payload);
-    let Message::LinearProjectile(LinearProjectile::Create(create)) =
-        checked_message(dota::CREATE_LINEAR_PROJECTILE, &bytes)
-    else {
-        panic!("expected linear projectile create");
-    };
+    let create_bytes = with_unknown(payload);
+    let create = unwrap_pat!(
+        checked_message(dota::CREATE_LINEAR_PROJECTILE, &create_bytes),
+        Message::LinearProjectile(LinearProjectile::Create(c)) => c
+    );
     fields!(
         create,
         entindex = 25,
@@ -640,54 +600,51 @@ fn linear_projectiles_decode_create_destroy_and_control_point_updates() {
     assert_eq!(create.acceleration().unwrap().unwrap().x, Some(1.25));
     check_points(create.particle_cp_data());
 
-    let bytes = with_unknown(varints(&[(1, 123)]));
-    let Message::LinearProjectile(LinearProjectile::Destroy(destroy)) =
-        checked_message(dota::DESTROY_LINEAR_PROJECTILE, &bytes)
-    else {
-        panic!("expected linear projectile destroy");
-    };
+    let destroy = unwrap_pat!(
+        checked_message(dota::DESTROY_LINEAR_PROJECTILE, &with_unknown(varints(&[(1, 123)]))),
+        Message::LinearProjectile(LinearProjectile::Destroy(d)) => d
+    );
     assert_eq!(destroy.handle, Some(123));
 
-    let bytes = with_unknown(vec![field_varint(1, 123), field_varint(2, 5), vector(3)]);
-    let Message::LinearProjectile(LinearProjectile::UpdateCpData(update)) =
-        checked_message(dota::UPDATE_LINEAR_PROJECTILE_CP_DATA, &bytes)
-    else {
-        panic!("expected linear projectile update");
-    };
+    let upd_bytes = with_unknown(vec![field_varint(1, 123), field_varint(2, 5), vector(3)]);
+    let update = unwrap_pat!(
+        checked_message(dota::UPDATE_LINEAR_PROJECTILE_CP_DATA, &upd_bytes),
+        Message::LinearProjectile(LinearProjectile::UpdateCpData(u)) => u
+    );
     fields!(update, handle = 123, control_point = 5);
     assert_eq!(update.vector().unwrap().unwrap().x, Some(1.25));
+
+    // Malformed control points and vectors error lazily
+    let bad_cp_bytes = field_bytes(15, &[0x08]);
+    let bad_cp = unwrap_pat!(
+        checked_message(dota::TE_PROJECTILE, &bad_cp_bytes),
+        Message::TrackingProjectile(TrackingProjectile::Entity(p)) => p
+    );
+    assert_eq!(
+        bad_cp
+            .particle_cp_data()
+            .next()
+            .unwrap()
+            .unwrap_err()
+            .message,
+        "CDOTAUserMsg_ProjectileParticleCPData"
+    );
+    let bad_vec_bytes = field_bytes(14, &[0x0d, 0x12]);
+    let bad_vec = unwrap_pat!(
+        checked_message(dota::TE_PROJECTILE, &bad_vec_bytes),
+        Message::TrackingProjectile(TrackingProjectile::Entity(p)) => p
+    );
+    assert_eq!(bad_vec.target_loc().unwrap_err().message, "CMsgVector");
 }
 
 #[test]
-fn malformed_projectile_control_points_and_vectors_error_on_access() {
-    let bytes = field_bytes(15, &[0x08]);
-    let Message::TrackingProjectile(TrackingProjectile::Entity(projectile)) =
-        checked_message(dota::TE_PROJECTILE, &bytes)
-    else {
-        panic!("expected entity projectile");
-    };
-    let error = projectile.particle_cp_data().next().unwrap().unwrap_err();
-    assert_eq!(error.message, "CDOTAUserMsg_ProjectileParticleCPData");
-
-    let bytes = field_bytes(14, &[0x0d, 0x12]);
-    let Message::TrackingProjectile(TrackingProjectile::Entity(projectile)) =
-        checked_message(dota::TE_PROJECTILE, &bytes)
-    else {
-        panic!("expected entity projectile");
-    };
-    assert_eq!(projectile.target_loc().unwrap_err().message, "CMsgVector");
-}
-
-#[test]
-fn animation_start_end_and_blood_impact_have_typed_fields() {
+fn animation_blood_impact_chat_event_and_shared_cooldowns() {
     let mut payload = varints(&[(1, 17), (2, 12), (5, 3), (6, 5)]);
     payload.extend([float(3), float(4), float(7)]);
-    let bytes = with_unknown(payload);
-    let Message::UnitAnimation(UnitAnimation::Start(start)) =
-        checked_message(dota::TE_UNIT_ANIMATION, &bytes)
-    else {
-        panic!("expected animation start");
-    };
+    let start = unwrap_pat!(
+        checked_message(dota::TE_UNIT_ANIMATION, &with_unknown(payload)),
+        Message::UnitAnimation(UnitAnimation::Start(s)) => s
+    );
     fields!(
         start,
         entity = 17,
@@ -699,18 +656,22 @@ fn animation_start_end_and_blood_impact_have_typed_fields() {
         lag_compensation_time = 1.25
     );
 
-    let bytes = with_unknown(varints(&[(1, 23), (2, 1)]));
-    let Message::UnitAnimation(UnitAnimation::End(end)) =
-        checked_message(dota::TE_UNIT_ANIMATION_END, &bytes)
-    else {
-        panic!("expected animation end");
-    };
+    let end = unwrap_pat!(
+        checked_message(
+            dota::TE_UNIT_ANIMATION_END,
+            &with_unknown(varints(&[(1, 23), (2, 1)])),
+        ),
+        Message::UnitAnimation(UnitAnimation::End(e)) => e
+    );
     fields!(end, entity = 23, snap = true);
 
-    let bytes = with_unknown(vec![field_varint(1, 27), float(2), float(3), float(4)]);
-    let Message::BloodImpact(impact) = checked_message(dota::TE_DOTA_BLOOD_IMPACT, &bytes) else {
-        panic!("expected blood impact");
-    };
+    let impact = unwrap_pat!(
+        checked_message(
+            dota::TE_DOTA_BLOOD_IMPACT,
+            &with_unknown(vec![field_varint(1, 27), float(2), float(3), float(4)]),
+        ),
+        Message::BloodImpact(i) => i
+    );
     fields!(
         impact,
         entity = 27,
@@ -718,10 +679,7 @@ fn animation_start_end_and_blood_impact_have_typed_fields() {
         xnormal = 1.25,
         ynormal = 1.25
     );
-}
 
-#[test]
-fn chat_player_ids_are_zigzag_and_shared_cooldowns_borrow_the_name() {
     let mut payload = varints(&[
         (1, u64::MAX),
         (2, 12),
@@ -735,10 +693,10 @@ fn chat_player_ids_are_zigzag_and_shared_cooldowns_borrow_the_name() {
         (10, 30),
     ]);
     payload.push(float(11));
-    let bytes = with_unknown(payload);
-    let Message::ChatEvent(chat) = checked_message(dota::CHAT_EVENT, &bytes) else {
-        panic!("expected chat event");
-    };
+    let chat = unwrap_pat!(
+        checked_message(dota::CHAT_EVENT, &with_unknown(payload)),
+        Message::ChatEvent(c) => c
+    );
     fields!(
         chat,
         event_type = ChatEventType::INVALID,
@@ -760,9 +718,10 @@ fn chat_player_ids_are_zigzag_and_shared_cooldowns_borrow_the_name() {
         float(3),
         field_varint(4, 19),
     ]);
-    let Message::SharedCooldown(cooldown) = checked_message(dota::SHARED_COOLDOWN, &bytes) else {
-        panic!("expected shared cooldown");
-    };
+    let cooldown = unwrap_pat!(
+        checked_message(dota::SHARED_COOLDOWN, &bytes),
+        Message::SharedCooldown(c) => c
+    );
     fields!(
         cooldown,
         entindex = 11,
@@ -782,9 +741,10 @@ fn particle(tag: u32, fields: Vec<Vec<u8>>) -> Vec<u8> {
 }
 
 fn particle_message(bytes: &[u8]) -> ParticleManager<'_> {
-    let Message::ParticleManager(particle) = checked_message(base::PARTICLE_MANAGER, bytes) else {
-        panic!("expected particle manager");
-    };
+    let particle = unwrap_pat!(
+        checked_message(base::PARTICLE_MANAGER, bytes),
+        Message::ParticleManager(p) => p
+    );
     fields!(
         particle,
         event_type = ParticleMessageType::CREATE,
@@ -798,17 +758,23 @@ macro_rules! particle_case {
         let bytes = particle($tag, vec![$($wire),*]);
         let decoded = particle_message(&bytes).$accessor().unwrap().unwrap();
         fields!(decoded, $($field = $value,)*);
-        let bytes = message(&[field_bytes($tag, &[0x08])]);
-        let malformed = ParticleManager::decode(&bytes).unwrap();
+        let bad = field_bytes($tag, &[0x08]);
+        let malformed = ParticleManager::decode(&bad).unwrap();
         assert!(malformed.$accessor().is_err(), stringify!($accessor));
     }};
 }
 
 #[test]
-fn particle_create_borrows_configuration_and_decodes_fixed64_resource_and_attachment() {
+fn particle_manager_submessages_are_typed_and_lazy() {
+    // Create particle
     let resource = 0x9876_5432_1234_5678u64;
     let mut payload = varints(&[(2, 1), (3, 17), (4, 19), (5, 1), (6, 1), (8, 1)]);
-    payload.extend([fixed64(1, resource), text(7, "cp"), float(9), vector(10)]);
+    payload.extend([
+        field_fixed64(1, resource),
+        text(7, "cp"),
+        float(9),
+        vector(10),
+    ]);
     let bytes = particle(4, payload);
     let manager = particle_message(&bytes);
     let created = manager.create_particle().unwrap().unwrap();
@@ -829,15 +795,16 @@ fn particle_create_borrows_configuration_and_decodes_fixed64_resource_and_attach
         Some(1.25)
     );
     assert!(manager.destroy_particle().unwrap().is_none());
-
-    for bytes in [field_bytes(4, &[0x08]), field_varint(4, 2)] {
-        let manager = ParticleManager::decode(&bytes).unwrap();
-        assert!(manager.create_particle().is_err());
+    for bad in [field_bytes(4, &[0x08]), field_varint(4, 2)] {
+        assert!(
+            ParticleManager::decode(&bad)
+                .unwrap()
+                .create_particle()
+                .is_err()
+        );
     }
-}
 
-#[test]
-fn particle_transform_reads_position_quaternion_and_interpolation_lazily() {
+    // Transform & orientation error
     let bytes = particle(
         30,
         vec![
@@ -847,31 +814,70 @@ fn particle_transform_reads_position_quaternion_and_interpolation_lazily() {
             float(4),
         ],
     );
-    let transformed = particle_message(&bytes)
+    let tf = particle_message(&bytes)
         .update_particle_transform()
         .unwrap()
         .unwrap();
-    fields!(
-        transformed,
-        control_point = 3,
-        interpolation_interval = 1.25
-    );
-    assert_eq!(transformed.position().unwrap().unwrap().x, Some(1.25));
-    assert_eq!(transformed.orientation().unwrap().unwrap().w, Some(1.25));
-
-    let bytes = particle(30, vec![field_bytes(3, &[0x25])]);
-    let transformed = particle_message(&bytes)
-        .update_particle_transform()
-        .unwrap()
-        .unwrap();
+    fields!(tf, control_point = 3, interpolation_interval = 1.25);
+    assert_eq!(tf.position().unwrap().unwrap().x, Some(1.25));
+    assert_eq!(tf.orientation().unwrap().unwrap().w, Some(1.25));
+    let bad_tf = particle(30, vec![field_bytes(3, &[0x25])]);
     assert_eq!(
-        transformed.orientation().unwrap_err().message,
+        particle_message(&bad_tf)
+            .update_particle_transform()
+            .unwrap()
+            .unwrap()
+            .orientation()
+            .unwrap_err()
+            .message,
         "CMsgQuaternion"
     );
-}
 
-#[test]
-fn particle_attachment_and_fow_submessages_are_typed() {
+    // Offsets & QAngle error
+    let bytes = particle(
+        11,
+        vec![
+            vector(2),
+            field_bytes(3, &message(&[float(1), float(2), float(3)])),
+        ],
+    );
+    let off = particle_message(&bytes)
+        .update_particle_offset()
+        .unwrap()
+        .unwrap();
+    assert_eq!(off.origin_offset().unwrap().unwrap().x, Some(1.25));
+    fields!(
+        off.angle_offset().unwrap().unwrap(),
+        x = 1.25,
+        y = 1.25,
+        z = 1.25
+    );
+    let bad_ang = particle(11, vec![field_bytes(3, &[0x0d])]);
+    assert_eq!(
+        particle_message(&bad_ang)
+            .update_particle_offset()
+            .unwrap()
+            .unwrap()
+            .angle_offset()
+            .unwrap_err()
+            .message,
+        "CMsgQAngle"
+    );
+
+    // Release index + all attachment, FOW, destroy, and resource submessages
+    assert!(
+        particle_message(&particle(3, vec![]))
+            .release_particle_index()
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        ParticleManager::decode(&field_bytes(3, &[0x08]))
+            .unwrap()
+            .release_particle_index()
+            .is_err()
+    );
+
     particle_case!(7, update_particle, [field_varint(1, 3)], control_point = 3);
     particle_case!(
         8,
@@ -939,45 +945,6 @@ fn particle_attachment_and_fow_submessages_are_typed() {
         [field_varint(1, 1)],
         check_fow = true
     );
-}
-
-#[test]
-fn particle_offsets_decode_vector_and_angle_components() {
-    let bytes = particle(
-        11,
-        vec![
-            vector(2),
-            field_bytes(3, &message(&[float(1), float(2), float(3)])),
-        ],
-    );
-    let update = particle_message(&bytes)
-        .update_particle_offset()
-        .unwrap()
-        .unwrap();
-    assert_eq!(update.origin_offset().unwrap().unwrap().x, Some(1.25));
-    let angles = update.angle_offset().unwrap().unwrap();
-    fields!(angles, x = 1.25, y = 1.25, z = 1.25);
-
-    let bytes = particle(11, vec![field_bytes(3, &[0x0d])]);
-    let update = particle_message(&bytes)
-        .update_particle_offset()
-        .unwrap()
-        .unwrap();
-    assert_eq!(update.angle_offset().unwrap_err().message, "CMsgQAngle");
-}
-
-#[test]
-fn particle_resource_release_and_destroy_submessages_are_typed() {
-    let bytes = particle(3, vec![]);
-    assert!(
-        particle_message(&bytes)
-            .release_particle_index()
-            .unwrap()
-            .is_some()
-    );
-    let bytes = field_bytes(3, &[0x08]);
-    let release = ParticleManager::decode(&bytes).unwrap();
-    assert!(release.release_particle_index().is_err());
     particle_case!(
         5,
         destroy_particle,
@@ -1016,7 +983,7 @@ fn particle_resource_release_and_destroy_submessages_are_typed() {
         26,
         destroy_particle_named,
         [
-            fixed64(1, 42),
+            field_fixed64(1, 42),
             field_varint(2, 7),
             field_varint(3, 1),
             field_varint(4, 1)
@@ -1054,9 +1021,10 @@ fn build_version_requires_one_complete_ascii_path_component() {
         ("dota_v6996/dota_v6996", None),
         ("dota_vbad/dota_v6996", None),
     ] {
-        let bytes = text(6, path);
         assert_eq!(
-            FileHeader::decode(&bytes).unwrap().dota_build_version(),
+            FileHeader::decode(&text(6, path))
+                .unwrap()
+                .dota_build_version(),
             expected,
             "{path}"
         );

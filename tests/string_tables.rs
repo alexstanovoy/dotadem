@@ -3,205 +3,108 @@
 
 mod common;
 
-use common::*;
+use common::{
+    StEntry as Entry, StIndex as Index, StKey as Key, StPacking as Packing,
+    create_st_msg as create_message, encode_st_entries as encode, st_entry as entry,
+    update_string_table_msg as update_message, *,
+};
+use dotadem::kinds::modifier_entries::{ACTIVE, REMOVED};
+use dotadem::kinds::{net_messages, svc_messages};
 use dotadem::message::demo::StringTablesSnapshot;
 use dotadem::message::net::{CreateStringTable, UpdateStringTable};
+use dotadem::modifiers::{ActiveModifiersError, ActiveModifiersTable, ModifierKey};
 use dotadem::string_tables::Table;
-use dotadem::{Limits, StringTables};
-
-// --- builders ---
-
-/// How an entry's index is written.
-#[derive(Clone, Copy)]
-enum Index {
-    /// One past the last entry: a single set bit.
-    Next,
-    /// A cleared bit and a varint; the index moves on by it plus 2.
-    Skip(u32),
-}
-
-#[derive(Clone)]
-enum Key {
-    None,
-    Fresh(&'static str),
-    /// The first `len` bytes of the key in history slot `offset`, then `suffix`.
-    Reuse {
-        offset: u32,
-        len: u32,
-        suffix: &'static str,
-    },
-}
-
-#[derive(Clone)]
-struct Entry {
-    index: Index,
-    key: Key,
-    /// The bytes of the value, `None` for no value.
-    value: Option<Vec<u8>>,
-    /// The compression flag written before the size, when the table has the flag.
-    compressed: bool,
-}
-
-fn entry(key: &'static str, value: &[u8]) -> Entry {
-    Entry {
-        index: Index::Next,
-        key: Key::Fresh(key),
-        value: Some(value.to_vec()),
-        compressed: false,
-    }
-}
-
-/// How the table packs values.
-#[derive(Clone, Copy, Default)]
-struct Packing {
-    fixed_bits: Option<u32>,
-    varint_bit_counts: bool,
-    flags: i32,
-}
-
-fn encode(entries: &[Entry], packing: Packing) -> Vec<u8> {
-    let mut writer = BitWriter::default();
-    for entry in entries {
-        match entry.index {
-            Index::Next => writer.bits(1, 1),
-            Index::Skip(skip) => writer.bits(0, 1).varint32(skip),
-        };
-        match &entry.key {
-            Key::None => writer.bits(0, 1),
-            Key::Fresh(key) => writer
-                .bits(1, 1)
-                .bits(0, 1)
-                .bytes(key.as_bytes())
-                .bits(0, 8),
-            Key::Reuse {
-                offset,
-                len,
-                suffix,
-            } => writer
-                .bits(1, 1)
-                .bits(1, 1)
-                .bits(*offset, 5)
-                .bits(*len, 5)
-                .bytes(suffix.as_bytes())
-                .bits(0, 8),
-        };
-        let Some(value) = &entry.value else {
-            writer.bits(0, 1);
-            continue;
-        };
-        writer.bits(1, 1);
-        if let Some(bits) = packing.fixed_bits {
-            for bit in 0..bits {
-                writer.bits(u32::from((value[(bit / 8) as usize] >> (bit % 8)) & 1), 1);
-            }
-            continue;
-        }
-        if packing.flags & 1 != 0 {
-            writer.bits(u32::from(entry.compressed), 1);
-        }
-        if packing.varint_bit_counts {
-            writer.ubitvar(value.len() as u32);
-        } else {
-            writer.bits(value.len() as u32, 17);
-        }
-        writer.bytes(value);
-    }
-    writer.finish()
-}
-
-fn create_message(name: &str, count: u64, data: &[u8], packing: Packing) -> Vec<u8> {
-    let mut fields = vec![text(1, name), field_varint(2, count), field_bytes(7, data)];
-    if let Some(bits) = packing.fixed_bits {
-        fields.push(field_varint(3, 1));
-        fields.push(field_varint(4, u64::from(bits.div_ceil(8))));
-        fields.push(field_varint(5, u64::from(bits)));
-    }
-    if packing.flags != 0 {
-        fields.push(field_varint(6, packing.flags as u64));
-    }
-    if packing.varint_bit_counts {
-        fields.push(field_varint(10, 1));
-    }
-    message(&fields)
-}
-
-fn update_message(id: u64, count: u64, data: &[u8]) -> Vec<u8> {
-    update_string_table_msg(id, count, data)
-}
+use dotadem::{
+    DemoMessage, Fault, FrameKind, Handle, Limits, Message, ModifierEntry, StringTables,
+};
 
 fn create(
     tables: &mut StringTables,
     name: &str,
-    entries: &[Entry],
+    entries: &[Entry<'_>],
     packing: Packing,
 ) -> Result<(), String> {
     let data = encode(entries, packing);
     let bytes = create_message(name, entries.len() as u64, &data, packing);
-    let message = CreateStringTable::decode(&bytes).unwrap();
     tables
-        .create(&message, |_, _| {})
-        .map_err(|error| error.to_string())
+        .create(&CreateStringTable::decode(&bytes).unwrap(), |_, _| {})
+        .map_err(|e| e.to_string())
+}
+
+fn create_def(tables: &mut StringTables, name: &str, entries: &[Entry<'_>]) -> Result<(), String> {
+    create(tables, name, entries, Packing::default())
 }
 
 fn update(
     tables: &mut StringTables,
     id: u64,
-    entries: &[Entry],
+    entries: &[Entry<'_>],
     packing: Packing,
 ) -> Result<(), String> {
     let data = encode(entries, packing);
     let bytes = update_message(id, entries.len() as u64, &data);
-    let message = UpdateStringTable::decode(&bytes).unwrap();
     tables
-        .update(&message, |_, _| {})
-        .map_err(|error| error.to_string())
+        .update(&UpdateStringTable::decode(&bytes).unwrap(), |_, _| {})
+        .map_err(|e| e.to_string())
+}
+
+fn update_def(tables: &mut StringTables, id: u64, entries: &[Entry<'_>]) -> Result<(), String> {
+    update(tables, id, entries, Packing::default())
 }
 
 fn keys(table: &Table) -> Vec<String> {
     table
         .entries()
-        .map(|entry| String::from_utf8(entry.key.to_vec()).unwrap())
+        .map(|e| String::from_utf8(e.key.to_vec()).unwrap())
         .collect()
 }
 
 fn values(table: &Table) -> Vec<Option<Vec<u8>>> {
     table
         .entries()
-        .map(|entry| entry.value.map(<[u8]>::to_vec))
+        .map(|e| e.value.map(<[u8]>::to_vec))
         .collect()
 }
 
 fn with_entries() -> StringTables {
     let mut tables = StringTables::default();
-    create(
+    create_def(
         &mut tables,
         "t",
         &[entry("a", b"1"), entry("b", b"2"), entry("c", b"3")],
-        Packing::default(),
     )
     .unwrap();
     tables
 }
 
-// --- creating and indexes ---
+fn apply_snap(tables: &mut StringTables, bytes: &[u8]) -> Result<Vec<(String, usize)>, String> {
+    let mut seen = Vec::new();
+    let snapshot = StringTablesSnapshot::decode(bytes).unwrap();
+    tables
+        .apply_snapshot(&snapshot, |table, index| {
+            seen.push((table.name().to_owned(), index));
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(seen)
+}
+
+fn modifier_write(entry_type: u64, parent: u32, index: u64, serial: u64) -> Vec<u8> {
+    message(&varints(&[
+        (1, entry_type),
+        (2, u64::from(parent)),
+        (3, index),
+        (4, serial),
+        (5, 0),
+    ]))
+}
+
+// --- creating, indexes, lookups, and clearing ---
 
 #[test]
-fn a_created_table_has_its_entries_in_order_and_the_next_id() {
+fn tables_create_update_lookup_baseline_and_clear() {
     let mut tables = StringTables::default();
-    create(
-        &mut tables,
-        "first",
-        &[entry("a", b"xy")],
-        Packing::default(),
-    )
-    .unwrap();
-    create(
-        &mut tables,
-        "second",
-        &[entry("k", b""), entry("l", b"z")],
-        Packing::default(),
-    )
-    .unwrap();
+    create_def(&mut tables, "first", &[entry("a", b"xy")]).unwrap();
+    create_def(&mut tables, "second", &[entry("k", b""), entry("l", b"z")]).unwrap();
     assert_eq!(tables.len(), 2);
     assert_eq!(tables.get(1).unwrap().name(), "second");
     assert_eq!(keys(tables.by_name("second").unwrap()), ["k", "l"]);
@@ -210,25 +113,20 @@ fn a_created_table_has_its_entries_in_order_and_the_next_id() {
         values(tables.get(1).unwrap()),
         [Some(vec![]), Some(b"z".to_vec())]
     );
-}
 
-#[test]
-fn the_callback_sees_every_stored_entry_in_message_order() {
-    let mut tables = StringTables::default();
+    // Callback sees every stored entry in message order.
+    let mut cb_tables = StringTables::default();
     let data = encode(&[entry("a", b"1"), entry("b", b"2")], Packing::default());
     let bytes = create_message("t", 2, &data, Packing::default());
     let mut seen = Vec::new();
-    tables
-        .create(
-            &CreateStringTable::decode(&bytes).unwrap(),
-            |table, index| {
-                seen.push((
-                    table.name().to_owned(),
-                    index,
-                    table.get(index).unwrap().key.to_vec(),
-                ));
-            },
-        )
+    cb_tables
+        .create(&CreateStringTable::decode(&bytes).unwrap(), |table, idx| {
+            seen.push((
+                table.name().to_owned(),
+                idx,
+                table.get(idx).unwrap().key.to_vec(),
+            ));
+        })
         .unwrap();
     assert_eq!(
         seen,
@@ -237,12 +135,9 @@ fn the_callback_sees_every_stored_entry_in_message_order() {
             ("t".to_owned(), 1, b"b".to_vec())
         ]
     );
-}
 
-#[test]
-fn an_update_can_skip_entries_with_a_delta_index_and_leaves_them_alone() {
-    let mut tables = with_entries();
-    // Index -1 plus skip 0 plus 2 is 1: the second entry; then the next one is the third.
+    // Skip index, update value, remove value, append after last.
+    let mut t = with_entries();
     let second = Entry {
         index: Index::Skip(0),
         key: Key::None,
@@ -252,89 +147,67 @@ fn an_update_can_skip_entries_with_a_delta_index_and_leaves_them_alone() {
         key: Key::None,
         ..entry("", b"C")
     };
-    update(&mut tables, 0, &[second, third], Packing::default()).unwrap();
+    update_def(&mut t, 0, &[second, third]).unwrap();
     assert_eq!(
-        values(tables.get(0).unwrap()),
+        values(t.get(0).unwrap()),
         [
             Some(b"1".to_vec()),
             Some(b"B".to_vec()),
             Some(b"C".to_vec())
         ]
     );
-}
-
-#[test]
-fn an_update_without_a_value_removes_the_value_of_the_entry() {
-    let mut tables = with_entries();
-    let update_entry = Entry {
+    let drop_val = Entry {
         index: Index::Skip(0),
         key: Key::None,
         value: None,
         compressed: false,
     };
-    update(&mut tables, 0, &[update_entry], Packing::default()).unwrap();
+    update_def(&mut t, 0, &[drop_val]).unwrap();
     assert_eq!(
-        values(tables.get(0).unwrap()),
-        [Some(b"1".to_vec()), None, Some(b"3".to_vec())]
+        values(t.get(0).unwrap()),
+        [Some(b"1".to_vec()), None, Some(b"C".to_vec())]
     );
-}
-
-#[test]
-fn an_update_appends_new_entries_after_the_last() {
-    let mut tables = with_entries();
-    // Index -1 plus skip 2 plus 2 is 3, one past the last of the three entries.
     let append = Entry {
         index: Index::Skip(2),
         ..entry("d", b"4")
     };
-    update(&mut tables, 0, &[append], Packing::default()).unwrap();
-    assert_eq!(keys(tables.get(0).unwrap()), ["a", "b", "c", "d"]);
-}
+    update_def(&mut t, 0, &[append]).unwrap();
+    assert_eq!(keys(t.get(0).unwrap()), ["a", "b", "c", "d"]);
 
-#[test]
-fn keys_are_found_by_name_and_the_first_of_equal_keys_wins() {
-    let mut tables = StringTables::default();
-    create(
-        &mut tables,
+    // First of duplicate keys wins; instance_baseline looks up decimal id; clear restarts ids.
+    let mut dup = StringTables::default();
+    create_def(
+        &mut dup,
         "t",
         &[entry("x", b"1"), entry("y", b"2"), entry("x", b"3")],
-        Packing::default(),
     )
     .unwrap();
-    let table = tables.by_name("t").unwrap();
+    let table = dup.by_name("t").unwrap();
     assert_eq!(table.index_of(b"x"), Some(0));
     assert_eq!(table.value_of(b"y"), Some(&b"2"[..]));
     assert_eq!(table.index_of(b"missing"), None);
-    assert!(tables.by_name("other").is_none());
-}
+    assert!(dup.by_name("other").is_none());
 
-#[test]
-fn the_instance_baseline_of_a_class_is_the_value_under_its_decimal_id() {
-    let mut tables = StringTables::default();
-    create(
-        &mut tables,
+    let mut bl = StringTables::default();
+    create_def(
+        &mut bl,
         "instancebaseline",
         &[entry("7", b"seven"), entry("12", b"twelve")],
-        Packing::default(),
     )
     .unwrap();
-    assert_eq!(tables.instance_baseline(12), Some(&b"twelve"[..]));
-    assert_eq!(tables.instance_baseline(8), None);
-}
+    assert_eq!(bl.instance_baseline(12), Some(&b"twelve"[..]));
+    assert_eq!(bl.instance_baseline(8), None);
 
-#[test]
-fn clearing_drops_every_table_and_restarts_the_ids() {
-    let mut tables = with_entries();
-    tables.clear();
-    assert!(tables.is_empty());
-    create(&mut tables, "again", &[entry("a", b"")], Packing::default()).unwrap();
-    assert_eq!(tables.get(0).unwrap().name(), "again");
+    bl.clear();
+    assert!(bl.is_empty());
+    create_def(&mut bl, "again", &[entry("a", b"")]).unwrap();
+    assert_eq!(bl.get(0).unwrap().name(), "again");
 }
 
 // --- key history ---
 
 #[test]
-fn a_key_can_reuse_the_start_of_an_earlier_key_in_the_message() {
+fn key_history_reuses_prefixes_wraps_at_32_and_rejects_bad_references() {
     let mut tables = StringTables::default();
     let reuse = Entry {
         key: Key::Reuse {
@@ -344,49 +217,41 @@ fn a_key_can_reuse_the_start_of_an_earlier_key_in_the_message() {
         },
         ..entry("", b"2")
     };
-    create(
-        &mut tables,
-        "t",
-        &[entry("npc_dota_hero_a", b"1"), reuse],
-        Packing::default(),
-    )
-    .unwrap();
+    create_def(&mut tables, "t", &[entry("npc_dota_hero_a", b"1"), reuse]).unwrap();
     assert_eq!(
         keys(tables.get(0).unwrap()),
         ["npc_dota_hero_a", "npc_dota_hero_b"]
     );
-}
 
-#[test]
-fn the_history_offset_counts_from_the_oldest_key_once_it_has_wrapped() {
-    // Entry i reuses all but the last byte of entry i - 1: slot (i - 1) % 32 while the history is
-    // filling, and offset 31 from the entry after the 33rd on, where the offset counts from i.
+    // History wraps after 32 entries: offset counts from oldest key once wrapped.
+    const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
     let mut entries = vec![entry("key000", b"")];
     for i in 1..70u32 {
-        let offset = if i > 32 { 31 } else { i - 1 };
-        let suffix: &'static str = Box::leak(format!("{}", i % 10).into_boxed_str());
         entries.push(Entry {
             key: Key::Reuse {
-                offset,
+                offset: if i > 32 { 31 } else { i - 1 },
                 len: 5,
-                suffix,
+                suffix: DIGITS[(i % 10) as usize],
             },
             ..entry("", b"")
         });
     }
-    let mut tables = StringTables::default();
-    create(&mut tables, "t", &entries, Packing::default()).unwrap();
-    let keys = keys(tables.get(0).unwrap());
-    assert_eq!(keys.len(), 70);
-    assert!(keys.iter().all(|key| key.starts_with("key00")), "{keys:?}");
-    assert_eq!(&keys[1], "key001");
-    assert_eq!(&keys[69], "key009");
-}
+    let mut wrapped = StringTables::default();
+    create_def(&mut wrapped, "t", &entries).unwrap();
+    let wrapped_keys = keys(wrapped.get(0).unwrap());
+    assert_eq!(wrapped_keys.len(), 70);
+    assert!(
+        wrapped_keys.iter().all(|k| k.starts_with("key00")),
+        "{wrapped_keys:?}"
+    );
+    assert_eq!(
+        (wrapped_keys[1].as_str(), wrapped_keys[69].as_str()),
+        ("key001", "key009")
+    );
 
-#[test]
-fn a_history_slot_that_was_not_filled_is_an_error() {
-    let mut tables = StringTables::default();
-    let reuse = Entry {
+    // Unfilled slot & prefix longer than historic key are errors.
+    let mut bad_slot = StringTables::default();
+    let unfilled = Entry {
         key: Key::Reuse {
             offset: 3,
             len: 1,
@@ -395,22 +260,12 @@ fn a_history_slot_that_was_not_filled_is_an_error() {
         ..entry("", b"")
     };
     assert_eq!(
-        create(
-            &mut tables,
-            "t",
-            &[entry("a", b""), reuse],
-            Packing::default()
-        )
-        .unwrap_err(),
+        create_def(&mut bad_slot, "t", &[entry("a", b""), unfilled]).unwrap_err(),
         "string table \"t\", entry 1 at bit 37: key history slot 3 is empty, only 1 keys were read before it"
     );
-    assert!(tables.is_empty());
-}
+    assert!(bad_slot.is_empty());
 
-#[test]
-fn a_prefix_longer_than_the_historic_key_is_an_error() {
-    let mut tables = StringTables::default();
-    let reuse = Entry {
+    let too_long = Entry {
         key: Key::Reuse {
             offset: 0,
             len: 9,
@@ -419,22 +274,22 @@ fn a_prefix_longer_than_the_historic_key_is_an_error() {
         ..entry("", b"")
     };
     assert_eq!(
-        create(
-            &mut tables,
+        create_def(
+            &mut StringTables::default(),
             "t",
-            &[entry("abc", b""), reuse],
-            Packing::default()
+            &[entry("abc", b""), too_long]
         )
         .unwrap_err(),
         "string table \"t\", entry 1 at bit 53: key prefix of 9 bytes is longer than the 3 bytes of the key it reuses"
     );
 }
 
-// --- values ---
+// --- values & compression ---
 
 #[test]
-fn fixed_size_values_have_the_bits_the_table_declares_and_zero_high_bits() {
-    let packing = Packing {
+fn fixed_size_variable_size_and_compressed_values_decode_and_reject_corrupt_snappy() {
+    // Fixed-size sub-byte values zero high bits
+    let sub_byte = Packing {
         fixed_bits: Some(2),
         ..Packing::default()
     };
@@ -443,7 +298,7 @@ fn fixed_size_values_have_the_bits_the_table_declares_and_zero_high_bits() {
         &mut tables,
         "genericprecache",
         &[entry("a", &[0b11]), entry("b", &[0b01])],
-        packing,
+        sub_byte,
     )
     .unwrap();
     let table = tables.get(0).unwrap();
@@ -453,251 +308,189 @@ fn fixed_size_values_have_the_bits_the_table_declares_and_zero_high_bits() {
         (1, 2)
     );
     assert_eq!(values(table), [Some(vec![3]), Some(vec![1])]);
-}
 
-#[test]
-fn fixed_size_values_of_whole_bytes_are_read_unaligned() {
-    let packing = Packing {
+    // Fixed-size multi-byte values read unaligned
+    let whole_bytes = Packing {
         fixed_bits: Some(16),
         ..Packing::default()
     };
-    let mut tables = StringTables::default();
+    let mut aligned = StringTables::default();
     create(
-        &mut tables,
+        &mut aligned,
         "t",
         &[entry("a", &[1, 2]), entry("b", &[3, 4])],
-        packing,
+        whole_bytes,
     )
     .unwrap();
     assert_eq!(
-        values(tables.get(0).unwrap()),
+        values(aligned.get(0).unwrap()),
         [Some(vec![1, 2]), Some(vec![3, 4])]
     );
-}
 
-#[test]
-fn variable_size_values_use_17_bits_or_a_ubitvar_for_their_length() {
+    // Variable-size 17-bit and ubitvar lengths
     let long = vec![7u8; 300];
     for varint_bit_counts in [false, true] {
         let packing = Packing {
             varint_bit_counts,
             ..Packing::default()
         };
-        let mut tables = StringTables::default();
-        create(
-            &mut tables,
-            "t",
-            &[entry("a", &long), entry("b", b"")],
-            packing,
-        )
-        .unwrap();
+        let mut t = StringTables::default();
+        create(&mut t, "t", &[entry("a", &long), entry("b", b"")], packing).unwrap();
         assert_eq!(
-            values(tables.get(0).unwrap()),
+            values(t.get(0).unwrap()),
             [Some(long.clone()), Some(vec![])]
         );
         assert_eq!(
-            tables.get(0).unwrap().uses_varint_bit_counts(),
+            t.get(0).unwrap().uses_varint_bit_counts(),
             varint_bit_counts
         );
     }
-}
 
-#[test]
-fn a_value_marked_compressed_is_decompressed_when_the_table_has_the_flag() {
-    let packing = Packing {
+    // Per-entry Snappy compression (flags & 1)
+    let flagged = Packing {
         flags: 1,
         ..Packing::default()
     };
+    let packed_val = snappy_of(b"packed bytes");
     let plain = Entry {
         compressed: false,
         ..entry("a", b"plain")
     };
     let packed = Entry {
         compressed: true,
-        ..entry("b", &snappy_of(b"packed bytes"))
+        ..entry("b", &packed_val)
     };
-    let mut tables = StringTables::default();
-    create(&mut tables, "instancebaseline", &[plain, packed], packing).unwrap();
+    let mut comp = StringTables::default();
+    create(&mut comp, "instancebaseline", &[plain, packed], flagged).unwrap();
     assert_eq!(
-        values(tables.get(0).unwrap()),
+        values(comp.get(0).unwrap()),
         [Some(b"plain".to_vec()), Some(b"packed bytes".to_vec())]
     );
-    assert_eq!(tables.get(0).unwrap().flags(), 1);
-}
+    assert_eq!(comp.get(0).unwrap().flags(), 1);
 
-#[test]
-fn a_compressed_value_that_is_not_snappy_is_an_error() {
-    let packing = Packing {
-        flags: 1,
-        ..Packing::default()
-    };
     let bad = Entry {
         compressed: true,
         ..entry("a", &[0x05, 0x00])
     };
     assert_eq!(
-        create(&mut StringTables::default(), "t", &[bad], packing).unwrap_err(),
+        create(&mut StringTables::default(), "t", &[bad], flagged).unwrap_err(),
         "string table \"t\", entry 0 at bit 0: snappy literal needs 1 bytes but only 0 are left"
     );
-}
 
-#[test]
-fn the_data_of_a_table_can_be_compressed_as_a_whole() {
+    // Whole-table compression + declared size mismatch
     let data = encode(&[entry("a", b"1"), entry("b", b"2")], Packing::default());
-    let packed = snappy_of(&data);
-    let bytes = message(&[
+    let packed_table = snappy_of(&data);
+    let ok_msg = message(&[
         text(1, "t"),
         field_varint(2, 2),
-        field_bytes(7, &packed),
+        field_bytes(7, &packed_table),
         field_varint(8, data.len() as u64),
         field_varint(9, 1),
     ]);
-    let mut tables = StringTables::default();
-    tables
-        .create(&CreateStringTable::decode(&bytes).unwrap(), |_, _| {})
+    let mut whole = StringTables::default();
+    whole
+        .create(&CreateStringTable::decode(&ok_msg).unwrap(), |_, _| {})
         .unwrap();
-    assert_eq!(keys(tables.get(0).unwrap()), ["a", "b"]);
-}
+    assert_eq!(keys(whole.get(0).unwrap()), ["a", "b"]);
 
-#[test]
-fn compressed_data_of_another_size_than_declared_is_an_error() {
-    let data = encode(&[entry("a", b"1")], Packing::default());
-    let bytes = message(&[
+    let one = encode(&[entry("a", b"1")], Packing::default());
+    let bad_size = message(&[
         text(1, "t"),
         field_varint(2, 1),
-        field_bytes(7, &snappy_of(&data)),
-        field_varint(8, data.len() as u64 + 1),
+        field_bytes(7, &snappy_of(&one)),
+        field_varint(8, one.len() as u64 + 1),
         field_varint(9, 1),
     ]);
-    let message = CreateStringTable::decode(&bytes).unwrap();
     assert_eq!(
         StringTables::default()
-            .create(&message, |_, _| {})
+            .create(&CreateStringTable::decode(&bad_size).unwrap(), |_, _| {})
             .unwrap_err()
             .to_string(),
         format!(
             "string table \"t\": the string data decompresses to {} bytes, the message declares {}",
-            data.len(),
-            data.len() + 1
+            one.len(),
+            one.len() + 1
         )
     );
 }
 
-// --- malformed messages ---
+// --- malformed messages & limits ---
 
 #[test]
-fn an_index_past_the_end_of_the_table_is_an_error_naming_it() {
+fn malformed_entries_truncation_key_limits_and_negative_counts_report_exact_errors() {
     let skip = Entry {
         index: Index::Skip(1),
         ..entry("a", b"")
     };
     assert_eq!(
-        create(
-            &mut StringTables::default(),
-            "t",
-            &[skip],
-            Packing::default()
-        )
-        .unwrap_err(),
+        create_def(&mut StringTables::default(), "t", &[skip]).unwrap_err(),
         "string table \"t\", entry 0 at bit 0: entry index 2 skips past the 0 entries of the table"
     );
-}
 
-#[test]
-fn a_new_entry_without_a_key_is_an_error() {
     let keyless = Entry {
         key: Key::None,
         ..entry("", b"")
     };
     assert_eq!(
-        create(
-            &mut StringTables::default(),
-            "t",
-            &[keyless],
-            Packing::default()
-        )
-        .unwrap_err(),
+        create_def(&mut StringTables::default(), "t", &[keyless]).unwrap_err(),
         "string table \"t\", entry 0 at bit 0: the new entry 0 has no key"
     );
-}
 
-#[test]
-fn an_existing_entry_sent_under_another_key_is_an_error() {
     let mut tables = with_entries();
     let renamed = Entry {
         index: Index::Skip(0),
         ..entry("zzz", b"")
     };
     assert_eq!(
-        update(&mut tables, 0, &[renamed], Packing::default()).unwrap_err(),
+        update_def(&mut tables, 0, &[renamed]).unwrap_err(),
         "string table \"t\", entry 0 at bit 0: entry 1 is sent with key \"zzz\", the table has it as \"b\""
     );
-}
-
-#[test]
-fn an_update_of_a_table_that_does_not_exist_is_an_error() {
-    let mut tables = with_entries();
     assert_eq!(
-        update(&mut tables, 4, &[], Packing::default()).unwrap_err(),
+        update_def(&mut tables, 4, &[]).unwrap_err(),
         "string table id 4: there is no string table with id 4, only 1 exist"
     );
-}
-
-#[test]
-fn a_second_table_of_the_same_name_is_an_error() {
-    let mut tables = with_entries();
     assert_eq!(
-        create(&mut tables, "t", &[], Packing::default()).unwrap_err(),
+        create_def(&mut tables, "t", &[]).unwrap_err(),
         "string table \"t\": a string table named \"t\" exists already"
     );
-}
 
-#[test]
-fn entries_the_data_does_not_hold_are_a_truncation_error_with_the_bit_of_the_entry() {
-    let mut data = encode(&[entry("a", b"1")], Packing::default());
-    data.truncate(data.len() - 1);
-    let bytes = create_message("t", 1, &data, Packing::default());
-    let message = CreateStringTable::decode(&bytes).unwrap();
-    let error = StringTables::default()
-        .create(&message, |_, _| {})
+    // Truncated data, overcounted entries, empty data
+    let mut trunc = encode(&[entry("a", b"1")], Packing::default());
+    trunc.truncate(trunc.len() - 1);
+    let err = StringTables::default()
+        .create(
+            &CreateStringTable::decode(&create_message("t", 1, &trunc, Packing::default()))
+                .unwrap(),
+            |_, _| {},
+        )
         .unwrap_err();
-    assert_eq!(error.entry, Some(0));
+    assert_eq!(err.entry, Some(0));
     assert!(
-        error
-            .to_string()
+        err.to_string()
             .starts_with("string table \"t\", entry 0 at bit 0: "),
-        "{error}"
+        "{err}"
     );
-    assert!(error.to_string().contains("are left"), "{error}");
-}
+    assert!(err.to_string().contains("are left"), "{err}");
 
-#[test]
-fn a_message_that_counts_more_entries_than_it_holds_is_a_truncation_error() {
-    let data = encode(&[entry("a", b"1")], Packing::default());
-    let bytes = create_message("t", 2, &data, Packing::default());
-    let message = CreateStringTable::decode(&bytes).unwrap();
-    let error = StringTables::default()
-        .create(&message, |_, _| {})
+    let one = encode(&[entry("a", b"1")], Packing::default());
+    let overcount = StringTables::default()
+        .create(
+            &CreateStringTable::decode(&create_message("t", 2, &one, Packing::default())).unwrap(),
+            |_, _| {},
+        )
         .unwrap_err();
-    assert_eq!(error.entry, Some(1));
-}
+    assert_eq!(overcount.entry, Some(1));
 
-#[test]
-fn an_entry_with_no_bits_left_is_a_truncation_error_with_exact_counts() {
-    let bytes = create_message("t", 1, &[], Packing::default());
-    let message = CreateStringTable::decode(&bytes).unwrap();
+    let empty = create_message("t", 1, &[], Packing::default());
     assert_eq!(
         StringTables::default()
-            .create(&message, |_, _| {})
+            .create(&CreateStringTable::decode(&empty).unwrap(), |_, _| {})
             .unwrap_err()
             .to_string(),
         "string table \"t\", entry 0 at bit 0: bits needs 1 bits but only 0 are left"
     );
-}
 
-#[test]
-fn a_failed_update_leaves_the_entries_before_the_bad_one_applied() {
-    let mut tables = with_entries();
+    // Partial update applies prefix before error
     let good = Entry {
         index: Index::Skip(0),
         key: Key::None,
@@ -707,38 +500,34 @@ fn a_failed_update_leaves_the_entries_before_the_bad_one_applied() {
         index: Index::Skip(9),
         ..entry("x", b"")
     };
-    assert!(update(&mut tables, 0, &[good, bad], Packing::default()).is_err());
+    assert!(update_def(&mut tables, 0, &[good, bad]).is_err());
     assert_eq!(values(tables.get(0).unwrap())[1], Some(b"B".to_vec()));
-}
 
-#[test]
-fn a_key_without_an_end_is_an_error_at_the_limit() {
-    let mut writer = BitWriter::default();
-    writer.bits(1, 1).bits(1, 1).bits(0, 1).bytes(&[b'k'; 600]);
-    let bytes = create_message("t", 1, &writer.finish(), Packing::default());
-    let message = CreateStringTable::decode(&bytes).unwrap();
+    // Unterminated key & history-prefixed key exceeding MAX_KEY_BYTES (512)
+    let mut unterminated = BitWriter::default();
+    unterminated
+        .bits(1, 1)
+        .bits(1, 1)
+        .bits(0, 1)
+        .bytes(&[b'k'; 600]);
+    let bytes = create_message("t", 1, &unterminated.finish(), Packing::default());
     assert_eq!(
         StringTables::default()
-            .create(&message, |_, _| {})
+            .create(&CreateStringTable::decode(&bytes).unwrap(), |_, _| {})
             .unwrap_err()
             .to_string(),
         "string table \"t\", entry 0 at bit 0: bytes in a key exceed the limit of 512"
     );
-}
 
-#[test]
-fn a_history_prefixed_key_cannot_exceed_max_key_bytes() {
-    let mut writer = BitWriter::default();
-    // Entry 0: 31-byte key, no value.
-    writer
+    let mut prefixed = BitWriter::default();
+    prefixed
         .bits(1, 1)
         .bits(1, 1)
         .bits(0, 1)
         .bytes(&[b'a'; 31])
         .bits(0, 8)
         .bits(0, 1);
-    // Entry 1: reuse 31 bytes from history slot 0, then append 490 bytes + NUL (521 total > 512).
-    writer
+    prefixed
         .bits(1, 1)
         .bits(1, 1)
         .bits(1, 1)
@@ -747,51 +536,40 @@ fn a_history_prefixed_key_cannot_exceed_max_key_bytes() {
         .bytes(&[b'b'; 490])
         .bits(0, 8)
         .bits(0, 1);
-    let bytes = create_message("t", 2, &writer.finish(), Packing::default());
-    let message = CreateStringTable::decode(&bytes).unwrap();
+    let bytes = create_message("t", 2, &prefixed.finish(), Packing::default());
     let err = StringTables::default()
-        .create(&message, |_, _| {})
+        .create(&CreateStringTable::decode(&bytes).unwrap(), |_, _| {})
         .unwrap_err();
     assert_eq!(err.entry, Some(1));
     assert_eq!(
         err.fault,
-        dotadem::Fault::StringTableLimit {
+        Fault::StringTableLimit {
             what: "bytes in a key",
             limit: 512,
         }
     );
-}
 
-#[test]
-fn negative_counts_are_errors() {
-    let bytes = message(&[text(1, "t"), field_varint(2, u64::MAX)]);
-    let message = CreateStringTable::decode(&bytes).unwrap();
+    // Negative counts
+    let neg_create = message(&[text(1, "t"), field_varint(2, u64::MAX)]);
     assert_eq!(
         StringTables::default()
-            .create(&message, |_, _| {})
+            .create(&CreateStringTable::decode(&neg_create).unwrap(), |_, _| {})
             .unwrap_err()
             .to_string(),
         "string table \"t\": num_entries is -1, a count cannot be negative"
     );
-    let mut tables = with_entries();
-    let bytes = message_of_update_with_count(0, u64::MAX);
-    let error = tables
-        .update(&UpdateStringTable::decode(&bytes).unwrap(), |_, _| {})
-        .unwrap_err();
+    let neg_update = update_message(0, u64::MAX, &[]);
     assert_eq!(
-        error.to_string(),
+        tables
+            .update(&UpdateStringTable::decode(&neg_update).unwrap(), |_, _| {})
+            .unwrap_err()
+            .to_string(),
         "string table \"t\": num_changed_entries is -1, a count cannot be negative"
     );
 }
 
-fn message_of_update_with_count(id: u64, count: u64) -> Vec<u8> {
-    update_message(id, count, &[])
-}
-
-// --- limits ---
-
 #[test]
-fn too_many_tables_entries_or_value_bytes_are_errors_naming_the_limit() {
+fn limits_bound_tables_entries_values_names_and_total_bytes() {
     let limits = Limits {
         max_string_tables: 1,
         max_string_table_entries: 2,
@@ -799,33 +577,20 @@ fn too_many_tables_entries_or_value_bytes_are_errors_naming_the_limit() {
         ..Limits::DEFAULT
     };
     let mut tables = StringTables::new(limits);
-    create(
-        &mut tables,
-        "t",
-        &[entry("a", b"1234"), entry("b", b"")],
-        Packing::default(),
-    )
-    .unwrap();
+    create_def(&mut tables, "t", &[entry("a", b"1234"), entry("b", b"")]).unwrap();
     assert_eq!(
-        create(&mut tables, "u", &[], Packing::default()).unwrap_err(),
+        create_def(&mut tables, "u", &[]).unwrap_err(),
         "string table \"u\": string tables exceed the limit of 1"
     );
     assert_eq!(
-        create(
-            &mut StringTables::new(limits),
-            "t",
-            &[entry("a", b"12345")],
-            Packing::default()
-        )
-        .unwrap_err(),
+        create_def(&mut StringTables::new(limits), "t", &[entry("a", b"12345")]).unwrap_err(),
         "string table \"t\", entry 0 at bit 0: bytes in a value exceed the limit of 4"
     );
     assert_eq!(
-        create(
+        create_def(
             &mut StringTables::new(limits),
             "t",
             &[entry("a", b""), entry("b", b""), entry("c", b"")],
-            Packing::default()
         )
         .unwrap_err(),
         "string table \"t\": entries in a message exceed the limit of 2"
@@ -835,94 +600,57 @@ fn too_many_tables_entries_or_value_bytes_are_errors_naming_the_limit() {
         ..entry("c", b"")
     };
     assert_eq!(
-        update(&mut tables, 0, &[append], Packing::default()).unwrap_err(),
+        update_def(&mut tables, 0, &[append]).unwrap_err(),
         "string table \"t\", entry 0 at bit 0: entries in a table exceed the limit of 2"
     );
-}
 
-#[test]
-fn the_bytes_all_tables_store_are_limited_and_a_failed_table_gives_its_bytes_back() {
-    let limits = Limits {
+    // Aggregate bytes refunded on failed create
+    let mut budgeted = StringTables::new(Limits {
         max_string_tables_bytes: 300,
         ..Limits::DEFAULT
-    };
-    let mut tables = StringTables::new(limits);
-    create(
-        &mut tables,
-        "t",
-        &[entry("a", &[0; 100])],
-        Packing::default(),
-    )
-    .unwrap();
-    let error = create(
-        &mut tables,
-        "u",
-        &[entry("a", &[0; 100])],
-        Packing::default(),
-    )
-    .unwrap_err();
+    });
+    create_def(&mut budgeted, "t", &[entry("a", &[0; 100])]).unwrap();
     assert_eq!(
-        error,
+        create_def(&mut budgeted, "u", &[entry("a", &[0; 100])]).unwrap_err(),
         "string table \"u\", entry 0 at bit 0: bytes in all string tables exceed the limit of 300"
     );
-    // The failed table left nothing behind: a small one still fits.
-    create(&mut tables, "v", &[entry("a", b"")], Packing::default()).unwrap();
-    assert_eq!(tables.len(), 2);
-}
+    create_def(&mut budgeted, "v", &[entry("a", b"")]).unwrap();
+    assert_eq!(budgeted.len(), 2);
 
-#[test]
-fn table_names_are_bounded_and_charged_against_aggregate_budget() {
+    // Table names bounded and charged against aggregate budget
     let long_name = "n".repeat(4096);
-    let err = create(
-        &mut StringTables::default(),
-        &long_name,
-        &[],
-        Packing::default(),
-    )
-    .unwrap_err();
-    assert!(err.contains("bytes in a table name"), "{err}");
-    assert!(err.len() < 512, "diagnostic must stay bounded: {err}");
+    let err = create_def(&mut StringTables::default(), &long_name, &[]).unwrap_err();
+    assert!(
+        err.contains("bytes in a table name") && err.len() < 512,
+        "{err}"
+    );
 
-    let limits = Limits {
+    let mut named = StringTables::new(Limits {
         max_string_tables_bytes: 120,
         ..Limits::DEFAULT
-    };
-    let mut tables = StringTables::new(limits);
-    create(&mut tables, &"a".repeat(80), &[], Packing::default()).unwrap();
-    let err = create(&mut tables, &"b".repeat(80), &[], Packing::default()).unwrap_err();
+    });
+    create_def(&mut named, &"a".repeat(80), &[]).unwrap();
+    let err = create_def(&mut named, &"b".repeat(80), &[]).unwrap_err();
     assert!(
         err.contains("bytes in all string tables exceed the limit of 120"),
         "{err}"
     );
-    assert_eq!(tables.len(), 1);
-    create(&mut tables, &"c".repeat(40), &[], Packing::default()).unwrap();
-    assert_eq!(tables.len(), 2);
+    assert_eq!(named.len(), 1);
+    create_def(&mut named, &"c".repeat(40), &[]).unwrap();
+    assert_eq!(named.len(), 2);
 
-    // Oversized table name in a snapshot is rejected with a bounded diagnostic too.
-    let snap = string_table_snapshot(&[(&long_name, vec![])]);
-    let snap_err = apply(&mut tables, &snap).unwrap_err();
-    assert!(snap_err.contains("bytes in a table name"), "{snap_err}");
+    let snap_err =
+        apply_snap(&mut named, &string_table_snapshot(&[(&long_name, vec![])])).unwrap_err();
     assert!(
-        snap_err.len() < 512,
-        "diagnostic must stay bounded: {snap_err}"
+        snap_err.contains("bytes in a table name") && snap_err.len() < 512,
+        "{snap_err}"
     );
 }
 
-// --- snapshots ---
-
-fn apply(tables: &mut StringTables, bytes: &[u8]) -> Result<Vec<(String, usize)>, String> {
-    let mut seen = Vec::new();
-    let snapshot = StringTablesSnapshot::decode(bytes).unwrap();
-    tables
-        .apply_snapshot(&snapshot, |table, index| {
-            seen.push((table.name().to_owned(), index))
-        })
-        .map_err(|error| error.to_string())?;
-    Ok(seen)
-}
+// --- snapshots & message dispatch ---
 
 #[test]
-fn a_snapshot_replaces_values_it_has_appends_entries_and_reports_every_entry() {
+fn snapshots_merge_replace_and_report_errors() {
     let mut tables = with_entries();
     let bytes = string_table_snapshot(&[(
         "t",
@@ -933,10 +661,8 @@ fn a_snapshot_replaces_values_it_has_appends_entries_and_reports_every_entry() {
             snapshot_item("d", None),
         ],
     )]);
-    let seen = apply(&mut tables, &bytes).unwrap();
-    assert_eq!(seen.len(), 4);
-    assert_eq!(seen[3], ("t".to_owned(), 3));
-    // "b" had no data in the snapshot and keeps its value; "d" is new and gets an empty one.
+    let seen = apply_snap(&mut tables, &bytes).unwrap();
+    assert_eq!((seen.len(), seen[3].clone()), (4, ("t".to_owned(), 3)));
     assert_eq!(
         values(tables.get(0).unwrap()),
         [
@@ -946,241 +672,84 @@ fn a_snapshot_replaces_values_it_has_appends_entries_and_reports_every_entry() {
             Some(vec![])
         ]
     );
-}
 
-#[test]
-fn a_snapshot_skips_tables_that_do_not_exist() {
-    let mut tables = with_entries();
-    let bytes =
-        string_table_snapshot(&[("elsewhere", vec![snapshot_item("a", None)]), ("t", vec![])]);
+    // Snapshot errors: shrink, mismatched key, malformed inner protobuf
+    let mut err_tables = with_entries();
     assert_eq!(
-        apply(&mut tables, &bytes),
+        apply_snap(
+            &mut err_tables,
+            &string_table_snapshot(&[("elsewhere", vec![snapshot_item("a", None)]), ("t", vec![])]),
+        ),
         Err(
             "string table \"t\": the snapshot has 0 entries, fewer than the 3 the table has".into()
         )
     );
-}
-
-#[test]
-fn a_snapshot_with_a_different_key_for_an_entry_is_an_error() {
-    let mut tables = with_entries();
-    let bytes = string_table_snapshot(&[(
-        "t",
-        vec![snapshot_item("a", None), snapshot_item("x", None)],
-    )]);
     assert_eq!(
-        apply(&mut tables, &bytes),
+        apply_snap(
+            &mut err_tables,
+            &string_table_snapshot(&[(
+                "t",
+                vec![snapshot_item("a", None), snapshot_item("x", None)]
+            )]),
+        ),
         Err("string table \"t\": entry 1 is sent with key \"x\", the table has it as \"b\"".into())
     );
-}
-
-#[test]
-fn a_malformed_snapshot_is_an_error_naming_its_message() {
-    let mut tables = with_entries();
-    let bad_table = field_bytes(1, &[0x0a, 0x05]);
     assert_eq!(
-        apply(&mut tables, &bad_table),
+        apply_snap(&mut err_tables, &field_bytes(1, &[0x0a, 0x05])),
         Err("string table snapshot, CDemoStringTables.table_t at byte 0: length-delimited field needs 5 bytes but only 0 are left".into())
     );
-}
 
-// --- applying decoded messages ---
-
-#[test]
-fn apply_message_and_apply_frame_handle_only_string_table_messages() {
-    use dotadem::{DemoMessage, Message};
-    let mut tables = StringTables::default();
+    // apply_message & apply_frame filter non-string-table messages
+    let mut dispatched = StringTables::default();
     let data = encode(&[entry("a", b"1")], Packing::default());
-    let bytes = create_message("t", 1, &data, Packing::default());
-    let created =
-        Message::decode(dotadem::kinds::svc_messages::CREATE_STRING_TABLE, &bytes).unwrap();
-    assert_eq!(tables.apply_message(&created, |_, _| {}), Ok(true));
-    let tick = Message::decode(dotadem::kinds::net_messages::TICK, &[]).unwrap();
-    assert_eq!(tables.apply_message(&tick, |_, _| {}), Ok(false));
-    let cleared =
-        Message::decode(dotadem::kinds::svc_messages::CLEAR_ALL_STRING_TABLES, &[]).unwrap();
-    assert_eq!(tables.apply_message(&cleared, |_, _| {}), Ok(true));
-    assert!(tables.is_empty());
-    let frame = DemoMessage::decode(dotadem::FrameKind::SyncTick, &[]).unwrap();
-    assert_eq!(tables.apply_frame(&frame, |_, _| {}), Ok(false));
-}
-
-fn modifier_write(entry_type: u64, parent: u32, index: u64, serial: u64) -> Vec<u8> {
-    message(&[
-        field_varint(1, entry_type),
-        field_varint(2, u64::from(parent)),
-        field_varint(3, index),
-        field_varint(4, serial),
-        field_varint(5, 0),
-    ])
-}
-
-#[test]
-fn active_modifiers_apply_in_wire_order_and_resolve_late_names() {
-    use dotadem::kinds::modifier_entries::{ACTIVE, REMOVED};
-    use dotadem::modifiers::{ActiveModifiersTable, ModifierKey};
-
-    let mut tables = StringTables::default();
-    let mut slots = [None; 2];
-    let mut live = ActiveModifiersTable::new(&mut slots);
-    let parent = 123_456;
-    let active = |serial| modifier_write(ACTIVE as u64, parent, 6, serial);
-    let removed = |serial| modifier_write(REMOVED as u64, parent, 6, serial);
-    let entries = [entry("a", &active(5)), entry("b", &active(9))];
+    let create_bytes = create_message("t", 1, &data, Packing::default());
+    let created = Message::decode(svc_messages::CREATE_STRING_TABLE, &create_bytes).unwrap();
+    assert_eq!(dispatched.apply_message(&created, |_, _| {}), Ok(true));
     assert_eq!(
-        track_initial_modifiers(&mut tables, &mut live, &entries),
-        [(0, Some(5)), (1, Some(9))]
+        dispatched.apply_message(
+            &Message::decode(net_messages::TICK, &[]).unwrap(),
+            |_, _| {}
+        ),
+        Ok(false)
     );
-    let instance = live.get(0).unwrap();
     assert_eq!(
-        instance.key,
-        ModifierKey {
-            parent_handle: parent,
-            index: 6,
-            serial_num: 5
-        }
+        dispatched.apply_message(
+            &Message::decode(svc_messages::CLEAR_ALL_STRING_TABLES, &[]).unwrap(),
+            |_, _| {},
+        ),
+        Ok(true)
     );
-    assert_eq!(instance.name(&tables), None);
-    create(
-        &mut tables,
-        "ModifierNames",
-        &[entry("modifier_name", b"")],
-        Packing::default(),
-    )
-    .unwrap();
-    assert_eq!(instance.name(&tables), Some(b"modifier_name".as_slice()));
-
-    let writes = [
-        [entry("a", &active(7)), entry("b", &removed(9))],
-        [entry("a", &removed(8)), entry("b", &active(10))],
-        [
-            entry("a", &removed(7)),
-            entry("b", &modifier_write(30, parent, 6, 10)),
-        ],
-    ];
-    for (entries, expected) in
-        writes
-            .iter()
-            .zip([[Some(7), None], [None, Some(10)], [None, Some(10)]])
-    {
-        let data = encode(entries, Packing::default());
-        let bytes = update_message(0, 2, &data);
-        let update = UpdateStringTable::decode(&bytes).unwrap();
-        tables
-            .update(&update, |table, index| {
-                live.observe(table, index).unwrap();
-                assert_eq!(
-                    live.get(index).map(|instance| instance.key.serial_num),
-                    expected[index]
-                );
-            })
-            .unwrap();
-    }
-    live.clear();
-    assert_eq!(live.iter().count(), 0);
-}
-
-fn track_initial_modifiers(
-    tables: &mut StringTables,
-    live: &mut dotadem::modifiers::ActiveModifiersTable<'_>,
-    entries: &[Entry],
-) -> Vec<(usize, Option<i32>)> {
-    let data = encode(entries, Packing::default());
-    let bytes = create_message(
-        "ActiveModifiers",
-        entries.len() as u64,
-        &data,
-        Packing::default(),
+    assert!(dispatched.is_empty());
+    assert_eq!(
+        dispatched.apply_frame(
+            &DemoMessage::decode(FrameKind::SyncTick, &[]).unwrap(),
+            |_, _| {}
+        ),
+        Ok(false)
     );
-    let create = CreateStringTable::decode(&bytes).unwrap();
-    let mut observed = Vec::new();
-    tables
-        .create(&create, |table, index| {
-            let parsed = live.observe(table, index).unwrap().unwrap();
-            observed.push((index, parsed.serial_num));
-            assert_eq!(
-                live.get(index).map(|instance| instance.key.serial_num),
-                parsed.serial_num
-            );
-        })
-        .unwrap();
-    observed
-}
 
-#[test]
-fn active_modifiers_reject_malformed_writes_and_out_of_capacity_slots() {
-    use dotadem::modifiers::{ActiveModifiersError, ActiveModifiersTable};
-
-    let mut tables = StringTables::default();
-    let mut slots = [None; 1];
-    let mut live = ActiveModifiersTable::new(&mut slots);
-    let active = entry("a", &modifier_write(1, 55, 6, 5));
-    create(
-        &mut tables,
-        "ActiveModifiers",
-        &[active, entry("b", &[])],
-        Packing::default(),
-    )
-    .unwrap();
-    let table = tables.by_name("ActiveModifiers").unwrap();
-    live.observe(table, 0).unwrap();
-    let before = live.get(0).unwrap();
-    assert!(matches!(
-        live.observe(table, 1),
-        Err(ActiveModifiersError::Capacity {
-            index: 1,
-            capacity: 1
-        })
-    ));
-
-    let mut update_slot = |value: Option<&[u8]>| {
-        let mut slot = entry("a", b"");
-        slot.value = value.map(<[u8]>::to_vec);
-        let data = encode(&[slot], Packing::default());
-        let bytes = update_message(0, 1, &data);
-        let update = UpdateStringTable::decode(&bytes).unwrap();
-        tables
-            .update(&update, |table, index| {
-                let applied = live.observe(table, index);
-                if value.is_some() {
-                    assert!(matches!(applied, Err(ActiveModifiersError::Decode(_))));
-                    assert_eq!(live.get(0), Some(before));
-                } else {
-                    assert!(applied.unwrap().is_none());
-                    assert_eq!(live.get(0), None);
-                }
-            })
-            .unwrap();
-    };
-    update_slot(Some(&[0x08]));
-    update_slot(None);
-}
-
-#[test]
-fn replace_snapshot_supports_shrinking_and_renaming_atomically() {
-    let mut tables = with_entries();
-    assert_eq!(keys(tables.by_name("t").unwrap()), ["a", "b", "c"]);
-
-    // Seek backwards to a snapshot with fewer entries and a different key.
+    // replace_snapshot shrinks, renames, grows, and fails atomically on limit
+    let mut rep = with_entries();
     let smaller = string_table_snapshot(&[
         ("t", vec![snapshot_item("x", Some(b"1"))]),
         ("unknown", vec![snapshot_item("z", Some(b"9"))]),
     ]);
-    let snap = StringTablesSnapshot::decode(&smaller).unwrap();
     let mut seen = Vec::new();
-    tables
-        .replace_snapshot(&snap, |table, index| {
-            seen.push((table.name().to_owned(), index));
-        })
-        .unwrap();
+    rep.replace_snapshot(&StringTablesSnapshot::decode(&smaller).unwrap(), |t, i| {
+        seen.push((t.name().to_owned(), i));
+    })
+    .unwrap();
     assert_eq!(seen, [("t".to_owned(), 0)]);
-    let table = tables.by_name("t").unwrap();
-    assert_eq!(keys(table), ["x"]);
-    assert_eq!(values(table), [Some(b"1".to_vec())]);
-    assert_eq!(table.index_of(b"a"), None);
-    assert_eq!(table.index_of(b"x"), Some(0));
+    let table = rep.by_name("t").unwrap();
+    assert_eq!(
+        (keys(table), values(table)),
+        (vec!["x".to_owned()], vec![Some(b"1".to_vec())])
+    );
+    assert_eq!(
+        (table.index_of(b"a"), table.index_of(b"x")),
+        (None, Some(0))
+    );
 
-    // Seek forward to more entries.
     let larger = string_table_snapshot(&[(
         "t",
         vec![
@@ -1189,151 +758,150 @@ fn replace_snapshot_supports_shrinking_and_renaming_atomically() {
             snapshot_item("z", None),
         ],
     )]);
-    let snap = StringTablesSnapshot::decode(&larger).unwrap();
-    tables.replace_snapshot(&snap, |_, _| {}).unwrap();
-    let table = tables.by_name("t").unwrap();
+    rep.replace_snapshot(&StringTablesSnapshot::decode(&larger).unwrap(), |_, _| {})
+        .unwrap();
+    let table = rep.by_name("t").unwrap();
     assert_eq!(keys(table), ["x", "y", "z"]);
     assert_eq!(
         values(table),
         [Some(b"10".to_vec()), Some(b"20".to_vec()), Some(Vec::new())]
     );
 
-    // An over-limit replacement fails atomically without altering the existing table.
     let mut tight = StringTables::new(Limits {
         max_string_table_entries: 2,
         ..Limits::DEFAULT
     });
-    create(
-        &mut tight,
-        "t",
-        &[entry("a", b"1"), entry("b", b"2")],
-        Packing::default(),
-    )
-    .unwrap();
-    let too_big = string_table_snapshot(&[(
-        "t",
-        vec![
-            snapshot_item("x", Some(b"1")),
-            snapshot_item("y", Some(b"2")),
-            snapshot_item("z", Some(b"3")),
-        ],
-    )]);
-    let snap = StringTablesSnapshot::decode(&too_big).unwrap();
-    assert!(tight.replace_snapshot(&snap, |_, _| {}).is_err());
+    create_def(&mut tight, "t", &[entry("a", b"1"), entry("b", b"2")]).unwrap();
+    assert!(
+        tight
+            .replace_snapshot(&StringTablesSnapshot::decode(&larger).unwrap(), |_, _| {})
+            .is_err()
+    );
     assert_eq!(keys(tight.by_name("t").unwrap()), ["a", "b"]);
 }
 
+// --- modifiers & typed helpers ---
+
 #[test]
-fn string_table_name_and_modifier_entry_helpers_resolve_entries() {
+fn active_modifiers_apply_in_wire_order_resolve_names_and_enforce_errors() {
     let mut tables = StringTables::default();
-    create(
-        &mut tables,
-        "EntityNames",
-        &[entry("npc_dota_hero_axe", &[])],
-        Packing::default(),
-    )
-    .unwrap();
-    create(
-        &mut tables,
-        "UnitNames",
-        &[entry("npc_dota_creep_goodguys_melee", &[])],
-        Packing::default(),
-    )
-    .unwrap();
-    create(
-        &mut tables,
-        "ModifierNames",
-        &[entry("modifier_stunned", &[])],
-        Packing::default(),
-    )
-    .unwrap();
-    create(
-        &mut tables,
-        "CooldownNames",
-        &[entry("blink_dagger", &[])],
-        Packing::default(),
-    )
-    .unwrap();
+    let mut slots = [None; 2];
+    let mut live = ActiveModifiersTable::new(&mut slots);
+    let parent = 123_456;
+    let active = |serial| modifier_write(ACTIVE as u64, parent, 6, serial);
+    let removed = |serial| modifier_write(REMOVED as u64, parent, 6, serial);
+    let (a5, a9) = (active(5), active(9));
+    let data = encode(&[entry("a", &a5), entry("b", &a9)], Packing::default());
+    let create_bytes = create_message("ActiveModifiers", 2, &data, Packing::default());
+    let mut observed = Vec::new();
+    tables
+        .create(
+            &CreateStringTable::decode(&create_bytes).unwrap(),
+            |t, idx| {
+                let parsed = live.observe(t, idx).unwrap().unwrap();
+                observed.push((idx, parsed.serial_num));
+                assert_eq!(live.get(idx).map(|i| i.key.serial_num), parsed.serial_num);
+            },
+        )
+        .unwrap();
+    assert_eq!(observed, [(0, Some(5)), (1, Some(9))]);
 
-    assert_eq!(tables.entity_name(0), Some("npc_dota_hero_axe"));
-    assert_eq!(tables.unit_name(0), Some("npc_dota_creep_goodguys_melee"));
-    assert_eq!(tables.modifier_name(0), Some("modifier_stunned"));
-    assert_eq!(tables.cooldown_name(0), Some("blink_dagger"));
-    assert_eq!(tables.key_str("ModifierNames", 0), Some("modifier_stunned"));
-    assert_eq!(tables.entity_name(9), None);
-
-    let mod_bytes = message(&[
-        field_varint(1, 1),
-        field_varint(2, 100),
-        field_varint(3, 2),
-        field_varint(4, 7),
-        field_varint(5, 0),
-        field_varint(10, 200),
-        field_varint(11, 300),
-        field_varint(43, 42),
-        field_fixed32(44, 1.5f32.to_bits()),
-    ]);
-    let mod_entry = dotadem::ModifierEntry::decode(&mod_bytes).unwrap();
+    let instance = live.get(0).unwrap();
     assert_eq!(
-        mod_entry.key(),
-        Some(dotadem::ModifierKey {
-            parent_handle: 100,
-            index: 2,
-            serial_num: 7,
+        instance.key,
+        ModifierKey {
+            parent_handle: parent,
+            index: 6,
+            serial_num: 5,
+        }
+    );
+    assert_eq!(instance.name(&tables), None);
+    create_def(&mut tables, "ModifierNames", &[entry("modifier_name", b"")]).unwrap();
+    assert_eq!(instance.name(&tables), Some(b"modifier_name".as_slice()));
+
+    let steps = [
+        (active(7), removed(9), [Some(7), None]),
+        (removed(8), active(10), [None, Some(10)]),
+        (
+            removed(7),
+            modifier_write(30, parent, 6, 10),
+            [None, Some(10)],
+        ),
+    ];
+    for (v0, v1, expected) in &steps {
+        let data = encode(&[entry("a", v0), entry("b", v1)], Packing::default());
+        let upd_bytes = update_message(0, 2, &data);
+        let upd = UpdateStringTable::decode(&upd_bytes).unwrap();
+        tables
+            .update(&upd, |table, idx| {
+                live.observe(table, idx).unwrap();
+                assert_eq!(live.get(idx).map(|i| i.key.serial_num), expected[idx]);
+            })
+            .unwrap();
+    }
+    live.clear();
+    assert_eq!(live.iter().count(), 0);
+
+    // Capacity overflow, malformed write, and None-value clear
+    let mut cap_tables = StringTables::default();
+    let mut cap_slots = [None; 1];
+    let mut cap_live = ActiveModifiersTable::new(&mut cap_slots);
+    let m0 = modifier_write(1, 55, 6, 5);
+    create_def(
+        &mut cap_tables,
+        "ActiveModifiers",
+        &[entry("a", &m0), entry("b", &[])],
+    )
+    .unwrap();
+    let table = cap_tables.by_name("ActiveModifiers").unwrap();
+    cap_live.observe(table, 0).unwrap();
+    let before = cap_live.get(0).unwrap();
+    assert!(matches!(
+        cap_live.observe(table, 1),
+        Err(ActiveModifiersError::Capacity {
+            index: 1,
+            capacity: 1
         })
-    );
-    assert_eq!(mod_entry.name_str(&tables), Some("modifier_stunned"));
-    assert_eq!(
-        mod_entry.parent_handle(),
-        Some(dotadem::Handle::from_raw(100))
-    );
-    assert_eq!(
-        mod_entry.caster_handle(),
-        Some(dotadem::Handle::from_raw(200))
-    );
-    assert_eq!(
-        mod_entry.ability_handle(),
-        Some(dotadem::Handle::from_raw(300))
-    );
-    assert_eq!(
-        mod_entry
-            .custom_int_values()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap(),
-        vec![42]
-    );
-    assert_eq!(
-        mod_entry
-            .custom_float_values()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap(),
-        vec![1.5]
-    );
+    ));
+
+    for val in [Some(&[0x08u8][..]), None] {
+        let mut slot = entry("a", b"");
+        slot.value = val;
+        let data = encode(&[slot], Packing::default());
+        let upd_bytes = update_message(0, 1, &data);
+        let upd = UpdateStringTable::decode(&upd_bytes).unwrap();
+        cap_tables
+            .update(&upd, |table, idx| {
+                let applied = cap_live.observe(table, idx);
+                if val.is_some() {
+                    assert!(matches!(applied, Err(ActiveModifiersError::Decode(_))));
+                    assert_eq!(cap_live.get(0), Some(before));
+                } else {
+                    assert!(applied.unwrap().is_none());
+                    assert_eq!(cap_live.get(0), None);
+                }
+            })
+            .unwrap();
+    }
 }
 
 #[test]
 fn active_modifiers_empty_slice_clears_slot_and_sync_handles_shrinking_snapshots() {
-    use dotadem::kinds::modifier_entries::ACTIVE;
-    use dotadem::modifiers::{ActiveModifiersError, ActiveModifiersTable};
-
     let mut tables = StringTables::default();
     let mut slots = [None; 3];
     let mut live = ActiveModifiersTable::new(&mut slots);
     let m0 = modifier_write(ACTIVE as u64, 100, 1, 10);
     let m1 = modifier_write(ACTIVE as u64, 200, 2, 20);
     let m2 = modifier_write(ACTIVE as u64, 300, 3, 30);
-    create(
+    create_def(
         &mut tables,
         "ActiveModifiers",
         &[entry("0", &m0), entry("1", &m1), entry("2", &m2)],
-        Packing::default(),
     )
     .unwrap();
     live.sync(&tables).unwrap();
     assert_eq!(live.iter().count(), 3);
 
-    // A snapshot with fewer entries AND an absent data field (stored as empty slice `Some(&[])`)
-    // clears slot 0 (empty slice) and slot 2 (removed by shrink) while keeping slot 1.
     let shrink = string_table_snapshot(&[(
         "ActiveModifiers",
         vec![snapshot_item("0", None), snapshot_item("1", Some(&m1))],
@@ -1341,11 +909,10 @@ fn active_modifiers_empty_slice_clears_slot_and_sync_handles_shrinking_snapshots
     let snap = StringTablesSnapshot::decode(&shrink).unwrap();
     tables.replace_snapshot(&snap, |_, _| {}).unwrap();
     live.sync(&tables).unwrap();
-    assert!(live.get(0).is_none());
+    assert!(live.get(0).is_none() && live.get(2).is_none());
     assert_eq!(live.get(1).unwrap().key.serial_num, 20);
-    assert!(live.get(2).is_none());
 
-    // Direct observe on a slot carrying Some(&[]) also clears the slot.
+    // Direct observe on Some(&[]) clears slot
     let m0_again = modifier_write(ACTIVE as u64, 100, 1, 11);
     let restored = string_table_snapshot(&[(
         "ActiveModifiers",
@@ -1367,7 +934,7 @@ fn active_modifiers_empty_slice_clears_slot_and_sync_handles_shrinking_snapshots
         .unwrap();
     assert!(live.get(0).is_none());
 
-    // Sync is atomic on decode error and capacity overflow.
+    // Atomic sync on decode error and capacity overflow
     let bad =
         string_table_snapshot(&[("ActiveModifiers", vec![snapshot_item("0", Some(&[0x08]))])]);
     tables
@@ -1402,48 +969,91 @@ fn active_modifiers_empty_slice_clears_slot_and_sync_handles_shrinking_snapshots
 }
 
 #[test]
-fn string_table_typed_userinfo_econ_items_and_query_port_helpers() {
+fn string_table_name_modifier_userinfo_econ_and_query_port_helpers() {
     let mut tables = StringTables::default();
-    let mut steamid_field = vec![(4u8 << 3) | 1];
-    steamid_field.extend_from_slice(&76_561_198_000_000_001u64.to_le_bytes());
+    for (table, key) in [
+        ("EntityNames", "npc_dota_hero_axe"),
+        ("UnitNames", "npc_dota_creep_goodguys_melee"),
+        ("ModifierNames", "modifier_stunned"),
+        ("CooldownNames", "blink_dagger"),
+    ] {
+        create_def(&mut tables, table, &[entry(key, &[])]).unwrap();
+    }
+    assert_eq!(tables.entity_name(0), Some("npc_dota_hero_axe"));
+    assert_eq!(tables.unit_name(0), Some("npc_dota_creep_goodguys_melee"));
+    assert_eq!(tables.modifier_name(0), Some("modifier_stunned"));
+    assert_eq!(tables.cooldown_name(0), Some("blink_dagger"));
+    assert_eq!(tables.key_str("ModifierNames", 0), Some("modifier_stunned"));
+    assert_eq!(tables.entity_name(9), None);
+
+    let mut mod_parts = varints(&[
+        (1, 1),
+        (2, 100),
+        (3, 2),
+        (4, 7),
+        (5, 0),
+        (10, 200),
+        (11, 300),
+        (43, 42),
+    ]);
+    mod_parts.push(field_f32(44, 1.5));
+    let mod_bytes = message(&mod_parts);
+    let mod_entry = ModifierEntry::decode(&mod_bytes).unwrap();
+    assert_eq!(
+        mod_entry.key(),
+        Some(ModifierKey {
+            parent_handle: 100,
+            index: 2,
+            serial_num: 7,
+        })
+    );
+    assert_eq!(mod_entry.name_str(&tables), Some("modifier_stunned"));
+    assert_eq!(mod_entry.parent_handle(), Some(Handle::from_raw(100)));
+    assert_eq!(mod_entry.caster_handle(), Some(Handle::from_raw(200)));
+    assert_eq!(mod_entry.ability_handle(), Some(Handle::from_raw(300)));
+    assert_eq!(
+        mod_entry
+            .custom_int_values()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        vec![42]
+    );
+    assert_eq!(
+        mod_entry
+            .custom_float_values()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        vec![1.5]
+    );
+
+    // userinfo, EconItems, server_query_info
     let pi = message(&[
         text(1, "Alice"),
-        steamid_field,
+        field_fixed64(4, 76_561_198_000_000_001),
         field_varint(3, 7),
         field_varint(5, 0),
     ]);
-    create(
-        &mut tables,
-        "userinfo",
-        &[entry("0", &pi), entry("1", &[])],
-        Packing::default(),
-    )
-    .unwrap();
+    create_def(&mut tables, "userinfo", &[entry("0", &pi), entry("1", &[])]).unwrap();
     let alice = tables.player_info(0).unwrap().unwrap();
-    assert_eq!(alice.name, Some("Alice"));
-    assert_eq!(alice.steamid, Some(76561198000000001));
-    assert_eq!(alice.userid, Some(7));
+    fields!(
+        alice,
+        name = "Alice",
+        steamid = 76_561_198_000_000_001,
+        userid = 7
+    );
     assert!(tables.player_info(1).is_none());
     assert_eq!(tables.player_infos().count(), 1);
 
-    let econ = message(&[field_varint(1, 555), field_varint(4, 1234)]);
-    create(
-        &mut tables,
-        "EconItems",
-        &[entry("0", &econ)],
-        Packing::default(),
-    )
-    .unwrap();
+    let econ = message(&varints(&[(1, 555), (4, 1234)]));
+    create_def(&mut tables, "EconItems", &[entry("0", &econ)]).unwrap();
     let item = tables.econ_item(0).unwrap().unwrap();
-    assert_eq!(item.id, Some(555));
-    assert_eq!(item.def_index, Some(1234));
+    fields!(item, id = 555, def_index = 1234);
     assert_eq!(tables.econ_items().count(), 1);
 
-    create(
+    create_def(
         &mut tables,
         "server_query_info",
         &[entry("QueryPort", &27015u32.to_le_bytes())],
-        Packing::default(),
     )
     .unwrap();
     assert_eq!(tables.query_port(), Some(27015));

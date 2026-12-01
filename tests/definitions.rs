@@ -6,74 +6,32 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dotadem::definitions::{self, Label};
 
-const FILES: [(&str, &str); 19] = [
-    ("demo.proto", include_str!("../proto/demo.proto")),
-    (
-        "netmessages.proto",
-        include_str!("../proto/netmessages.proto"),
-    ),
-    (
-        "networkbasetypes.proto",
-        include_str!("../proto/networkbasetypes.proto"),
-    ),
-    (
-        "gameevents.proto",
-        include_str!("../proto/gameevents.proto"),
-    ),
-    (
-        "usermessages.proto",
-        include_str!("../proto/usermessages.proto"),
-    ),
-    (
-        "dota_usermessages.proto",
-        include_str!("../proto/dota_usermessages.proto"),
-    ),
-    (
-        "dota_shared_enums.proto",
-        include_str!("../proto/dota_shared_enums.proto"),
-    ),
-    (
-        "dota_modifiers.proto",
-        include_str!("../proto/dota_modifiers.proto"),
-    ),
-    (
-        "dota_commonmessages.proto",
-        include_str!("../proto/dota_commonmessages.proto"),
-    ),
-    ("te.proto", include_str!("../proto/te.proto")),
-    (
-        "base_gcmessages.proto",
-        include_str!("../proto/base_gcmessages.proto"),
-    ),
-    (
-        "dota_gcmessages_common.proto",
-        include_str!("../proto/dota_gcmessages_common.proto"),
-    ),
-    (
-        "dota_gcmessages_common_craftworks.proto",
-        include_str!("../proto/dota_gcmessages_common_craftworks.proto"),
-    ),
-    (
-        "dota_gcmessages_common_match_management.proto",
-        include_str!("../proto/dota_gcmessages_common_match_management.proto"),
-    ),
-    (
-        "dota_gcmessages_common_monster_hunter.proto",
-        include_str!("../proto/dota_gcmessages_common_monster_hunter.proto"),
-    ),
-    (
-        "dota_gcmessages_common_overworld.proto",
-        include_str!("../proto/dota_gcmessages_common_overworld.proto"),
-    ),
-    (
-        "dota_match_metadata.proto",
-        include_str!("../proto/dota_match_metadata.proto"),
-    ),
-    ("events.proto", include_str!("../proto/events.proto")),
-    (
-        "gcsdk_gcmessages.proto",
-        include_str!("../proto/gcsdk_gcmessages.proto"),
-    ),
+macro_rules! protos {
+    ($($file:literal),+ $(,)?) => {
+        [$(($file, include_str!(concat!("../proto/", $file))),)+]
+    };
+}
+
+const FILES: [(&str, &str); 19] = protos![
+    "demo.proto",
+    "netmessages.proto",
+    "networkbasetypes.proto",
+    "gameevents.proto",
+    "usermessages.proto",
+    "dota_usermessages.proto",
+    "dota_shared_enums.proto",
+    "dota_modifiers.proto",
+    "dota_commonmessages.proto",
+    "te.proto",
+    "base_gcmessages.proto",
+    "dota_gcmessages_common.proto",
+    "dota_gcmessages_common_craftworks.proto",
+    "dota_gcmessages_common_match_management.proto",
+    "dota_gcmessages_common_monster_hunter.proto",
+    "dota_gcmessages_common_overworld.proto",
+    "dota_match_metadata.proto",
+    "events.proto",
+    "gcsdk_gcmessages.proto",
 ];
 const SOURCE_NOTE: &str = include_str!("../proto/SOURCE.md");
 

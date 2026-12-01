@@ -7,18 +7,17 @@ use common::*;
 use dotadem::Fault;
 use dotadem::bits::BitReader;
 use dotadem::decoder::{
-    Decoder, DecoderError, Encoding, FloatDecoder, MAX_BLOB_BYTES, MAX_STRING_BYTES, QAngleDecoder,
-    Value, decode_field,
+    Decoder as D, DecoderError, Encoding, FloatDecoder as F, MAX_BLOB_BYTES, MAX_STRING_BYTES,
+    QAngleDecoder as Q, Value as V, decode_field,
 };
 use dotadem::quantized::Quantized;
 
-fn decode(decoder: Decoder, writer: &BitWriter) -> Result<Value, Fault> {
+fn decode(decoder: D, writer: &BitWriter) -> Result<V, Fault> {
     let bytes = writer.finish();
     decode_field(&mut BitReader::new(&bytes), &decoder)
 }
 
-/// The value, and the bits left after it.
-fn decode_with_rest(decoder: Decoder, writer: &BitWriter) -> (Value, u64) {
+fn decode_with_rest(decoder: D, writer: &BitWriter) -> (V, u64) {
     let bytes = writer.finish();
     let mut reader = BitReader::new(&bytes);
     let value = decoder.decode(&mut reader).expect("the pattern is valid");
@@ -43,75 +42,63 @@ fn quantized(bits: u32, flags: u8, min: f32, max: f32) -> Quantized {
     Quantized::new(bits, flags, min, max).expect("the range can be represented")
 }
 
+fn vec_dec(dimensions: u8, element: F) -> D {
+    D::Vector {
+        dimensions,
+        element,
+    }
+}
+
+fn resolve(base_type: &str, encoding: Encoding<'_>) -> Result<D, DecoderError> {
+    D::resolve(&encoding, base_type)
+}
+
 // --- integers ---
 
 #[test]
 fn integer_decoders_read_bools_varints_and_fixed_widths() {
-    let ten_ff = bits(&[
-        (0xFF, 8),
-        (0xFF, 8),
-        (0xFF, 8),
-        (0xFF, 8),
-        (0xFF, 8),
-        (0xFF, 8),
-        (0xFF, 8),
-        (0xFF, 8),
-        (0xFF, 8),
-        (0x01, 8),
-    ]);
+    let mut ten_ff = bits(&[(0xFF, 8); 9]);
+    ten_ff.bits(0x01, 8);
     let cases = [
-        (Decoder::Bool, bits(&[(1, 1)]), Value::Bool(true)),
-        (Decoder::Bool, bits(&[(0, 1)]), Value::Bool(false)),
-        (Decoder::VarUnsigned32, varint_bits(300), Value::U32(300)),
-        (
-            Decoder::VarUnsigned32,
-            varint_bits(u32::MAX),
-            Value::U32(u32::MAX),
-        ),
+        (D::Bool, bits(&[(1, 1)]), V::Bool(true)),
+        (D::Bool, bits(&[(0, 1)]), V::Bool(false)),
+        (D::VarUnsigned32, varint_bits(300), V::U32(300)),
+        (D::VarUnsigned32, varint_bits(u32::MAX), V::U32(u32::MAX)),
         // 35-bit varint drops bits above 32, matching the game reader.
         (
-            Decoder::VarUnsigned32,
+            D::VarUnsigned32,
             bits(&[(0xFF, 8), (0xFF, 8), (0xFF, 8), (0xFF, 8), (0x1F, 8)]),
-            Value::U32(u32::MAX),
+            V::U32(u32::MAX),
         ),
-        (Decoder::VarSigned64, bits(&[(5, 8)]), Value::I64(-3)),
-        (Decoder::MinusOne, varint_bits(0), Value::I32(-1)),
-        (Decoder::MinusOne, varint_bits(8), Value::I32(7)),
-        (Decoder::Signed(8), bits(&[(0xFF, 8)]), Value::I32(-1)),
-        (Decoder::Signed(8), bits(&[(0x80, 8)]), Value::I32(-128)),
-        (Decoder::Signed(8), bits(&[(0x7F, 8)]), Value::I32(127)),
-        (Decoder::Signed(4), bits(&[(0b1000, 4)]), Value::I32(-8)),
-        (Decoder::Signed(32), bits(&[(u32::MAX, 32)]), Value::I32(-1)),
+        (D::VarSigned64, bits(&[(5, 8)]), V::I64(-3)),
+        (D::MinusOne, varint_bits(0), V::I32(-1)),
+        (D::MinusOne, varint_bits(8), V::I32(7)),
+        (D::Signed(8), bits(&[(0xFF, 8)]), V::I32(-1)),
+        (D::Signed(8), bits(&[(0x80, 8)]), V::I32(-128)),
+        (D::Signed(8), bits(&[(0x7F, 8)]), V::I32(127)),
+        (D::Signed(4), bits(&[(0b1000, 4)]), V::I32(-8)),
+        (D::Signed(32), bits(&[(u32::MAX, 32)]), V::I32(-1)),
         (
-            Decoder::Unsigned(32),
+            D::Unsigned(32),
             bits(&[(0xDEAD_BEEF, 32)]),
-            Value::U32(0xDEAD_BEEF),
+            V::U32(0xDEAD_BEEF),
         ),
         (
-            Decoder::Fixed64,
+            D::Fixed64,
             bits(&[(0x89AB_CDEF, 32), (0x0123_4567, 32)]),
-            Value::U64(0x0123_4567_89AB_CDEF),
+            V::U64(0x0123_4567_89AB_CDEF),
         ),
     ];
     for (decoder, writer, expected) in &cases {
         assert_eq!(decode(*decoder, writer), Ok(expected.clone()), "{decoder}");
     }
-    assert_eq!(
-        decode(Decoder::VarUnsigned64, &ten_ff),
-        Ok(Value::U64(u64::MAX))
-    );
-    assert_eq!(
-        decode(Decoder::VarSigned64, &ten_ff),
-        Ok(Value::I64(i64::MIN))
-    );
-    // 65-bit varint loses the bit above 64.
+    assert_eq!(decode(D::VarUnsigned64, &ten_ff), Ok(V::U64(u64::MAX)));
+    assert_eq!(decode(D::VarSigned64, &ten_ff), Ok(V::I64(i64::MIN)));
+
     let mut sixty_five = bits(&[(0xFF, 8); 9]);
     sixty_five.bits(0x03, 8);
-    assert_eq!(
-        decode(Decoder::VarUnsigned64, &sixty_five),
-        Ok(Value::U64(u64::MAX))
-    );
-    // Zigzag signed 32-bit varint.
+    assert_eq!(decode(D::VarUnsigned64, &sixty_five), Ok(V::U64(u64::MAX)));
+
     for (wire, expected) in [
         (0u32, 0i32),
         (1, -1),
@@ -122,8 +109,8 @@ fn integer_decoders_read_bools_varints_and_fixed_widths() {
         (u32::MAX, i32::MIN),
     ] {
         assert_eq!(
-            decode(Decoder::VarSigned32, &varint_bits(wire)),
-            Ok(Value::I32(expected)),
+            decode(D::VarSigned32, &varint_bits(wire)),
+            Ok(V::I32(expected)),
             "{wire}"
         );
     }
@@ -132,16 +119,16 @@ fn integer_decoders_read_bools_varints_and_fixed_widths() {
 #[test]
 fn truncated_varints_and_fixed_widths_stop_at_exact_bit_counts() {
     assert_eq!(
-        decode_with_rest(Decoder::VarSigned32, &bits(&[(0xFF, 8); 6])),
-        (Value::I32(0), 8)
+        decode_with_rest(D::VarSigned32, &bits(&[(0xFF, 8); 6])),
+        (V::I32(0), 8)
     );
     assert_eq!(
-        decode_with_rest(Decoder::VarUnsigned64, &bits(&[(0x80, 8); 11])),
-        (Value::U64(0), 8)
+        decode_with_rest(D::VarUnsigned64, &bits(&[(0x80, 8); 11])),
+        (V::U64(0), 8)
     );
     assert_eq!(
-        decode_with_rest(Decoder::Unsigned(8), &bits(&[(0xAB, 8), (0xFFFF, 16)])),
-        (Value::U32(0xAB), 16)
+        decode_with_rest(D::Unsigned(8), &bits(&[(0xAB, 8), (0xFFFF, 16)])),
+        (V::U32(0xAB), 16)
     );
 }
 
@@ -152,24 +139,24 @@ fn string_and_blob_decoders_handle_terminators_raw_bytes_and_limits() {
     let mut w = BitWriter::default();
     w.bytes(b"abc\0").bits(0b101, 3);
     assert_eq!(
-        decode_with_rest(Decoder::String, &w),
-        (Value::String(b"abc"[..].into()), 8)
+        decode_with_rest(D::String, &w),
+        (V::String(b"abc"[..].into()), 8)
     );
     assert_eq!(
-        decode(Decoder::String, &bits(&[(0, 8)])),
-        Ok(Value::String([][..].into()))
+        decode(D::String, &bits(&[(0, 8)])),
+        Ok(V::String([][..].into()))
     );
     let mut non_utf8 = BitWriter::default();
     non_utf8.bytes(&[0xFF, 0xFE, 0]);
     assert_eq!(
-        decode(Decoder::String, &non_utf8),
-        Ok(Value::String([0xFF, 0xFE][..].into()))
+        decode(D::String, &non_utf8),
+        Ok(V::String([0xFF, 0xFE][..].into()))
     );
     let mut long = BitWriter::default();
     long.bytes(&vec![b'x'; MAX_STRING_BYTES + 40]);
     assert_eq!(
-        decode_with_rest(Decoder::String, &long),
-        (Value::String(vec![b'x'; MAX_STRING_BYTES].into()), 40 * 8)
+        decode_with_rest(D::String, &long),
+        (V::String(vec![b'x'; MAX_STRING_BYTES].into()), 40 * 8)
     );
 
     let mut unaligned = BitWriter::default();
@@ -178,28 +165,27 @@ fn string_and_blob_decoders_handle_terminators_raw_bytes_and_limits() {
     let mut reader = BitReader::new(&raw);
     reader.read_bits(3).unwrap();
     assert_eq!(
-        Decoder::Blob.decode(&mut reader),
-        Ok(Value::Blob([7, 8, 9][..].into()))
+        D::Blob.decode(&mut reader),
+        Ok(V::Blob([7, 8, 9][..].into()))
     );
 
-    // Errors: unterminated string, oversized blob, truncated blob.
     let mut short_str = BitWriter::default();
     short_str.bytes(b"abc");
     let mut short_blob = BitWriter::default();
     short_blob.varint32(5).bytes(&[1, 2]);
     for (decoder, writer, expected) in [
         (
-            Decoder::String,
+            D::String,
             short_str,
             "bits needs 8 bits but only 0 are left",
         ),
         (
-            Decoder::Blob,
+            D::Blob,
             varint_bits(MAX_BLOB_BYTES as u32 + 1),
             "binary field is 1048577 bytes, above the 1048576 limit",
         ),
         (
-            Decoder::Blob,
+            D::Blob,
             short_blob,
             "bytes needs 40 bits but only 16 are left",
         ),
@@ -212,23 +198,18 @@ fn string_and_blob_decoders_handle_terminators_raw_bytes_and_limits() {
 
 #[test]
 fn noscale_and_coord_floats_decode_bits_parts_and_signs() {
-    let noscale = Decoder::Float(FloatDecoder::NoScale);
+    let noscale = D::Float(F::NoScale);
     assert_eq!(
         decode(noscale, &bits(&[(1.5f32.to_bits(), 32)])),
-        Ok(Value::F32(1.5))
+        Ok(V::F32(1.5))
     );
     let nan = 0x7FC0_1234;
-    let Ok(Value::F32(val)) = decode(noscale, &bits(&[(nan, 32)])) else {
-        panic!("a float");
-    };
+    let val = unwrap_pat!(decode(noscale, &bits(&[(nan, 32)])), Ok(V::F32(v)) => v);
     assert_eq!(val.to_bits(), nan, "a NaN keeps its payload");
 
     assert_eq!(
-        decode_with_rest(
-            Decoder::Float(FloatDecoder::Coord),
-            &bits(&[(0, 2), (0xFF, 8)])
-        ),
-        (Value::F32(0.0), 14)
+        decode_with_rest(D::Float(F::Coord), &bits(&[(0, 2), (0xFF, 8)])),
+        (V::F32(0.0), 14)
     );
     let coord_cases: &[(&[(u32, u32)], u32)] = &[
         (&[(1, 1), (0, 1), (0, 1), (9, 14)], 10.0f32.to_bits()),
@@ -244,9 +225,7 @@ fn noscale_and_coord_floats_decode_bits_parts_and_signs() {
         ),
     ];
     for &(pattern, expected_bits) in coord_cases {
-        let Ok(Value::F32(v)) = decode(Decoder::Float(FloatDecoder::Coord), &bits(pattern)) else {
-            panic!("a float");
-        };
+        let v = unwrap_pat!(decode(D::Float(F::Coord), &bits(pattern)), Ok(V::F32(v)) => v);
         assert_eq!(v.to_bits(), expected_bits);
     }
 }
@@ -254,11 +233,7 @@ fn noscale_and_coord_floats_decode_bits_parts_and_signs() {
 // --- quantized floats ---
 
 fn quantized_value(q: Quantized, pattern: &[(u32, u32)]) -> f32 {
-    let Ok(Value::F32(value)) = decode(Decoder::Float(FloatDecoder::Quantized(q)), &bits(pattern))
-    else {
-        panic!("a float");
-    };
-    value
+    unwrap_pat!(decode(D::Float(F::Quantized(q)), &bits(pattern)), Ok(V::F32(v)) => v)
 }
 
 #[test]
@@ -305,8 +280,7 @@ fn quantized_floats_adjust_ranges_flags_and_integers() {
     assert_eq!(quantized_value(z_in, &[(1, 1)]), 0.0);
     assert_eq!(quantized_value(z_in, &[(0, 1), (0, 8)]), -1.0);
     let z_out = quantized(8, 4, 1.0, 2.0);
-    assert_eq!(z_out.flags(), 0);
-    assert_eq!(quantized_value(z_out, &[(0, 8)]), 1.0);
+    assert_eq!((z_out.flags(), quantized_value(z_out, &[(0, 8)])), (0, 1.0));
     let z_min = quantized(8, 4, 0.0, 1.0);
     assert_eq!((z_min.max(), z_min.flags()), (1.0, 0));
 
@@ -325,37 +299,40 @@ fn quantized_floats_adjust_ranges_flags_and_integers() {
 
 #[test]
 fn quantized_float_errors_and_truncation() {
-    assert_eq!(
-        Quantized::new(0, 0, 0.0, 1.0).unwrap_err().to_string(),
-        "a quantized float cannot have 0 bits, only 1 to 31"
-    );
+    for (args, expected) in [
+        (
+            (0, 0, 0.0, 1.0),
+            "a quantized float cannot have 0 bits, only 1 to 31",
+        ),
+        (
+            (8, 0, 0.0, f32::INFINITY),
+            "a quantized float of 8 bits cannot represent the range 0 to inf",
+        ),
+        (
+            (8, 0, f32::NAN, 1.0),
+            "a quantized float of 8 bits cannot represent the range NaN to 1",
+        ),
+    ] {
+        assert_eq!(
+            Quantized::new(args.0, args.1, args.2, args.3)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
     assert_eq!(
         Quantized::new(32, 0, 0.0, 1.0).unwrap_err(),
         DecoderError::QuantizedBits { bits: 32 }
     );
-    assert_eq!(
-        Quantized::new(8, 0, 0.0, f32::INFINITY)
-            .unwrap_err()
-            .to_string(),
-        "a quantized float of 8 bits cannot represent the range 0 to inf"
-    );
-    assert_eq!(
-        Quantized::new(8, 0, f32::NAN, 1.0).unwrap_err().to_string(),
-        "a quantized float of 8 bits cannot represent the range NaN to 1"
-    );
     assert!(Quantized::new(8, 0, 0.0, f32::NEG_INFINITY).is_err());
-    // Finite bounds whose span overflows single precision under rounding / integer-exact flags
-    // must be rejected instead of producing non-finite bounds or NaN multipliers.
-    assert!(matches!(
-        Quantized::new(8, 0x0A, -2.0e38, 2.0e38),
-        Err(DecoderError::QuantizedRange { .. })
-    ));
-    assert!(matches!(
-        Quantized::new(8, 0x01, -2.0e38, 2.0e38),
-        Err(DecoderError::QuantizedRange { .. })
-    ));
+    for flags in [0x0A, 0x01] {
+        assert!(matches!(
+            Quantized::new(8, flags, -2.0e38, 2.0e38),
+            Err(DecoderError::QuantizedRange { .. })
+        ));
+    }
 
-    let decoder = Decoder::Float(FloatDecoder::Quantized(quantized(8, 2, 0.0, 60.0)));
+    let decoder = D::Float(F::Quantized(quantized(8, 2, 0.0, 60.0)));
     assert_eq!(
         decode(decoder, &bits(&[(0, 1)])).unwrap_err().to_string(),
         "bits needs 8 bits but only 7 are left"
@@ -366,20 +343,20 @@ fn quantized_float_errors_and_truncation() {
 
 #[test]
 fn angle_decoders_cover_all_encodings() {
-    type Pattern<'a> = &'a [(u32, u32)];
-    let cases: &[(QAngleDecoder, Pattern<'_>, [f32; 3])] = &[
+    type AngleCase<'a> = (Q, &'a [(u32, u32)], [f32; 3]);
+    let cases: &[AngleCase<'_>] = &[
         (
-            QAngleDecoder::Bits(8),
+            Q::Bits(8),
             &[(64, 8), (0, 8), (255, 8)],
             [90.0, 0.0, 358.59375],
         ),
         (
-            QAngleDecoder::Bits(31),
+            Q::Bits(31),
             &[(1 << 30, 31), (0, 31), (0, 31)],
             [-180.0, 0.0, 0.0],
         ),
         (
-            QAngleDecoder::Coords,
+            Q::Coords,
             &[
                 (1, 1),
                 (0, 1),
@@ -396,12 +373,12 @@ fn angle_decoders_cover_all_encodings() {
             [10.0, 0.0, -0.09375],
         ),
         (
-            QAngleDecoder::Precise,
+            Q::Precise,
             &[(0, 1), (1, 1), (0, 1), (1 << 19, 20)],
             [0.0, 180.0, 0.0],
         ),
         (
-            QAngleDecoder::NoScale,
+            Q::NoScale,
             &[
                 (1.0f32.to_bits(), 32),
                 (2.0f32.to_bits(), 32),
@@ -409,26 +386,22 @@ fn angle_decoders_cover_all_encodings() {
             ],
             [1.0, 2.0, 3.0],
         ),
+        (Q::PitchYaw(8), &[(32, 8), (192, 8)], [45.0, 270.0, 0.0]),
         (
-            QAngleDecoder::PitchYaw(8),
-            &[(32, 8), (192, 8)],
-            [45.0, 270.0, 0.0],
-        ),
-        (
-            QAngleDecoder::PitchYaw(0),
+            Q::PitchYaw(0),
             &[(1.5f32.to_bits(), 32), (2.5f32.to_bits(), 32)],
             [1.5, 2.5, 0.0],
         ),
         (
-            QAngleDecoder::PitchYaw(32),
+            Q::PitchYaw(32),
             &[(1.5f32.to_bits(), 32), (2.5f32.to_bits(), 32)],
             [1.5, 2.5, 0.0],
         ),
     ];
     for &(decoder, pattern, expected) in cases {
         assert_eq!(
-            decode(Decoder::QAngle(decoder), &bits(pattern)),
-            Ok(Value::Vector3(expected)),
+            decode(D::QAngle(decoder), &bits(pattern)),
+            Ok(V::Vector3(expected)),
             "{decoder:?}"
         );
     }
@@ -438,99 +411,69 @@ fn angle_decoders_cover_all_encodings() {
 fn vector_and_normal_vector_decoders() {
     assert_eq!(
         decode(
-            Decoder::Vector {
-                dimensions: 3,
-                element: FloatDecoder::NoScale
-            },
+            vec_dec(3, F::NoScale),
             &bits(&[
                 (1.0f32.to_bits(), 32),
                 (2.0f32.to_bits(), 32),
                 (3.0f32.to_bits(), 32)
             ])
         ),
-        Ok(Value::Vector3([1.0, 2.0, 3.0]))
+        Ok(V::Vector3([1.0, 2.0, 3.0]))
     );
     let one = [(1, 1), (0, 1), (0, 1), (0, 14)];
     let pattern: Vec<_> = std::iter::repeat_n(one, 4).flatten().collect();
     assert_eq!(
-        decode(
-            Decoder::Vector {
-                dimensions: 2,
-                element: FloatDecoder::Coord
-            },
-            &bits(&pattern)
-        ),
-        Ok(Value::Vector2([1.0, 1.0]))
+        decode(vec_dec(2, F::Coord), &bits(&pattern)),
+        Ok(V::Vector2([1.0, 1.0]))
     );
     assert_eq!(
-        decode(
-            Decoder::Vector {
-                dimensions: 4,
-                element: FloatDecoder::Coord
-            },
-            &bits(&pattern)
-        ),
-        Ok(Value::Vector4([1.0; 4]))
+        decode(vec_dec(4, F::Coord), &bits(&pattern)),
+        Ok(V::Vector4([1.0; 4]))
     );
 
     assert_eq!(
-        decode(Decoder::VectorNormal, &bits(&[(0, 2), (0, 1)])),
-        Ok(Value::Vector3([0.0, 0.0, 1.0]))
+        decode(D::VectorNormal, &bits(&[(0, 2), (0, 1)])),
+        Ok(V::Vector3([0.0, 0.0, 1.0]))
     );
     assert_eq!(
-        decode(Decoder::VectorNormal, &bits(&[(0, 2), (1, 1)])),
-        Ok(Value::Vector3([0.0, 0.0, -1.0]))
+        decode(D::VectorNormal, &bits(&[(0, 2), (1, 1)])),
+        Ok(V::Vector3([0.0, 0.0, -1.0]))
     );
-    let Ok(Value::Vector3([x, y, z])) = decode(
-        Decoder::VectorNormal,
-        &bits(&[
-            (1, 1),
-            (1, 1),
-            (0, 1),
-            (1023, 11),
-            (1, 1),
-            (2047, 11),
-            (1, 1),
-        ]),
-    ) else {
-        panic!("a vector");
-    };
+    let [x, y, z] = unwrap_pat!(
+        decode(D::VectorNormal, &bits(&[(1, 1), (1, 1), (0, 1), (1023, 11), (1, 1), (2047, 11), (1, 1)])),
+        Ok(V::Vector3(v)) => v
+    );
     assert_eq!(x, 1023.0 * (1.0 / 2047.0));
     assert_eq!(y, -(2047.0 * (1.0 / 2047.0)));
     assert_eq!(z.to_bits(), (-0.0f32).to_bits());
 
-    let Ok(Value::Vector3([x, _, z])) = decode(
-        Decoder::VectorNormal,
-        &bits(&[(1, 1), (0, 1), (0, 1), (1023, 11), (1, 1)]),
-    ) else {
-        panic!("a vector");
-    };
+    let [x, _, z] = unwrap_pat!(
+        decode(D::VectorNormal, &bits(&[(1, 1), (0, 1), (0, 1), (1023, 11), (1, 1)])),
+        Ok(V::Vector3(v)) => v
+    );
     assert!(((x * x + z * z) - 1.0).abs() < 1e-6 && z < 0.0, "{x} {z}");
 }
 
 #[test]
 fn pointer_and_polymorphic_pointer_decoders() {
-    assert_eq!(
-        decode(Decoder::Pointer, &bits(&[(1, 1)])),
-        Ok(Value::Bool(true))
-    );
+    assert_eq!(decode(D::Pointer, &bits(&[(1, 1)])), Ok(V::Bool(true)));
     assert_eq!(
         decode_with_rest(
-            Decoder::PolymorphicPointer { types: 3 },
+            D::PolymorphicPointer { types: 3 },
             &bits(&[(0, 1), (0xFF, 7)])
         ),
-        (Value::Pointer(None), 7)
+        (V::Pointer(None), 7)
     );
     let mut set = BitWriter::default();
     set.bits(1, 1).ubitvar(2);
     assert_eq!(
-        decode(Decoder::PolymorphicPointer { types: 3 }, &set),
-        Ok(Value::Pointer(Some(2)))
+        decode(D::PolymorphicPointer { types: 3 }, &set),
+        Ok(V::Pointer(Some(2)))
     );
     let mut oob = BitWriter::default();
     oob.bits(1, 1).ubitvar(3);
     assert_eq!(
-        decode(Decoder::PolymorphicPointer { types: 3 }, &oob)
+        decode(D::PolymorphicPointer { types: 3 }, &oob)
             .unwrap_err()
             .to_string(),
         "polymorphic pointer selects type 3, but it has 3"
@@ -541,99 +484,85 @@ fn pointer_and_polymorphic_pointer_decoders() {
 
 #[test]
 fn every_decoder_reports_an_empty_stream_with_the_bits_it_needs() {
-    let float = FloatDecoder::NoScale;
     let cases = [
-        (Decoder::Bool, "bits needs 1 bits but only 0 are left"),
+        (D::Bool, "bits needs 1 bits but only 0 are left"),
+        (D::VarUnsigned32, "bits needs 8 bits but only 0 are left"),
+        (D::VarSigned64, "bits needs 8 bits but only 0 are left"),
+        (D::MinusOne, "bits needs 8 bits but only 0 are left"),
+        (D::Unsigned(8), "bits needs 8 bits but only 0 are left"),
+        (D::Fixed64, "bits needs 32 bits but only 0 are left"),
+        (D::String, "bits needs 8 bits but only 0 are left"),
         (
-            Decoder::VarUnsigned32,
-            "bits needs 8 bits but only 0 are left",
-        ),
-        (
-            Decoder::VarSigned64,
-            "bits needs 8 bits but only 0 are left",
-        ),
-        (Decoder::MinusOne, "bits needs 8 bits but only 0 are left"),
-        (
-            Decoder::Unsigned(8),
-            "bits needs 8 bits but only 0 are left",
-        ),
-        (Decoder::Fixed64, "bits needs 32 bits but only 0 are left"),
-        (Decoder::String, "bits needs 8 bits but only 0 are left"),
-        (
-            Decoder::Float(float),
+            D::Float(F::NoScale),
             "bits needs 32 bits but only 0 are left",
         ),
         (
-            Decoder::QAngle(QAngleDecoder::Precise),
+            D::QAngle(Q::Precise),
             "bits needs 1 bits but only 0 are left",
         ),
         (
-            Decoder::Vector {
-                dimensions: 3,
-                element: float,
-            },
+            vec_dec(3, F::NoScale),
             "bits needs 32 bits but only 0 are left",
         ),
+        (D::VectorNormal, "bits needs 1 bits but only 0 are left"),
+        (D::Pointer, "bits needs 1 bits but only 0 are left"),
         (
-            Decoder::VectorNormal,
-            "bits needs 1 bits but only 0 are left",
-        ),
-        (Decoder::Pointer, "bits needs 1 bits but only 0 are left"),
-        (
-            Decoder::PolymorphicPointer { types: 2 },
+            D::PolymorphicPointer { types: 2 },
             "bits needs 1 bits but only 0 are left",
         ),
     ];
     for (decoder, message) in cases {
-        let fault = decoder.decode(&mut BitReader::new(&[])).unwrap_err();
-        assert_eq!(fault.to_string(), message, "{decoder}");
+        assert_eq!(
+            decoder
+                .decode(&mut BitReader::new(&[]))
+                .unwrap_err()
+                .to_string(),
+            message,
+            "{decoder}"
+        );
     }
 }
 
 // --- choosing a decoder ---
 
-fn resolve(base_type: &str, encoding: Encoding<'_>) -> Result<Decoder, DecoderError> {
-    Decoder::resolve(&encoding, base_type)
-}
-
 #[test]
 fn default_encoding_resolves_every_known_and_unknown_base_type() {
     let cases = [
-        ("uint8", Decoder::VarUnsigned32),
-        ("uint16", Decoder::VarUnsigned32),
-        ("uint32", Decoder::VarUnsigned32),
-        ("uint64", Decoder::VarUnsigned64),
-        ("int8", Decoder::VarSigned32),
-        ("int16", Decoder::VarSigned32),
-        ("int32", Decoder::VarSigned32),
-        ("int64", Decoder::VarSigned64),
-        ("bool", Decoder::Bool),
-        ("CHandle", Decoder::VarUnsigned32),
-        ("CEntityHandle", Decoder::VarUnsigned32),
-        ("CGameSceneNodeHandle", Decoder::VarUnsigned32),
-        ("CBaseVRHandAttachmentHandle", Decoder::VarUnsigned32),
-        ("CUtlStringToken", Decoder::VarUnsigned32),
-        ("Color", Decoder::VarUnsigned32),
-        ("color32", Decoder::VarUnsigned32),
-        ("CStrongHandle", Decoder::VarUnsigned64),
-        ("ResourceId_t", Decoder::VarUnsigned64),
-        ("HeroFacetKey_t", Decoder::VarUnsigned64),
-        ("MatchID_t", Decoder::VarUnsigned64),
-        ("itemid_t", Decoder::VarUnsigned64),
-        ("ButtonBitMask_t", Decoder::VarUnsigned64),
-        ("TakeDamageFlags_t", Decoder::VarUnsigned64),
-        ("HeroID_t", Decoder::VarSigned32),
-        ("AbilityID_t", Decoder::VarUnsigned32),
-        ("PlayerID_t", Decoder::VarUnsigned32),
-        ("CUtlSymbolLarge", Decoder::String),
-        ("char", Decoder::String),
-        ("CUtlString", Decoder::String),
-        ("CGlobalSymbol", Decoder::String),
-        ("CUtlBinaryBlock", Decoder::Blob),
-        ("HSequence", Decoder::MinusOne),
-        ("GameTime_t", Decoder::Float(FloatDecoder::NoScale)),
-        ("BloodType", Decoder::Unsigned(8)),
-        ("ECourierState", Decoder::VarUnsigned32),
+        ("uint8", D::VarUnsigned32),
+        ("uint16", D::VarUnsigned32),
+        ("uint32", D::VarUnsigned32),
+        ("uint64", D::VarUnsigned64),
+        ("int8", D::VarSigned32),
+        ("int16", D::VarSigned32),
+        ("int32", D::VarSigned32),
+        ("int64", D::VarSigned64),
+        ("bool", D::Bool),
+        ("CHandle", D::VarUnsigned32),
+        ("CEntityHandle", D::VarUnsigned32),
+        ("CGameSceneNodeHandle", D::VarUnsigned32),
+        ("CBaseVRHandAttachmentHandle", D::VarUnsigned32),
+        ("CUtlStringToken", D::VarUnsigned32),
+        ("Color", D::VarUnsigned32),
+        ("color32", D::VarUnsigned32),
+        ("CStrongHandle", D::VarUnsigned64),
+        ("ResourceId_t", D::VarUnsigned64),
+        ("HeroFacetKey_t", D::VarUnsigned64),
+        ("MatchID_t", D::VarUnsigned64),
+        ("itemid_t", D::VarUnsigned64),
+        ("ButtonBitMask_t", D::VarUnsigned64),
+        ("TakeDamageFlags_t", D::VarUnsigned64),
+        ("HeroID_t", D::VarSigned32),
+        ("AbilityID_t", D::VarUnsigned32),
+        ("PlayerID_t", D::VarUnsigned32),
+        ("CUtlSymbolLarge", D::String),
+        ("char", D::String),
+        ("CUtlString", D::String),
+        ("CGlobalSymbol", D::String),
+        ("CUtlBinaryBlock", D::Blob),
+        ("HSequence", D::MinusOne),
+        ("GameTime_t", D::Float(F::NoScale)),
+        ("BloodType", D::Unsigned(8)),
+        ("ECourierState", D::VarUnsigned32),
     ];
     for (base_type, decoder) in cases {
         assert_eq!(
@@ -652,14 +581,14 @@ fn encoders_and_bit_counts_select_expected_decoders() {
         ..Encoding::default()
     };
     let cases = [
-        ("int8", enc(Some("fixed8"), None), Decoder::Signed(8)),
-        ("uint8", enc(Some("fixed8"), None), Decoder::Unsigned(8)),
-        ("uint32", enc(Some("fixed8"), None), Decoder::Unsigned(8)),
-        ("uint64", enc(Some("fixed64"), None), Decoder::Fixed64),
+        ("int8", enc(Some("fixed8"), None), D::Signed(8)),
+        ("uint8", enc(Some("fixed8"), None), D::Unsigned(8)),
+        ("uint32", enc(Some("fixed8"), None), D::Unsigned(8)),
+        ("uint64", enc(Some("fixed64"), None), D::Fixed64),
         (
             "float32",
             enc(None, Some(8)),
-            Decoder::Float(FloatDecoder::Quantized(quantized(8, 0, 0.0, 1.0))),
+            D::Float(F::Quantized(quantized(8, 0, 0.0, 1.0))),
         ),
         (
             "CNetworkedQuantizedFloat",
@@ -670,96 +599,42 @@ fn encoders_and_bit_counts_select_expected_decoders() {
                 high_value: Some(60.0),
                 ..Encoding::default()
             },
-            Decoder::Float(FloatDecoder::Quantized(quantized(8, 2, 0.0, 60.0))),
+            D::Float(F::Quantized(quantized(8, 2, 0.0, 60.0))),
         ),
-        (
-            "float32",
-            enc(Some("coord"), Some(8)),
-            Decoder::Float(FloatDecoder::Coord),
-        ),
-        (
-            "Vector",
-            enc(Some("coord"), None),
-            Decoder::Vector {
-                dimensions: 3,
-                element: FloatDecoder::Coord,
-            },
-        ),
-        (
-            "VectorWS",
-            enc(Some("coord"), None),
-            Decoder::Vector {
-                dimensions: 3,
-                element: FloatDecoder::Coord,
-            },
-        ),
-        (
-            "Vector2D",
-            enc(Some("coord"), None),
-            Decoder::Vector {
-                dimensions: 2,
-                element: FloatDecoder::Coord,
-            },
-        ),
-        (
-            "Vector4D",
-            enc(Some("coord"), None),
-            Decoder::Vector {
-                dimensions: 4,
-                element: FloatDecoder::Coord,
-            },
-        ),
-        (
-            "Quaternion",
-            enc(Some("coord"), None),
-            Decoder::Vector {
-                dimensions: 4,
-                element: FloatDecoder::Coord,
-            },
-        ),
-        ("Vector", enc(Some("normal"), None), Decoder::VectorNormal),
+        ("float32", enc(Some("coord"), Some(8)), D::Float(F::Coord)),
+        ("Vector", enc(Some("coord"), None), vec_dec(3, F::Coord)),
+        ("VectorWS", enc(Some("coord"), None), vec_dec(3, F::Coord)),
+        ("Vector2D", enc(Some("coord"), None), vec_dec(2, F::Coord)),
+        ("Vector4D", enc(Some("coord"), None), vec_dec(4, F::Coord)),
+        ("Quaternion", enc(Some("coord"), None), vec_dec(4, F::Coord)),
+        ("Vector", enc(Some("normal"), None), D::VectorNormal),
         (
             "Vector2D",
             enc(Some("normal"), None),
-            Decoder::Vector {
-                dimensions: 2,
-                element: FloatDecoder::NoScale,
-            },
+            vec_dec(2, F::NoScale),
         ),
-        (
-            "QAngle",
-            enc(None, None),
-            Decoder::QAngle(QAngleDecoder::Coords),
-        ),
-        (
-            "QAngle",
-            enc(None, Some(13)),
-            Decoder::QAngle(QAngleDecoder::Bits(13)),
-        ),
-        (
-            "QAngle",
-            enc(None, Some(32)),
-            Decoder::QAngle(QAngleDecoder::NoScale),
-        ),
+        ("QAngle", enc(None, None), D::QAngle(Q::Coords)),
+        ("QAngle", enc(None, Some(13)), D::QAngle(Q::Bits(13))),
+        ("QAngle", enc(None, Some(32)), D::QAngle(Q::NoScale)),
         (
             "QAngle",
             enc(Some("qangle_precise"), None),
-            Decoder::QAngle(QAngleDecoder::Precise),
+            D::QAngle(Q::Precise),
         ),
         (
             "QAngle",
             enc(Some("qangle_precise"), Some(32)),
-            Decoder::QAngle(QAngleDecoder::NoScale),
+            D::QAngle(Q::NoScale),
         ),
         (
             "QAngle",
             enc(Some("qangle_pitch_yaw"), Some(8)),
-            Decoder::QAngle(QAngleDecoder::PitchYaw(8)),
+            D::QAngle(Q::PitchYaw(8)),
         ),
         (
             "QAngle",
             enc(Some("qangle_pitch_yaw"), Some(32)),
-            Decoder::QAngle(QAngleDecoder::PitchYaw(32)),
+            D::QAngle(Q::PitchYaw(32)),
         ),
     ];
     for (base_type, encoding, expected) in cases {
@@ -779,7 +654,7 @@ fn encoders_and_bit_counts_select_expected_decoders() {
         };
         assert_eq!(
             resolve("float32", encoding),
-            Ok(Decoder::Float(FloatDecoder::NoScale)),
+            Ok(D::Float(F::NoScale)),
             "{bit_count:?}"
         );
     }
@@ -823,97 +698,60 @@ fn invalid_encodings_report_specific_errors() {
     }
 }
 
-// --- how decoders are written ---
+// --- display, 64-bit IDs, strict strings, Value helpers ---
 
 #[test]
 fn decoders_display_their_parameters() {
-    let quantized = Decoder::Float(FloatDecoder::Quantized(quantized(13, 1, 0.0, 256.0)));
+    let q = D::Float(F::Quantized(quantized(13, 1, 0.0, 256.0)));
     let cases = [
-        (Decoder::Bool, "bool"),
-        (Decoder::VarUnsigned32, "varuint32"),
-        (Decoder::VarSigned32, "varsint32"),
-        (Decoder::VarUnsigned64, "varuint64"),
-        (Decoder::VarSigned64, "varsint64"),
-        (Decoder::MinusOne, "varuint32_minus_one"),
-        (Decoder::Unsigned(8), "uint:8"),
-        (Decoder::Signed(8), "sint:8"),
-        (Decoder::Fixed64, "uint64:64"),
-        (Decoder::String, "string"),
-        (Decoder::Blob, "blob"),
-        (Decoder::Float(FloatDecoder::NoScale), "float32"),
-        (Decoder::Float(FloatDecoder::Coord), "coord"),
+        (D::Bool, "bool"),
+        (D::VarUnsigned32, "varuint32"),
+        (D::VarSigned32, "varsint32"),
+        (D::VarUnsigned64, "varuint64"),
+        (D::VarSigned64, "varsint64"),
+        (D::MinusOne, "varuint32_minus_one"),
+        (D::Unsigned(8), "uint:8"),
+        (D::Signed(8), "sint:8"),
+        (D::Fixed64, "uint64:64"),
+        (D::String, "string"),
+        (D::Blob, "blob"),
+        (D::Float(F::NoScale), "float32"),
+        (D::Float(F::Coord), "coord"),
         (
-            quantized,
+            q,
             "quantized:bits=13,flags=0,min=0x00000000,max=0x437ff800,multiplier=0x39000400",
         ),
-        (Decoder::QAngle(QAngleDecoder::NoScale), "qangle_noscale"),
-        (Decoder::QAngle(QAngleDecoder::Precise), "qangle_precise"),
-        (Decoder::QAngle(QAngleDecoder::Coords), "qangle"),
-        (Decoder::QAngle(QAngleDecoder::Bits(13)), "qangle_bits:13"),
-        (
-            Decoder::QAngle(QAngleDecoder::PitchYaw(8)),
-            "qangle_pitch_yaw:8",
-        ),
-        (
-            Decoder::Vector {
-                dimensions: 3,
-                element: FloatDecoder::Coord,
-            },
-            "vector:3(coord)",
-        ),
-        (Decoder::VectorNormal, "vector_normal"),
-        (Decoder::Pointer, "pointer"),
-        (
-            Decoder::PolymorphicPointer { types: 2 },
-            "polymorphic_pointer",
-        ),
+        (D::QAngle(Q::NoScale), "qangle_noscale"),
+        (D::QAngle(Q::Precise), "qangle_precise"),
+        (D::QAngle(Q::Coords), "qangle"),
+        (D::QAngle(Q::Bits(13)), "qangle_bits:13"),
+        (D::QAngle(Q::PitchYaw(8)), "qangle_pitch_yaw:8"),
+        (vec_dec(3, F::Coord), "vector:3(coord)"),
+        (D::VectorNormal, "vector_normal"),
+        (D::Pointer, "pointer"),
+        (D::PolymorphicPointer { types: 2 }, "polymorphic_pointer"),
     ];
     for (decoder, text) in cases {
         assert_eq!(decoder.to_string(), text);
     }
 }
 
-fn varint64_bits(value: u64) -> BitWriter {
-    let mut writer = BitWriter::default();
-    for byte in varint(value) {
-        writer.bits(u32::from(byte), 8);
-    }
-    writer
-}
-
 #[test]
 fn match_id_and_item_id_decode_64_bit_values_without_misaligning_bitstream() {
-    let match_id_decoder = resolve("MatchID_t", Encoding::default()).unwrap();
-    let item_id_decoder = resolve("itemid_t", Encoding::default()).unwrap();
-    assert_eq!(match_id_decoder, Decoder::VarUnsigned64);
-    assert_eq!(item_id_decoder, Decoder::VarUnsigned64);
-
-    for match_id in [0x0000_0002_1ebf_20e2u64, 0x0000_0002_1ec4_ac07u64] {
-        let mut writer = varint64_bits(match_id);
-        writer.varint32(0x1234_5678);
+    for (base_type, id, trailing) in [
+        ("MatchID_t", 0x0000_0002_1ebf_20e2u64, 0x1234_5678u32),
+        ("MatchID_t", 0x0000_0002_1ec4_ac07, 0x1234_5678),
+        ("itemid_t", (1u64 << 42) | 0xCAFE_BABE, 99),
+    ] {
+        let dec = resolve(base_type, Encoding::default()).unwrap();
+        assert_eq!(dec, D::VarUnsigned64);
+        let mut writer = BitWriter::default();
+        writer.varint64(id).varint32(trailing);
         let raw = writer.finish();
         let mut reader = BitReader::new(&raw);
-        assert_eq!(
-            match_id_decoder.decode(&mut reader),
-            Ok(Value::U64(match_id))
-        );
-        assert_eq!(
-            Decoder::VarUnsigned32.decode(&mut reader),
-            Ok(Value::U32(0x1234_5678))
-        );
+        assert_eq!(dec.decode(&mut reader), Ok(V::U64(id)));
+        assert_eq!(D::VarUnsigned32.decode(&mut reader), Ok(V::U32(trailing)));
     }
-
-    // A >32-bit itemid_t uses >5 varint bytes; VarUnsigned64 preserves both value and alignment.
-    let item_id = (1u64 << 42) | 0xCAFE_BABEu64;
-    let mut writer = varint64_bits(item_id);
-    writer.varint32(99);
-    let raw = writer.finish();
-    let mut reader = BitReader::new(&raw);
-    assert_eq!(item_id_decoder.decode(&mut reader), Ok(Value::U64(item_id)));
-    assert_eq!(
-        Decoder::VarUnsigned32.decode(&mut reader),
-        Ok(Value::U32(99))
-    );
 }
 
 #[test]
@@ -926,37 +764,35 @@ fn zigzag_helper_and_strict_string_decoder_handle_edge_cases() {
         (u32::MAX - 1, i32::MAX),
         (u32::MAX, i32::MIN),
     ] {
-        assert_eq!(Value::U32(raw).as_zigzag_i32(), Some(expected), "{raw}");
+        assert_eq!(V::U32(raw).as_zigzag_i32(), Some(expected), "{raw}");
     }
-    assert_eq!(Value::I32(1).as_zigzag_i32(), None);
+    assert_eq!(V::I32(1).as_zigzag_i32(), None);
 
     let mut exact = BitWriter::default();
     exact.bytes(&vec![b'a'; MAX_STRING_BYTES - 1]).bits(0, 8);
-    let raw = exact.finish();
     assert_eq!(
-        Decoder::String.decode_strict(&mut BitReader::new(&raw)),
-        Ok(Value::String(vec![b'a'; MAX_STRING_BYTES - 1].into()))
+        D::String.decode_strict(&mut BitReader::new(&exact.finish())),
+        Ok(V::String(vec![b'a'; MAX_STRING_BYTES - 1].into()))
     );
 
     let mut unterminated = BitWriter::default();
     unterminated.bytes(&vec![b'x'; MAX_STRING_BYTES + 8]);
-    let raw = unterminated.finish();
     assert_eq!(
-        Decoder::String
-            .decode_strict(&mut BitReader::new(&raw))
+        D::String
+            .decode_strict(&mut BitReader::new(&unterminated.finish()))
             .unwrap_err()
             .to_string(),
         "string field is not terminated within the 512 byte limit"
     );
 
-    assert_eq!(Value::Vector2([1.0, 2.0]).as_vector2(), Some([1.0, 2.0]));
-    assert_eq!(Value::Vector3([1.0, 2.0, 3.0]).as_vector2(), None);
+    assert_eq!(V::Vector2([1.0, 2.0]).as_vector2(), Some([1.0, 2.0]));
+    assert_eq!(V::Vector3([1.0, 2.0, 3.0]).as_vector2(), None);
     assert_eq!(
-        Value::Vector4([1.0, 2.0, 3.0, 4.0]).as_vector4(),
+        V::Vector4([1.0, 2.0, 3.0, 4.0]).as_vector4(),
         Some([1.0, 2.0, 3.0, 4.0])
     );
-    assert_eq!(Value::Vector3([1.0, 2.0, 3.0]).as_vector4(), None);
-    assert_eq!(Value::Pointer(Some(2)).as_pointer(), Some(Some(2)));
-    assert_eq!(Value::Pointer(None).as_pointer(), Some(None));
-    assert_eq!(Value::Bool(true).as_pointer(), None);
+    assert_eq!(V::Vector3([1.0, 2.0, 3.0]).as_vector4(), None);
+    assert_eq!(V::Pointer(Some(2)).as_pointer(), Some(Some(2)));
+    assert_eq!(V::Pointer(None).as_pointer(), Some(None));
+    assert_eq!(V::Bool(true).as_pointer(), None);
 }

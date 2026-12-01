@@ -14,13 +14,13 @@ fn full_entry() -> Vec<u8> {
         bytes.extend(field_varint(tag, u64::from(tag)));
     }
     for tag in [8, 9, 13, 15, 40, 45] {
-        bytes.extend(field_fixed32(tag, (tag as f32).to_bits()));
+        bytes.extend(field_f32(tag, tag as f32));
     }
     for tag in [18, 19, 20, 21, 29, 31] {
         bytes.extend(text(tag, "name"));
     }
     for (tag, component) in [(16, 1), (17, 3)] {
-        bytes.extend(field_bytes(tag, &field_fixed32(component, 42f32.to_bits())));
+        bytes.extend(field_bytes(tag, &field_f32(component, 42.0)));
     }
     bytes.extend(field_varint(900, 123));
     bytes.extend(field_bytes(32, &[0xff, b'l', b'u', b'a']));
@@ -31,50 +31,53 @@ fn full_entry() -> Vec<u8> {
 fn active_modifier_keeps_every_decoded_field() {
     let bytes = full_entry();
     let entry = ModifierEntry::decode(&bytes).unwrap();
-    assert_eq!(entry.entry_type, Some(ModifierEntryType::ACTIVE));
-    assert_eq!(entry.parent, Some(2));
-    assert_eq!(entry.index, Some(3));
-    assert_eq!(entry.serial_num, Some(4));
-    assert_eq!(entry.modifier_class, Some(5));
-    assert_eq!(entry.ability_level, Some(6));
-    assert_eq!(entry.stack_count, Some(7));
-    assert_eq!(entry.creation_time, Some(8.));
-    assert_eq!(entry.duration, Some(9.));
-    assert_eq!(entry.caster, Some(10));
-    assert_eq!(entry.ability, Some(11));
-    assert_eq!(entry.armor, Some(12));
-    assert_eq!(entry.fade_time, Some(13.));
-    assert_eq!(entry.subtle, Some(true));
-    assert_eq!(entry.channel_time, Some(15.));
+    fields!(
+        entry,
+        entry_type = ModifierEntryType::ACTIVE,
+        parent = 2,
+        index = 3,
+        serial_num = 4,
+        modifier_class = 5,
+        ability_level = 6,
+        stack_count = 7,
+        creation_time = 8.,
+        duration = 9.,
+        caster = 10,
+        ability = 11,
+        armor = 12,
+        fade_time = 13.,
+        subtle = true,
+        channel_time = 15.,
+        portal_loop_appear = "name",
+        portal_loop_disappear = "name",
+        hero_loop_appear = "name",
+        hero_loop_disappear = "name",
+        movement_speed = 22,
+        aura = true,
+        activity = 24,
+        damage = 25,
+        range = 26,
+        dd_modifier_index = 27,
+        dd_ability_id = 28,
+        illusion_label = "name",
+        active = true,
+        player_ids = "name",
+        attack_speed = 33,
+        aura_owner = 34,
+        bonus_all_stats = 35,
+        bonus_health = 36,
+        bonus_mana = 37,
+        custom_entity = 38,
+        aura_within_range = true,
+        move_slow = 40.,
+        has_scepter = true,
+        has_shard = true,
+        effectiveness = 45.,
+    );
     assert_eq!(entry.v_start().unwrap().unwrap().x, Some(42.));
     assert_eq!(entry.v_end().unwrap().unwrap().z, Some(42.));
-    assert_eq!(entry.portal_loop_appear, Some("name"));
-    assert_eq!(entry.portal_loop_disappear, Some("name"));
-    assert_eq!(entry.hero_loop_appear, Some("name"));
-    assert_eq!(entry.hero_loop_disappear, Some("name"));
-    assert_eq!(entry.movement_speed, Some(22));
-    assert_eq!(entry.aura, Some(true));
-    assert_eq!(entry.activity, Some(24));
-    assert_eq!(entry.damage, Some(25));
-    assert_eq!(entry.range, Some(26));
-    assert_eq!(entry.dd_modifier_index, Some(27));
-    assert_eq!(entry.dd_ability_id, Some(28));
-    assert_eq!(entry.illusion_label, Some("name"));
-    assert_eq!(entry.active, Some(true));
-    assert_eq!(entry.player_ids, Some("name"));
     assert_eq!(entry.lua_name, [0xff, b'l', b'u', b'a']);
     assert_eq!(entry.lua_name.as_ptr(), bytes[bytes.len() - 4..].as_ptr());
-    assert_eq!(entry.attack_speed, Some(33));
-    assert_eq!(entry.aura_owner, Some(34));
-    assert_eq!(entry.bonus_all_stats, Some(35));
-    assert_eq!(entry.bonus_health, Some(36));
-    assert_eq!(entry.bonus_mana, Some(37));
-    assert_eq!(entry.custom_entity, Some(38));
-    assert_eq!(entry.aura_within_range, Some(true));
-    assert_eq!(entry.move_slow, Some(40.));
-    assert_eq!(entry.has_scepter, Some(true));
-    assert_eq!(entry.has_shard, Some(true));
-    assert_eq!(entry.effectiveness, Some(45.));
 }
 
 #[test]
@@ -82,7 +85,7 @@ fn effectiveness_distinguishes_absent_zero_and_last_value() {
     let empty = ModifierEntry::decode(&[]).unwrap();
     assert_eq!(empty.effectiveness, None);
     assert_eq!(empty.lua_name, b"");
-    let bytes = message(&[field_fixed32(45, 1f32.to_bits()), field_fixed32(45, 0)]);
+    let bytes = message(&[field_f32(45, 1.0), field_fixed32(45, 0)]);
     assert_eq!(
         ModifierEntry::decode(&bytes).unwrap().effectiveness,
         Some(0.)
@@ -91,8 +94,7 @@ fn effectiveness_distinguishes_absent_zero_and_last_value() {
 
 #[test]
 fn modifier_errors_name_the_wire_failure() {
-    let bytes = field_varint(45, 1);
-    let error = ModifierEntry::decode(&bytes).unwrap_err();
+    let error = ModifierEntry::decode(&field_varint(45, 1)).unwrap_err();
     assert_eq!(error.message, "CDOTAModifierBuffTableEntry");
     assert!(matches!(
         error.fault,
@@ -113,7 +115,7 @@ fn modifier_errors_name_the_wire_failure() {
         }
     ));
 
-    let bytes = field_bytes(16, &[0x0d]);
-    let entry = ModifierEntry::decode(&bytes).unwrap();
+    let bad_vec = field_bytes(16, &[0x0d]);
+    let entry = ModifierEntry::decode(&bad_vec).unwrap();
     assert_eq!(entry.v_start().unwrap_err().message, "CMsgVector");
 }

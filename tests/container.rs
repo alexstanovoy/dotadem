@@ -6,9 +6,9 @@ use std::borrow::Cow;
 use std::io::{self, Read};
 
 use common::*;
-use dotadem::{Demo, DemoReader, Error, Fault, Frame, FrameKind, Limits};
+use dotadem::{Demo, DemoReader, Error, Fault, Frame, FrameKind, HEADER_BYTES, Limits};
 
-fn frames_of(file: &[u8]) -> Vec<Result<Frame<'_>, dotadem::Error>> {
+fn frames_of(file: &[u8]) -> Vec<Result<Frame<'_>, Error>> {
     Demo::parse(file).unwrap().frames().collect()
 }
 
@@ -18,9 +18,8 @@ fn assert_frame_error_sequence(file: &[u8], limits: Limits, ok_count: usize, exp
         .frames()
         .collect();
     let stream_results: Vec<_> = DemoReader::with_limits(file, limits).unwrap().collect();
-    for results in [slice_results.len(), stream_results.len()] {
-        assert_eq!(results, ok_count + 1);
-    }
+    assert_eq!(slice_results.len(), ok_count + 1);
+    assert_eq!(stream_results.len(), ok_count + 1);
     assert!(slice_results[..ok_count].iter().all(Result::is_ok));
     assert!(stream_results[..ok_count].iter().all(Result::is_ok));
     assert_eq!(
@@ -146,16 +145,14 @@ fn slice_and_stream_readers_enforce_max_file_bytes() {
 }
 
 #[test]
-fn frames_of_a_file_without_frames_are_none() {
+fn frames_iterate_in_order_with_ticks_compression_and_stop_frames() {
     assert!(frames_of(&demo(&[])).is_empty());
-}
 
-#[test]
-fn frames_iterate_in_order_with_ticks_and_borrowed_payloads() {
+    // Plain borrowed frames and tick boundaries (NO_TICK vs NO_TICK - 1).
     let file = demo(&[
         frame(SIGNON_PACKET, NO_TICK, b"one"),
         frame(PACKET, 5, b"two"),
-        frame(PACKET, 6, b""),
+        frame(PACKET, NO_TICK - 1, b""),
     ]);
     let frames: Vec<_> = frames_of(&file).into_iter().map(Result::unwrap).collect();
     assert_eq!(
@@ -163,25 +160,40 @@ fn frames_iterate_in_order_with_ticks_and_borrowed_payloads() {
         [
             (FrameKind::SignonPacket, None),
             (FrameKind::Packet, Some(5)),
-            (FrameKind::Packet, Some(6)),
+            (FrameKind::Packet, Some(NO_TICK - 1)),
         ]
     );
     assert_eq!(frames[0].payload.as_ref(), b"one");
     assert!(frames.iter().all(|f| matches!(f.payload, Cow::Borrowed(_))));
-}
 
-#[test]
-fn frame_tick_of_all_ones_is_no_tick_but_one_below_is_a_tick() {
-    let file = demo(&[frame(PACKET, NO_TICK, b""), frame(PACKET, NO_TICK - 1, b"")]);
-    let ticks: Vec<_> = frames_of(&file)
+    // Compressed frames decompress to Owned payloads and mix freely with plain frames.
+    let block = Snappy::declaring(10).literal(b"ab").copy1(8, 2).build();
+    let mixed = demo(&[
+        frame(PACKET | COMPRESSED, 3, &snappy_of(b"hello")),
+        frame(PACKET | COMPRESSED, 1, &block),
+        frame(PACKET, 2, b"plain"),
+    ]);
+    let frames = frames_of(&mixed);
+    let f0 = frames[0].as_ref().unwrap();
+    assert_eq!(
+        (f0.kind, f0.payload.as_ref()),
+        (FrameKind::Packet, &b"hello"[..])
+    );
+    assert!(matches!(f0.payload, Cow::Owned(_)));
+    assert_eq!(frames[1].as_ref().unwrap().payload.as_ref(), b"ababababab");
+    assert_eq!(frames[2].as_ref().unwrap().payload.as_ref(), b"plain");
+
+    // Frames after Stop are still yielded.
+    let trailing = demo(&[frame(STOP, 9, b""), frame(FILE_INFO, 9, b"info")]);
+    let kinds: Vec<_> = frames_of(&trailing)
         .into_iter()
-        .map(|f| f.unwrap().tick)
+        .map(|f| f.unwrap().kind)
         .collect();
-    assert_eq!(ticks, [None, Some(NO_TICK - 1)]);
+    assert_eq!(kinds, [FrameKind::Stop, FrameKind::FileInfo]);
 }
 
 #[test]
-fn frame_kinds_map_every_known_command() {
+fn frame_kinds_map_every_known_error_and_unknown_command() {
     let known = [
         (0, FrameKind::Stop),
         (1, FrameKind::FileHeader),
@@ -211,55 +223,21 @@ fn frame_kinds_map_every_known_command() {
         );
         assert_eq!(kind.code(), code);
     }
-}
 
-#[test]
-fn frame_kind_error_is_the_command_of_all_ones_and_is_not_compressed() {
     assert_eq!(FrameKind::from_command(u32::MAX), (FrameKind::Error, false));
-    let file = demo(&[frame(u32::MAX, 0, b"x")]);
-    assert_eq!(frames_of(&file)[0].as_ref().unwrap().kind, FrameKind::Error);
-}
-
-#[test]
-fn frame_kind_new_to_this_crate_is_unknown_with_its_code() {
+    assert_eq!(
+        frames_of(&demo(&[frame(u32::MAX, 0, b"x")]))[0]
+            .as_ref()
+            .unwrap()
+            .kind,
+        FrameKind::Error
+    );
     assert_eq!(FrameKind::from_command(35), (FrameKind::Unknown(35), false));
     assert_eq!(
         FrameKind::from_command(35 | COMPRESSED),
         (FrameKind::Unknown(35), true)
     );
     assert_eq!(FrameKind::Unknown(35).code(), 35);
-}
-
-#[test]
-fn compressed_frame_is_decompressed_into_an_owned_payload() {
-    let file = demo(&[frame(PACKET | COMPRESSED, 3, &snappy_of(b"hello"))]);
-    let frames = frames_of(&file);
-    let frame = frames[0].as_ref().unwrap();
-    assert_eq!(frame.kind, FrameKind::Packet);
-    assert_eq!(frame.payload.as_ref(), b"hello");
-    assert!(matches!(frame.payload, Cow::Owned(_)));
-}
-
-#[test]
-fn compressed_and_plain_frames_mix() {
-    let block = Snappy::declaring(10).literal(b"ab").copy1(8, 2).build();
-    let file = demo(&[
-        frame(PACKET | COMPRESSED, 1, &block),
-        frame(PACKET, 2, b"plain"),
-    ]);
-    let frames = frames_of(&file);
-    assert_eq!(frames[0].as_ref().unwrap().payload.as_ref(), b"ababababab");
-    assert_eq!(frames[1].as_ref().unwrap().payload.as_ref(), b"plain");
-}
-
-#[test]
-fn frames_after_a_stop_frame_are_still_yielded() {
-    let file = demo(&[frame(STOP, 9, b""), frame(FILE_INFO, 9, b"info")]);
-    let kinds: Vec<_> = frames_of(&file)
-        .into_iter()
-        .map(|f| f.unwrap().kind)
-        .collect();
-    assert_eq!(kinds, [FrameKind::Stop, FrameKind::FileInfo]);
 }
 
 #[test]
@@ -277,6 +255,9 @@ fn slice_and_stream_readers_report_identical_frame_corruption_errors() {
         1,
         &Snappy::declaring(8).literal(b"ab").copy2(6, 9).build(),
     )]);
+    let mut stop_after_err = demo(&[frame(PACKET, 1, b"ok")]);
+    stop_after_err.extend([7, 1, 50]);
+    stop_after_err.extend(frame(PACKET, 2, b"later"));
 
     for (file, ok_count, expected) in [
         (
@@ -304,19 +285,14 @@ fn slice_and_stream_readers_report_identical_frame_corruption_errors() {
             0,
             "frame 0 at byte 16: snappy copy at input byte 4 reaches 9 bytes back but only 2 are produced",
         ),
+        (
+            stop_after_err.as_slice(),
+            1,
+            "frame 1 at byte 21: frame payload needs 50 bytes but only 8 are left",
+        ),
     ] {
         assert_frame_error_sequence(file, Limits::DEFAULT, ok_count, expected);
     }
-
-    let mut stop_after_err = demo(&[frame(PACKET, 1, b"ok")]);
-    stop_after_err.extend([7, 1, 50]);
-    stop_after_err.extend(frame(PACKET, 2, b"later"));
-    assert_frame_error_sequence(
-        &stop_after_err,
-        Limits::DEFAULT,
-        1,
-        "frame 1 at byte 21: frame payload needs 50 bytes but only 8 are left",
-    );
 }
 
 #[test]
@@ -328,48 +304,52 @@ fn slice_and_stream_readers_enforce_identical_frame_limits() {
         3,
         &Snappy::declaring(70_000_000).literal(b"z").build(),
     );
-    let default_msg = format!(
-        "frame 2 at byte {offset}: compressed payload decompresses to 70000000 bytes, above the 67108864 limit"
-    );
-    assert_frame_error_sequence(
-        &demo(&[first, second, hostile]),
-        Limits::DEFAULT,
-        2,
-        &default_msg,
-    );
-    assert_frame_error_sequence(
-        &demo(&[frame(PACKET, 1, &[0; 200])]),
-        Limits {
-            max_payload_bytes: 100,
-            ..Limits::DEFAULT
-        },
-        0,
-        "frame 0 at byte 16: payload is 200 bytes, above the 100 limit",
-    );
-    assert_frame_error_sequence(
-        &demo(&[frame(PACKET | COMPRESSED, 1, &snappy_of(&[7; 64]))]),
-        Limits {
-            max_decompressed_bytes: 63,
-            ..Limits::DEFAULT
-        },
-        0,
-        "frame 0 at byte 16: compressed payload decompresses to 64 bytes, above the 63 limit",
-    );
     let l_frames = Limits {
         max_frames: 2,
         ..Limits::DEFAULT
     };
-    let three = demo(&[
-        frame(PACKET, 1, b""),
-        frame(PACKET, 2, b""),
-        frame(PACKET, 3, b""),
-    ]);
-    assert_frame_error_sequence(
-        &three,
-        l_frames,
-        2,
-        "frame 2 at byte 22: more than 2 frames",
-    );
+    let cases = [
+        (
+            demo(&[first, second, hostile]),
+            Limits::DEFAULT,
+            2,
+            format!(
+                "frame 2 at byte {offset}: compressed payload decompresses to 70000000 bytes, above the 67108864 limit"
+            ),
+        ),
+        (
+            demo(&[frame(PACKET, 1, &[0; 200])]),
+            Limits {
+                max_payload_bytes: 100,
+                ..Limits::DEFAULT
+            },
+            0,
+            "frame 0 at byte 16: payload is 200 bytes, above the 100 limit".into(),
+        ),
+        (
+            demo(&[frame(PACKET | COMPRESSED, 1, &snappy_of(&[7; 64]))]),
+            Limits {
+                max_decompressed_bytes: 63,
+                ..Limits::DEFAULT
+            },
+            0,
+            "frame 0 at byte 16: compressed payload decompresses to 64 bytes, above the 63 limit"
+                .into(),
+        ),
+        (
+            demo(&[
+                frame(PACKET, 1, b""),
+                frame(PACKET, 2, b""),
+                frame(PACKET, 3, b""),
+            ]),
+            l_frames,
+            2,
+            "frame 2 at byte 22: more than 2 frames".into(),
+        ),
+    ];
+    for (file, limits, ok_count, expected) in &cases {
+        assert_frame_error_sequence(file, *limits, *ok_count, expected);
+    }
 
     let two = demo(&[frame(PACKET, 1, b""), frame(PACKET, 2, b"")]);
     let slice_ok: Vec<_> = Demo::parse_with_limits(&two, l_frames)
@@ -386,22 +366,11 @@ fn slice_and_stream_readers_enforce_identical_frame_limits() {
 
 // --- Streaming DemoReader<R: Read> ---
 
-/// A reader that yields at most `step` bytes per call and injects `ErrorKind::Interrupted`
-/// before every successful chunk, exercising short reads and `EINTR` retry.
+/// Yields at most `step` bytes per call and injects `Interrupted` before every chunk.
 struct TrickleReader<'a> {
     data: &'a [u8],
     step: usize,
     interrupt_next: bool,
-}
-
-impl<'a> TrickleReader<'a> {
-    fn new(data: &'a [u8], step: usize) -> Self {
-        Self {
-            data,
-            step,
-            interrupt_next: true,
-        }
-    }
 }
 
 impl Read for TrickleReader<'_> {
@@ -421,40 +390,43 @@ impl Read for TrickleReader<'_> {
 #[test]
 fn demo_reader_matches_demo_parse_bit_for_bit() {
     let block = Snappy::declaring(10).literal(b"ab").copy1(8, 2).build();
-    let f0 = frame(SIGNON_PACKET, NO_TICK, b"signon");
-    let f1 = frame(PACKET | COMPRESSED, 1, &snappy_of(b"compressed-payload"));
-    let f2 = frame(PACKET | COMPRESSED, 2, &block);
-    let f3 = frame(PACKET, 3, b"");
-    let f4 = frame(35 | COMPRESSED, 4, &snappy_of(b"unknown-kind"));
-    let f5 = frame(u32::MAX, 5, b"err-cmd");
-    let f6 = frame(STOP, 6, b"");
-    let f7 = frame(FILE_INFO, 6, b"trailing-info");
-    let info_offset =
-        (16 + f0.len() + f1.len() + f2.len() + f3.len() + f4.len() + f5.len() + f6.len()) as u32;
-    let file = demo_with_offsets(info_offset, 16, &[f0, f1, f2, f3, f4, f5, f6, f7]);
+    let frames_in = [
+        frame(SIGNON_PACKET, NO_TICK, b"signon"),
+        frame(PACKET | COMPRESSED, 1, &snappy_of(b"compressed-payload")),
+        frame(PACKET | COMPRESSED, 2, &block),
+        frame(PACKET, 3, b""),
+        frame(35 | COMPRESSED, 4, &snappy_of(b"unknown-kind")),
+        frame(u32::MAX, 5, b"err-cmd"),
+        frame(STOP, 6, b""),
+        frame(FILE_INFO, 6, b"trailing-info"),
+    ];
+    let info_offset = (HEADER_BYTES + frames_in[..7].iter().map(Vec::len).sum::<usize>()) as u32;
+    let file = demo_with_offsets(info_offset, 16, &frames_in);
 
     let parsed = Demo::parse(&file).unwrap();
     let expected: Vec<Frame<'_>> = parsed.frames().map(Result::unwrap).collect();
 
-    // Direct slice reader
     let reader = DemoReader::new(&file[..]).unwrap();
     assert_eq!(reader.header(), parsed.header());
     let streamed: Vec<Frame<'static>> = reader.map(Result::unwrap).collect();
     assert_eq!(streamed.len(), expected.len());
     for (got, want) in streamed.iter().zip(&expected) {
-        assert_eq!(got.kind, want.kind);
-        assert_eq!(got.tick, want.tick);
-        assert_eq!(got.payload.as_ref(), want.payload.as_ref());
+        assert_eq!(
+            (got.kind, got.tick, got.payload.as_ref()),
+            (want.kind, want.tick, want.payload.as_ref())
+        );
         assert!(matches!(got.payload, Cow::Owned(_)));
     }
 
-    // 1-byte trickle + EINTR reader produces identical frames
-    let trickle = DemoReader::new(TrickleReader::new(&file, 1)).unwrap();
+    let trickle = DemoReader::new(TrickleReader {
+        data: &file,
+        step: 1,
+        interrupt_next: true,
+    })
+    .unwrap();
     assert_eq!(trickle.header(), parsed.header());
-    let trickle_frames: Vec<Frame<'static>> = trickle.map(Result::unwrap).collect();
-    assert_eq!(trickle_frames, streamed);
+    assert_eq!(trickle.map(Result::unwrap).collect::<Vec<_>>(), streamed);
 
-    // Empty demo (header only)
     let empty = demo(&[]);
     assert_eq!(
         DemoReader::new(&empty[..]).unwrap().count(),
@@ -484,8 +456,7 @@ fn demo_reader_propagates_io_errors_and_exposes_inner_reader() {
         pos: 0,
     })
     .unwrap();
-    assert_eq!(failing.get_ref().pos, 16);
-    assert_eq!(failing.get_mut().pos, 16);
+    assert_eq!((failing.get_ref().pos, failing.get_mut().pos), (16, 16));
     assert!(matches!(
         failing.next().unwrap().unwrap_err(),
         Error::Frame {
@@ -503,7 +474,6 @@ fn demo_reader_propagates_io_errors_and_exposes_inner_reader() {
 
 #[test]
 fn random_access_frame_at_file_info_and_reader_seek() {
-    use dotadem::HEADER_BYTES;
     use dotadem::kinds::demo_commands;
 
     let f0 = frame(demo_commands::FILE_HEADER as u32, NO_TICK, b"hdr");
@@ -523,42 +493,49 @@ fn random_access_frame_at_file_info_and_reader_seek() {
 
     let parsed = Demo::parse(&bytes).unwrap();
     let info_frame = parsed.file_info_frame().unwrap().unwrap();
-    assert_eq!(info_frame.kind, FrameKind::FileInfo);
-    assert_eq!(info_frame.tick, Some(20));
-    assert_eq!(info_frame.payload.as_ref(), b"fileinfo");
-
+    assert_eq!(
+        (
+            info_frame.kind,
+            info_frame.tick,
+            info_frame.payload.as_ref()
+        ),
+        (FrameKind::FileInfo, Some(20), &b"fileinfo"[..])
+    );
     let sec_frame = parsed.secondary_frame().unwrap().unwrap();
-    assert_eq!(sec_frame.kind, FrameKind::SpawnGroups);
-    assert_eq!(sec_frame.payload.as_ref(), b"spawngroups");
-
-    // Out-of-range offset is rejected cleanly.
+    assert_eq!(
+        (sec_frame.kind, sec_frame.payload.as_ref()),
+        (FrameKind::SpawnGroups, &b"spawngroups"[..])
+    );
     assert!(parsed.frame_at(0).is_err());
     assert!(parsed.frame_at(bytes.len()).is_err());
 
-    // DemoReader tracks position/frame_index, reuses compressed scratch, and seeks safely.
     let mut reader = DemoReader::new(io::Cursor::new(&bytes)).unwrap();
-    assert_eq!(reader.position(), HEADER_BYTES as u64);
-    assert_eq!(reader.frame_index(), 0);
-    let first = reader.next().unwrap().unwrap();
-    assert_eq!(first.kind, FrameKind::FileHeader);
-    assert_eq!(reader.position(), u64::from(f1_offset));
-    assert_eq!(reader.frame_index(), 1);
+    assert_eq!(
+        (reader.position(), reader.frame_index()),
+        (HEADER_BYTES as u64, 0)
+    );
+    assert_eq!(reader.next().unwrap().unwrap().kind, FrameKind::FileHeader);
+    assert_eq!(
+        (reader.position(), reader.frame_index()),
+        (u64::from(f1_offset), 1)
+    );
 
-    // Jump straight to file_info_offset, read it, then jump back to secondary_offset.
     reader.seek_to_offset(u64::from(f2_offset)).unwrap();
     assert_eq!(reader.position(), u64::from(f2_offset));
     let jumped = reader.next().unwrap().unwrap();
-    assert_eq!(jumped.kind, FrameKind::FileInfo);
-    assert_eq!(jumped.payload.as_ref(), b"fileinfo");
+    assert_eq!(
+        (jumped.kind, jumped.payload.as_ref()),
+        (FrameKind::FileInfo, &b"fileinfo"[..])
+    );
     assert!(reader.next().is_none());
 
-    // Seeking backwards resets EOF while keeping frame_index monotonic (cannot bypass max_frames).
+    // Seeking backwards resets EOF while keeping frame_index monotonic.
     reader.seek_to_offset(u64::from(f1_offset)).unwrap();
     let back = reader.next().unwrap().unwrap();
-    assert_eq!(back.kind, FrameKind::SpawnGroups);
-    assert_eq!(back.payload.as_ref(), b"spawngroups");
+    assert_eq!(
+        (back.kind, back.payload.as_ref()),
+        (FrameKind::SpawnGroups, &b"spawngroups"[..])
+    );
     assert_eq!(reader.frame_index(), 3);
-
-    // Invalid seek offset inside header is rejected.
     assert!(reader.seek_to_offset(4).is_err());
 }

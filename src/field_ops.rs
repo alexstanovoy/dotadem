@@ -237,6 +237,7 @@ impl FieldOp {
     /// # Errors
     ///
     /// When the stream ends inside the code.
+    #[inline]
     pub fn read(reader: &mut BitReader<'_>) -> Result<Self, Fault> {
         let entry = TREE.lookup[reader.peek_bits(LOOKUP_BITS) as usize];
         let (length, value) = (u64::from(entry & 0xff), usize::from(entry >> 8));

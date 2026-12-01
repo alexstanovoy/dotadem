@@ -66,7 +66,7 @@ pub(super) fn stage_update(
     read_field_paths(reader, &mut scratch.paths).map_err(EntityFault::Bits)?;
     let mut staged = StagingReservation::new(state.budget());
     let mut edits = scratch.recycled_edits.pop().unwrap_or_default();
-    let prepared = decode_items(
+    if let Err(error) = decode_items(
         serializers,
         root,
         reader,
@@ -74,8 +74,11 @@ pub(super) fn stage_update(
         scratch,
         &mut edits,
         &mut staged,
-    )
-    .and_then(|()| edits.prepare(state, staged).map_err(Into::into));
+    ) {
+        scratch.trim();
+        return Err(error);
+    }
+    let prepared = edits.prepare(state, staged).map_err(Into::into);
     scratch.trim();
     prepared
 }

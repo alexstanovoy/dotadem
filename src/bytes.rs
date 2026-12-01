@@ -8,18 +8,22 @@ pub(crate) struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
+    #[inline]
     pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
+    #[inline]
     pub(crate) fn pos(&self) -> usize {
         self.pos
     }
 
+    #[inline]
     pub(crate) fn remaining(&self) -> usize {
         self.data.len() - self.pos
     }
 
+    #[inline]
     pub(crate) fn take(&mut self, what: &'static str, len: usize) -> Result<&'a [u8], Fault> {
         let end = self
             .pos
@@ -35,12 +39,14 @@ impl<'a> Cursor<'a> {
         Ok(bytes)
     }
 
+    #[inline]
     pub(crate) fn array<const N: usize>(&mut self, what: &'static str) -> Result<[u8; N], Fault> {
         let mut out = [0; N];
         out.copy_from_slice(self.take(what, N)?);
         Ok(out)
     }
 
+    #[inline]
     pub(crate) fn u8(&mut self, what: &'static str) -> Result<u8, Fault> {
         let byte = *self.data.get(self.pos).ok_or(Fault::Truncated {
             what,
@@ -51,10 +57,12 @@ impl<'a> Cursor<'a> {
         Ok(byte)
     }
 
+    #[inline]
     pub(crate) fn varint32(&mut self, what: &'static str) -> Result<u32, Fault> {
         varint(what, 32, || self.u8(what)).map(|value| value as u32)
     }
 
+    #[inline]
     pub(crate) fn varint64(&mut self, what: &'static str) -> Result<u64, Fault> {
         varint(what, 64, || self.u8(what))
     }
@@ -63,6 +71,7 @@ impl<'a> Cursor<'a> {
 /// A little-endian base-128 varint of at most `bits` (32 or 64) bits, from `next_byte`. The
 /// length is bounded by the width of the type, and bits above it are an error rather than
 /// silently dropped.
+#[inline]
 pub(crate) fn varint(
     what: &'static str,
     bits: u32,

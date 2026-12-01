@@ -350,6 +350,7 @@ impl State {
         Ok(())
     }
 
+    #[inline(always)]
     fn stage_put(
         &self,
         position: usize,

@@ -41,6 +41,7 @@ impl<'a> BitReader<'a> {
     /// # Panics
     ///
     /// When `count` is above 32: a caller's mistake, not an input's.
+    #[inline]
     pub fn read_bits(&mut self, count: u32) -> Result<u32, Fault> {
         assert!(
             count <= 32,
@@ -57,6 +58,7 @@ impl<'a> BitReader<'a> {
     /// # Errors
     ///
     /// When the stream has ended.
+    #[inline]
     pub fn read_bit(&mut self) -> Result<bool, Fault> {
         let byte = self
             .data
@@ -78,6 +80,7 @@ impl<'a> BitReader<'a> {
     ///
     /// When `count` is above 32: a caller's mistake, not an input's.
     #[must_use]
+    #[inline]
     pub fn peek_bits(&self, count: u32) -> u32 {
         assert!(
             count <= 32,
@@ -87,6 +90,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Reads up to 32 bits starting at `self.position` without advancing; past-end bits are zero.
+    #[inline]
     fn peek_unchecked(&self, count: u32) -> u32 {
         let byte = (self.position / 8) as usize;
         let shift = self.position % 8;
@@ -111,6 +115,7 @@ impl<'a> BitReader<'a> {
     /// # Errors
     ///
     /// When fewer bits are left.
+    #[inline]
     pub fn skip_bits(&mut self, what: &'static str, count: u64) -> Result<(), Fault> {
         self.check(what, count)?;
         self.position += count;
@@ -124,6 +129,7 @@ impl<'a> BitReader<'a> {
     /// # Errors
     ///
     /// When the stream ends inside the number.
+    #[inline]
     pub fn read_ubitvar(&mut self) -> Result<u32, Fault> {
         let first = self.read_bits(6)?;
         let extra_bits = match first & 0x30 {
@@ -162,6 +168,7 @@ impl<'a> BitReader<'a> {
     /// # Errors
     ///
     /// When the stream ends inside the number.
+    #[inline]
     pub fn read_truncated_varint32(&mut self) -> Result<u32, Fault> {
         Ok(self.read_truncated_varint(5)? as u32)
     }
@@ -173,6 +180,7 @@ impl<'a> BitReader<'a> {
     /// # Errors
     ///
     /// When the stream ends inside the number.
+    #[inline]
     pub fn read_truncated_signed_varint32(&mut self) -> Result<i32, Fault> {
         let wide = self.read_truncated_varint(5)?;
         Ok(((wide >> 1) ^ (wide & 1).wrapping_neg()) as i32)
@@ -183,10 +191,12 @@ impl<'a> BitReader<'a> {
     /// # Errors
     ///
     /// When the stream ends inside the number.
+    #[inline]
     pub fn read_truncated_varint64(&mut self) -> Result<u64, Fault> {
         self.read_truncated_varint(10)
     }
 
+    #[inline]
     fn read_truncated_varint(&mut self, bytes: u32) -> Result<u64, Fault> {
         let mut value = 0u64;
         for group in 0..bytes {
@@ -267,6 +277,7 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
+    #[inline]
     fn check(&self, what: &'static str, needed: u64) -> Result<(), Fault> {
         let available = self.bits_left();
         if needed > available {

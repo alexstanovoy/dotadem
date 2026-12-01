@@ -74,6 +74,7 @@ impl<'a> Fields<'a> {
     }
 
     /// The next field paired with its starting byte offset, or the offset and fault on error.
+    #[inline]
     pub(crate) fn next_with_offset(
         &mut self,
     ) -> Option<Result<(usize, Field<'a>), (usize, Fault)>> {
@@ -81,6 +82,7 @@ impl<'a> Fields<'a> {
         Some(self.next()?.map(|f| (offset, f)).map_err(|e| (offset, e)))
     }
 
+    #[inline]
     fn read(&mut self) -> Result<Option<Field<'a>>, Fault> {
         // A group's fields are skipped, so more than one tag may be read for one field.
         loop {

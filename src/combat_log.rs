@@ -134,7 +134,10 @@ pub struct CombatLogEntries<'a> {
 
 #[derive(Clone, Debug)]
 enum EntriesInner<'a> {
-    Single(Option<&'a [u8]>),
+    Single {
+        payload: Option<&'a [u8]>,
+        limit: usize,
+    },
     Bulk {
         iter: Submessages<'a, CombatLogEntry<'a>>,
         yielded: usize,
@@ -148,9 +151,16 @@ impl<'a> Iterator for CombatLogEntries<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.inner {
-            EntriesInner::Single(payload) => payload
-                .take()
-                .map(|bytes| CombatLogEntry::decode(bytes).map_err(CombatLogError::Message)),
+            EntriesInner::Single { payload, limit } => {
+                let bytes = payload.take()?;
+                if *limit == 0 {
+                    return Some(Err(CombatLogError::Limit {
+                        what: "combat log entries per message",
+                        limit: 0,
+                    }));
+                }
+                Some(CombatLogEntry::decode(bytes).map_err(CombatLogError::Message))
+            }
             EntriesInner::Bulk {
                 iter,
                 yielded,
@@ -160,14 +170,22 @@ impl<'a> Iterator for CombatLogEntries<'a> {
                 if *failed {
                     return None;
                 }
-                let next = iter.next()?;
                 if *yielded >= *limit {
-                    *failed = true;
-                    return Some(Err(CombatLogError::Limit {
-                        what: "combat log entries per message",
-                        limit: *limit,
-                    }));
+                    return match iter.has_next_raw()? {
+                        Ok(()) => {
+                            *failed = true;
+                            Some(Err(CombatLogError::Limit {
+                                what: "combat log entries per message",
+                                limit: *limit,
+                            }))
+                        }
+                        Err(error) => {
+                            *failed = true;
+                            Some(Err(CombatLogError::Message(error)))
+                        }
+                    };
                 }
+                let next = iter.next()?;
                 match next {
                     Ok(entry) => {
                         *yielded += 1;
@@ -213,7 +231,10 @@ pub fn decode_net_message<'a>(
     match kind {
         dota_user_messages::COMBAT_LOG_DATA_HLTV | dota_user_messages::COMBAT_LOG_DATA => {
             Ok(Some(CombatLogEntries {
-                inner: EntriesInner::Single(Some(payload)),
+                inner: EntriesInner::Single {
+                    payload: Some(payload),
+                    limit: limits.max_combat_log_entries_per_message,
+                },
             }))
         }
         dota_user_messages::COMBAT_LOG_BULK_DATA => {

@@ -250,7 +250,7 @@ fn chat_message_borrows_utf8_text_and_rejects_malformed_wire() {
         chat,
         source_player_id = 7,
         channel_type = 2,
-        message_text = text_value
+        message_text = text_value.as_bytes()
     );
     assert_eq!(chat.message_text.unwrap().as_ptr(), bytes[6..].as_ptr());
 
@@ -298,11 +298,17 @@ fn chat_message_borrows_utf8_text_and_rejects_malformed_wire() {
             .to_string(),
         "CDOTAUserMsg_LocationPing at byte 0: length-delimited field needs 2 bytes but only 1 are left"
     );
+    let raw_chat_bytes = field_bytes(3, &[0xff]);
+    let raw_chat = unwrap_pat!(
+        Message::decode(dota::CHAT_MESSAGE, &raw_chat_bytes).unwrap(),
+        Message::ChatMessage(m) => m
+    );
+    assert_eq!(raw_chat.message_text, Some(&[0xff][..]));
     assert_eq!(
-        Message::decode(dota::CHAT_MESSAGE, &field_bytes(3, &[0xff]))
+        Message::decode(dota::SHARED_COOLDOWN, &field_bytes(2, &[0xff]))
             .unwrap_err()
             .to_string(),
-        "CDOTAUserMsg_ChatMessage at byte 0: field 3 is not valid UTF-8: valid up to byte 0"
+        "CDOTAUserMsg_SharedCooldown at byte 0: field 2 is not valid UTF-8: valid up to byte 0"
     );
     let mut trunc_unknown = field_varint(1, 7);
     trunc_unknown.extend(varint(900 << 3 | 2));

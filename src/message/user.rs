@@ -5,8 +5,8 @@ pub use crate::kinds::{
     remote_server_results::RemoteServerCommandResult, roll_types::RollType,
 };
 
-use super::Fixed32;
 use super::net::{EntityMsg, QAngle, Vector};
+use super::{Fixed32, StringBytes};
 
 messages! { BASE_USER_MESSAGES in "usermessages.proto";
     /// `UM_AchievementEvent`: Steam achievement progress notification.
@@ -70,7 +70,7 @@ messages! { BASE_USER_MESSAGES in "usermessages.proto";
     /// `UM_SayText`: plain chat line.
     SayText<'a> = "CUserMessageSayText" {
         playerindex: i32 = 1,
-        text: &'a str = 2,
+        text: &'a [u8] as StringBytes<'a> = 2,
         chat: bool = 3,
         textallchat: bool = 4,
     }
@@ -80,10 +80,10 @@ messages! { BASE_USER_MESSAGES in "usermessages.proto";
         entityindex: i32 = 1,
         chat: bool = 2,
         messagename: &'a str = 3,
-        param1: &'a str = 4,
-        param2: &'a str = 5,
-        param3: &'a str = 6,
-        param4: &'a str = 7,
+        param1: &'a [u8] as StringBytes<'a> = 4,
+        param2: &'a [u8] as StringBytes<'a> = 5,
+        param3: &'a [u8] as StringBytes<'a> = 6,
+        param4: &'a [u8] as StringBytes<'a> = 7,
         textallchat: bool = 8,
     }
 
@@ -124,8 +124,8 @@ messages! { BASE_USER_MESSAGES in "usermessages.proto";
     /// `UM_VoiceMask`: voice channel enable and mute masks.
     VoiceMask<'a> = "CUserMessageVoiceMask" {
         mod_enable: bool = 3,
-        rep gamerules_masks: u32 = 1,
-        rep ban_masks: u32 = 2,
+        rep gamerules_masks: u32 = 1 packed,
+        rep ban_masks: u32 = 2 packed,
     }
 
     /// `UM_RequestState`: requests state refresh.
@@ -138,7 +138,7 @@ messages! { BASE_USER_MESSAGES in "usermessages.proto";
     SayTextChannel<'a> = "CUserMessageSayTextChannel" {
         player: i32 = 1,
         channel: i32 = 2,
-        text: &'a str = 3,
+        text: &'a [u8] as StringBytes<'a> = 3,
     }
 
     /// `UM_ColoredText`: colored HUD/chat text.
@@ -290,8 +290,8 @@ messages! { BASE_USER_MESSAGES in "usermessages.proto";
         itemgroup: i32 = 10,
         total_count: i32 = 11,
         total_count2: i32 = 12,
-        rep crc_part: i32 = 5,
-        rep crc_part2: i32 = 6,
+        rep crc_part: i32 = 5 packed,
+        rep crc_part2: i32 = 6 packed,
         msgs itemdetails: UtilItemDetail = 9,
     }
 

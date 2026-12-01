@@ -1037,7 +1037,7 @@ fn string_table_name_modifier_userinfo_econ_and_query_port_helpers() {
     let alice = tables.player_info(0).unwrap().unwrap();
     fields!(
         alice,
-        name = "Alice",
+        name = b"Alice".as_slice(),
         steamid = 76_561_198_000_000_001,
         userid = 7
     );
@@ -1057,4 +1057,112 @@ fn string_table_name_modifier_userinfo_econ_and_query_port_helpers() {
     )
     .unwrap();
     assert_eq!(tables.query_port(), Some(27015));
+}
+
+#[test]
+fn d5_string_table_delta_accepts_exact_max_key_bytes_key() {
+    let key_512 = "k".repeat(dotadem::string_tables::MAX_KEY_BYTES);
+    let mut tables = StringTables::default();
+    create_def(&mut tables, "t", &[entry(&key_512, b"val")]).unwrap();
+    assert_eq!(
+        tables.by_name("t").unwrap().get(0).unwrap().key,
+        key_512.as_bytes()
+    );
+}
+
+#[test]
+fn p3_string_table_create_and_apply_snapshot_are_atomic_on_error() {
+    // (1) StringTables::create must NOT fire `on_entry` for earlier entries when a later entry fails.
+    let mut tables = StringTables::default();
+    let good = entry("a", b"1");
+    let bad = Entry {
+        index: Index::Skip(5),
+        ..entry("bad", b"2")
+    };
+    let data = encode(&[good, bad], Packing::default());
+    let msg_bytes = create_message("t", 2, &data, Packing::default());
+    let mut callbacks = 0usize;
+    assert!(
+        tables
+            .create(&CreateStringTable::decode(&msg_bytes).unwrap(), |_, _| {
+                callbacks += 1;
+            })
+            .is_err()
+    );
+    assert_eq!(
+        callbacks, 0,
+        "rolled-back create must not invoke on_entry callbacks"
+    );
+    assert!(tables.is_empty());
+
+    // (2) StringTables::apply_snapshot must leave table state unchanged if a later entry fails
+    // (e.g. snapshot has fewer entries than existing, or mismatched key on entry 1).
+    let mut snap_tables = with_entries();
+    let bad_snap = string_table_snapshot(&[(
+        "t",
+        vec![
+            snapshot_item("a", Some(b"MUTATED")),
+            snapshot_item("WRONG", Some(b"X")),
+        ],
+    )]);
+    assert!(apply_snap(&mut snap_tables, &bad_snap).is_err());
+    assert_eq!(
+        values(snap_tables.by_name("t").unwrap()),
+        [
+            Some(b"1".to_vec()),
+            Some(b"2".to_vec()),
+            Some(b"3".to_vec())
+        ],
+        "failed apply_snapshot must not partially mutate entry 0"
+    );
+
+    let short_snap = string_table_snapshot(&[("t", vec![snapshot_item("a", Some(b"MUTATED"))])]);
+    assert!(apply_snap(&mut snap_tables, &short_snap).is_err());
+    assert_eq!(
+        values(snap_tables.by_name("t").unwrap()),
+        [
+            Some(b"1".to_vec()),
+            Some(b"2".to_vec()),
+            Some(b"3".to_vec())
+        ],
+        "short apply_snapshot must not partially mutate entry 0"
+    );
+
+    // (3) Repeated table sections inside one snapshot update both existing and appended entries
+    // in O(1), honor total byte limits, and emit callbacks once per final entry.
+    let repeated_snap = string_table_snapshot(&[
+        (
+            "t",
+            vec![
+                snapshot_item("a", Some(b"A1")),
+                snapshot_item("b", Some(b"B1")),
+                snapshot_item("c", Some(b"C1")),
+                snapshot_item("d", Some(b"D1")),
+            ],
+        ),
+        (
+            "t",
+            vec![
+                snapshot_item("a", Some(b"A2")),
+                snapshot_item("b", None),
+                snapshot_item("c", Some(b"C2")),
+                snapshot_item("d", Some(b"D2")),
+            ],
+        ),
+    ]);
+    let mut seen_indices = Vec::new();
+    let decoded = StringTablesSnapshot::decode(&repeated_snap).unwrap();
+    snap_tables
+        .apply_snapshot(&decoded, |_, idx| seen_indices.push(idx))
+        .unwrap();
+    assert_eq!(
+        values(snap_tables.by_name("t").unwrap()),
+        [
+            Some(b"A2".to_vec()),
+            Some(b"B1".to_vec()),
+            Some(b"C2".to_vec()),
+            Some(b"D2".to_vec()),
+        ]
+    );
+    assert_eq!(seen_indices, vec![0, 1, 2, 3]);
 }

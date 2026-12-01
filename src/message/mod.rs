@@ -425,6 +425,20 @@ impl<'a, T> Submessages<'a, T> {
     pub fn checked_len(&self) -> Result<usize, MessageError> {
         self.occurrences.clone().checked_len()
     }
+
+    /// Checks whether another occurrence of the submessage field exists without decoding it.
+    pub(crate) fn has_next_raw(&mut self) -> Option<Result<(), MessageError>> {
+        if self.failed {
+            return None;
+        }
+        match self.occurrences.next()? {
+            Ok(_) => Some(Ok(())),
+            Err(error) => {
+                self.failed = true;
+                Some(Err(error))
+            }
+        }
+    }
 }
 
 impl<'a, T: Decode<'a>> Iterator for Submessages<'a, T> {

@@ -3,7 +3,7 @@
 use std::iter::FusedIterator;
 
 use crate::error::{Error, Fault, Result};
-use crate::message::{Fixed64, MessageError, Repeated, Sint32};
+use crate::message::{Fixed64, MessageError, Repeated, Sint32, StringBytes};
 use crate::{Limits, NetMessage, PacketMessages};
 
 messages! { DEMO in "demo.proto";
@@ -29,7 +29,7 @@ messages! { DEMO in "demo.proto";
     /// A player listed in the Dota 2 match summary.
     DotaPlayerInfo<'a> = "CGameInfo.CDotaGameInfo.CPlayerInfo" {
         hero_name: &'a str = 1,
-        player_name: &'a str = 2,
+        player_name: &'a [u8] as StringBytes<'a> = 2,
         is_fake_client: bool = 3,
         steamid: u64 = 4,
         game_team: i32 = 5,
@@ -50,15 +50,15 @@ messages! { DEMO in "demo.proto";
         leagueid: u32 = 5,
         radiant_team_id: u32 = 7,
         dire_team_id: u32 = 8,
-        radiant_team_tag: &'a str = 9,
-        dire_team_tag: &'a str = 10,
+        radiant_team_tag: &'a [u8] as StringBytes<'a> = 9,
+        dire_team_tag: &'a [u8] as StringBytes<'a> = 10,
         end_time: u32 = 11,
         msgs player_info: DotaPlayerInfo = 4,
         msgs picks_bans: HeroSelectEvent = 6,
     }
 
     /// Counter-Strike game info inside `CGameInfo`.
-    CsGameInfo<'a> = "CGameInfo.CCSGameInfo" { rep round_start_ticks: i32 = 1 }
+    CsGameInfo<'a> = "CGameInfo.CCSGameInfo" { rep round_start_ticks: i32 = 1 packed }
 
     /// The game a recording is of.
     GameInfo<'a> = "CGameInfo" { msg dota: DotaGameInfo = 4, msg cs: CsGameInfo = 5 }
@@ -95,7 +95,10 @@ messages! { DEMO in "demo.proto";
     ClassInfo<'a> = "CDemoClassInfo" { msgs classes: ClassEntry = 1 }
 
     /// A row of a string table snapshot.
-    SnapshotItem<'a> = "CDemoStringTables.items_t" { str: &'a str = 1, data: &'a [u8] = 2 }
+    SnapshotItem<'a> = "CDemoStringTables.items_t" {
+        str: &'a [u8] as StringBytes<'a> = 1,
+        data: &'a [u8] = 2,
+    }
 
     /// A string table of a snapshot.
     SnapshotTable<'a> = "CDemoStringTables.table_t" {
@@ -139,7 +142,7 @@ messages! { DEMO in "demo.proto";
     }
 
     /// `DEM_ConsoleCmd`: a console command recorded in the demo.
-    ConsoleCmd<'a> = "CDemoConsoleCmd" { cmdstring: &'a str = 1 }
+    ConsoleCmd<'a> = "CDemoConsoleCmd" { cmdstring: &'a [u8] as StringBytes<'a> = 1 }
 
     /// `DEM_CustomData`: custom callback data recorded in the demo.
     CustomData<'a> = "CDemoCustomData" { callback_index: i32 = 1, data: &'a [u8] = 2 }

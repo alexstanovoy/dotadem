@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use crate::bits::BitReader;
 use crate::error::Fault;
 use crate::limits::Limits;
-use crate::message::demo::{SnapshotTable, StringTablesSnapshot};
+use crate::message::demo::StringTablesSnapshot;
 use crate::message::match_data::EconItem;
 use crate::message::net::{CreateStringTable, PlayerInfo, UpdateStringTable};
 use crate::message::{DemoMessage, Message, MessageError};
@@ -455,7 +455,7 @@ impl StringTables {
                 if entries.len() >= entry_limit {
                     return Err(fail(limit_err("entries in a table", entry_limit)));
                 }
-                let key = item.str.unwrap_or_default().as_bytes();
+                let key = item.str.unwrap_or_default();
                 let data = item.data.unwrap_or_default();
                 check_item_bounds(key, Some(data), value_limit).map_err(fail)?;
                 let item_cost = entry_cost(key.len(), data.len(), total_limit).map_err(fail)?;
@@ -540,7 +540,7 @@ impl StringTables {
     pub fn create(
         &mut self,
         message: &CreateStringTable<'_>,
-        on_entry: impl FnMut(&Table, usize),
+        mut on_entry: impl FnMut(&Table, usize),
     ) -> Result<(), StringTableError> {
         let name = message.name.unwrap_or_default();
         check_table_name(name)?;
@@ -556,16 +556,24 @@ impl StringTables {
                 ))
             })?;
         let (table, data, count) = self.prepare(message).map_err(fail)?;
+        let prev_revision = self.revision;
         self.stored_bytes = next_bytes;
         self.tables.push(table);
         let id = self.tables.len() - 1;
-        let result = self.decode(id, &data, count, on_entry);
+        let mut written = Vec::with_capacity(count.min(data.len().saturating_mul(3)));
+        let result = self.decode(id, &data, count, |_, index| written.push(index));
         if result.is_err() {
             let table = self.tables.pop().expect("the table was pushed above");
             let entry_bytes: usize = table.entries.iter().map(Stored::cost).sum();
             self.stored_bytes -= table.name.len() + entry_bytes;
+            self.revision = prev_revision;
+            return result;
         }
-        result
+        let table = &self.tables[id];
+        for index in written {
+            on_entry(table, index);
+        }
+        Ok(())
     }
 
     /// The new table, its data decompressed and its entry count, after the checks that need no
@@ -664,8 +672,9 @@ impl StringTables {
 
     /// Applies a snapshot of the tables (`DEM_StringTables`) to the tables of the same name:
     /// every value it has replaces the stored one, entries the table lacks are appended, and
-    /// tables it names that do not exist are skipped. `on_entry` is then called for every entry
-    /// of every table it covered, in table and index order.
+    /// tables it names that do not exist are skipped. Staged before committing: on error, all
+    /// tables and byte accounting remain unchanged. On success, `on_entry` is called for every
+    /// entry of every table it covered, in table and index order.
     ///
     /// # Errors
     ///
@@ -676,6 +685,21 @@ impl StringTables {
         snapshot: &StringTablesSnapshot<'_>,
         mut on_entry: impl FnMut(&Table, usize),
     ) -> Result<(), StringTableError> {
+        struct StagedMerge {
+            replacements: HashMap<usize, (Box<[u8]>, u64)>,
+            appends: Vec<Stored>,
+        }
+
+        let mut staged: Vec<Option<StagedMerge>> = std::iter::repeat_with(|| None)
+            .take(self.tables.len())
+            .collect();
+        let mut order: Vec<usize> = Vec::new();
+        let mut next_stored_bytes = self.stored_bytes;
+        let mut next_revision = self.revision;
+        let value_limit = self.limits.max_string_table_value_bytes;
+        let entry_limit = self.limits.max_string_table_entries;
+        let total_limit = self.limits.max_string_tables_bytes;
+
         for snapshot_table in snapshot.tables() {
             let snapshot_table = snapshot_table.map_err(snapshot_error)?;
             let name = snapshot_table.table_name.unwrap_or_default();
@@ -683,47 +707,129 @@ impl StringTables {
             let Some(id) = self.tables.iter().position(|table| &*table.name == name) else {
                 continue;
             };
-            self.merge_snapshot(id, &snapshot_table)?;
+            let table_label = format!("{:?}", self.tables[id].name);
+            let fail = |fault| StringTableError::new(table_label.clone(), fault);
+            let base_entries = &self.tables[id].entries;
+            let base_len = base_entries.len();
+            let is_first = staged[id].is_none();
+            let entry_stage = staged[id].get_or_insert_with(|| StagedMerge {
+                replacements: HashMap::new(),
+                appends: Vec::new(),
+            });
+            let existing = base_len + entry_stage.appends.len();
+            let mut seen = 0usize;
+
+            for item in snapshot_table.items() {
+                let item = item.map_err(snapshot_error)?;
+                let key = item.str.unwrap_or_default();
+                check_item_bounds(key, item.data, value_limit).map_err(fail)?;
+                if seen < base_len {
+                    let kept = &base_entries[seen].key;
+                    if key != &**kept {
+                        return Err(fail(Fault::StringTableKey {
+                            index: seen,
+                            sent: String::from_utf8_lossy(key).into_owned(),
+                            kept: String::from_utf8_lossy(kept).into_owned(),
+                        }));
+                    }
+                    if let Some(data) = item.data {
+                        let prev_len = entry_stage
+                            .replacements
+                            .get(&seen)
+                            .map(|(bytes, _)| bytes.len())
+                            .unwrap_or_else(|| {
+                                base_entries[seen].value.as_ref().map_or(0, |v| v.len())
+                            });
+                        next_stored_bytes = (next_stored_bytes - prev_len)
+                            .checked_add(data.len())
+                            .filter(|&total| total <= total_limit)
+                            .ok_or_else(|| {
+                                fail(limit_err("bytes in all string tables", total_limit))
+                            })?;
+                        next_revision = next_revision.wrapping_add(1);
+                        entry_stage
+                            .replacements
+                            .insert(seen, (data.into(), next_revision));
+                    }
+                } else if seen < existing {
+                    let slot = &mut entry_stage.appends[seen - base_len];
+                    if key != &*slot.key {
+                        return Err(fail(Fault::StringTableKey {
+                            index: seen,
+                            sent: String::from_utf8_lossy(key).into_owned(),
+                            kept: String::from_utf8_lossy(&slot.key).into_owned(),
+                        }));
+                    }
+                    if let Some(data) = item.data {
+                        let prev_len = slot.value.as_ref().map_or(0, |v| v.len());
+                        next_stored_bytes = (next_stored_bytes - prev_len)
+                            .checked_add(data.len())
+                            .filter(|&total| total <= total_limit)
+                            .ok_or_else(|| {
+                                fail(limit_err("bytes in all string tables", total_limit))
+                            })?;
+                        next_revision = next_revision.wrapping_add(1);
+                        slot.value = Some(data.into());
+                        slot.revision = next_revision;
+                    }
+                } else {
+                    if seen >= entry_limit {
+                        return Err(fail(limit_err("entries in a table", entry_limit)));
+                    }
+                    // A new entry of a snapshot always has a value, empty when the item has none.
+                    let data = item.data.unwrap_or_default();
+                    let cost = entry_cost(key.len(), data.len(), total_limit).map_err(fail)?;
+                    next_stored_bytes = next_stored_bytes
+                        .checked_add(cost)
+                        .filter(|&total| total <= total_limit)
+                        .ok_or_else(|| {
+                            fail(limit_err("bytes in all string tables", total_limit))
+                        })?;
+                    next_revision = next_revision.wrapping_add(1);
+                    entry_stage.appends.push(Stored {
+                        key: key.into(),
+                        value: Some(data.into()),
+                        revision: next_revision,
+                    });
+                }
+                seen += 1;
+            }
+            if seen < existing {
+                return Err(fail(Fault::StringTableSnapshot {
+                    snapshot: seen,
+                    entries: existing,
+                }));
+            }
+            if is_first {
+                order.push(id);
+            }
+        }
+
+        for (id, stage_opt) in staged.into_iter().enumerate() {
+            let Some(stage) = stage_opt else {
+                continue;
+            };
+            let table = &mut self.tables[id];
+            for (index, (data, revision)) in stage.replacements {
+                let entry = &mut table.entries[index];
+                entry.value = Some(data);
+                entry.revision = revision;
+            }
+            for stored in stage.appends {
+                let index = table.entries.len();
+                table
+                    .first_index_of
+                    .entry(stored.key.clone())
+                    .or_insert(index);
+                table.entries.push(stored);
+            }
+        }
+        self.stored_bytes = next_stored_bytes;
+        self.revision = next_revision;
+        for id in order {
             for index in 0..self.tables[id].entries.len() {
                 on_entry(&self.tables[id], index);
             }
-        }
-        Ok(())
-    }
-
-    fn merge_snapshot(
-        &mut self,
-        id: usize,
-        snapshot: &SnapshotTable<'_>,
-    ) -> Result<(), StringTableError> {
-        let mut store = Store::new(self, id);
-        let name = format!("{:?}", store.table.name);
-        let fail = |fault| StringTableError::new(name.clone(), fault);
-        let existing = store.table.entries.len();
-        let value_limit = store.limits.max_string_table_value_bytes;
-        let mut seen = 0;
-        for item in snapshot.items() {
-            let item = item.map_err(snapshot_error)?;
-            let key = item.str.unwrap_or_default().as_bytes();
-            check_item_bounds(key, item.data, value_limit).map_err(fail)?;
-            if seen < existing {
-                store.check_key(seen, Some(key)).map_err(fail)?;
-                if let Some(data) = item.data {
-                    store.replace(seen, Some(data)).map_err(fail)?;
-                }
-            } else {
-                // A new entry of a snapshot always has a value, empty when the item has none.
-                store
-                    .add(key, Some(item.data.unwrap_or_default()))
-                    .map_err(fail)?;
-            }
-            seen += 1;
-        }
-        if seen < existing {
-            return Err(fail(Fault::StringTableSnapshot {
-                snapshot: seen,
-                entries: existing,
-            }));
         }
         Ok(())
     }

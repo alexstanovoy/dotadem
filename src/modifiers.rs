@@ -50,8 +50,8 @@ messages! { DOTA_MODIFIERS in "dota_modifiers.proto";
         has_scepter: bool = 41,
         has_shard: bool = 42,
         effectiveness: f32 = 45,
-        rep custom_int_values: i32 = 43,
-        rep custom_float_values: f32 = 44,
+        rep custom_int_values: i32 = 43 packed,
+        rep custom_float_values: f32 = 44 packed_floats,
         msg v_start: Vector = 16,
         msg v_end: Vector = 17,
     }

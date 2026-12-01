@@ -769,3 +769,48 @@ fn modifier_stack_event_decodes_stack_count_and_duration_alongside_zero_value() 
     );
     assert_eq!(entry.kind.unwrap().to_string(), "MODIFIER_STACK_EVENT");
 }
+
+#[test]
+fn p3_combat_log_enforces_zero_limit_on_single_and_does_not_decode_past_bulk_limit() {
+    let zero_limit = Limits {
+        max_combat_log_entries_per_message: 0,
+        ..Limits::DEFAULT
+    };
+    let single = field_i32(1, cl::DAMAGE);
+    let mut iter = combat_log::decode_net_message(
+        dota_user_messages::COMBAT_LOG_DATA_HLTV,
+        &single,
+        &zero_limit,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        iter.next(),
+        Some(Err(CombatLogError::Limit {
+            what: "combat log entries per message",
+            limit: 0,
+        }))
+    );
+
+    // Bulk with limit = 1 and a MALFORMED 2nd entry: limit must trigger BEFORE decoding entry 2.
+    let one_limit = Limits {
+        max_combat_log_entries_per_message: 1,
+        ..Limits::DEFAULT
+    };
+    let bulk = message(&[
+        field_bytes(1, &single),
+        field_bytes(1, &[0x08]), // truncated varint inside 2nd entry
+    ]);
+    let mut bulk_iter =
+        combat_log::decode_net_message(dota_user_messages::COMBAT_LOG_BULK_DATA, &bulk, &one_limit)
+            .unwrap()
+            .unwrap();
+    assert!(bulk_iter.next().unwrap().is_ok());
+    assert_eq!(
+        bulk_iter.next(),
+        Some(Err(CombatLogError::Limit {
+            what: "combat log entries per message",
+            limit: 1,
+        }))
+    );
+}

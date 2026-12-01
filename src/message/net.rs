@@ -15,7 +15,7 @@ pub use crate::kinds::{
 pub use super::te::{EffectData, EffectDispatch};
 pub use super::user::{SayText2, SendAudio, VoiceMask};
 
-use super::{Fixed32, Fixed64, Sint32};
+use super::{Fixed32, Fixed64, Sint32, StringBytes};
 
 messages! { NETWORK_BASE_TYPES in "networkbasetypes.proto";
     /// `net_Tick`: the server tick the packet belongs to.
@@ -71,7 +71,7 @@ messages! { NETWORK_BASE_TYPES in "networkbasetypes.proto";
 
     /// Player info entry stored in the `"userinfo"` string table (`CMsgPlayerInfo`).
     PlayerInfo<'a> = "CMsgPlayerInfo" {
-        name: &'a str = 1,
+        name: &'a [u8] as StringBytes<'a> = 1,
         xuid: u64 as Fixed64 = 2,
         userid: i32 = 3,
         steamid: u64 as Fixed64 = 4,
@@ -91,7 +91,10 @@ messages! { NETWORK_BASE_TYPES in "networkbasetypes.proto";
     SplitScreenUser = "CNETMsg_SplitScreenUser" { slot: i32 = 1 }
 
     /// `net_StringCmd`: console command string sent across the net channel.
-    StringCmd<'a> = "CNETMsg_StringCmd" { command: &'a str = 1, prediction_sync: u32 = 2 }
+    StringCmd<'a> = "CNETMsg_StringCmd" {
+        command: &'a [u8] as StringBytes<'a> = 1,
+        prediction_sync: u32 = 2,
+    }
 
     /// `net_DebugOverlay`: server-driven debug overlay geometry and annotations.
     DebugOverlay<'a> = "CNETMsg_DebugOverlay" {
@@ -349,7 +352,7 @@ messages! { NET_MESSAGES in "netmessages.proto";
     SerializerEntry<'a> = "ProtoFlattenedSerializer_t" {
         serializer_name_sym: i32 = 1,
         serializer_version: i32 = 2,
-        rep fields_index: i32 = 3,
+        rep fields_index: i32 = 3 packed,
     }
 
     /// `svc_FlattenedSerializer`, also the content of `DEM_SendTables`: the layouts of the

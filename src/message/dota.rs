@@ -12,7 +12,7 @@ pub use crate::kinds::{
 pub use super::dota_extra::*;
 pub use super::match_data::{EconItem, MatchDetails, MatchMetadataFile};
 use super::net::{Vector, Vector2D};
-use super::{Fixed32, Sfixed32, Sint32};
+use super::{Fixed32, Sfixed32, Sint32, StringBytes};
 
 messages! { DOTA_COMMON_MESSAGES in "dota_commonmessages.proto";
     /// Coordinates and navigation directions of a ping waypoint path.
@@ -127,7 +127,7 @@ messages! { DOTA_SHARED_ENUMS in "dota_shared_enums.proto";
         tracked_stat_id: u32 = 80,
         modifier_purged_duration: f32 = 81,
         heal_from_regen: bool = 82,
-        rep assist_players: i32 = 40,
+        rep assist_players: i32 = 40 packed,
     }
 }
 
@@ -376,7 +376,7 @@ messages! { DOTA_USER_MESSAGES in "dota_usermessages.proto";
     ChatMessage<'a> = "CDOTAUserMsg_ChatMessage" {
         source_player_id: i32 = 1,
         channel_type: u32 = 2,
-        message_text: &'a str = 3,
+        message_text: &'a [u8] as StringBytes<'a> = 3,
     }
 
     /// A float interval inside `CDOTAUserMsg_UnitEvent.Speech`.
@@ -600,8 +600,8 @@ messages! { DOTA_USER_MESSAGES in "dota_usermessages.proto";
 
     /// `DOTA_UM_MutedPlayers`: players muted for text or voice.
     MutedPlayers<'a> = "CDOTAUserMsg_MutedPlayers" {
-        rep text_muted_player_ids: i32 = 1,
-        rep voice_muted_player_ids: i32 = 2,
+        rep text_muted_player_ids: i32 = 1 packed,
+        rep voice_muted_player_ids: i32 = 2 packed,
     }
 
     /// `DOTA_UM_KillEffect`: kill effect trigger.

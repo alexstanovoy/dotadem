@@ -295,7 +295,7 @@ fn file_info_nested_messages_players_and_errors() {
     fields!(
         p1,
         hero_name = "npc_dota_hero_axe",
-        player_name = "Player",
+        player_name = b"Player".as_slice(),
         is_fake_client = false,
         steamid = 76_561_198_000_000_001,
         game_team = 2
@@ -367,7 +367,10 @@ fn string_table_snapshot_full_packet_and_send_tables_serializer() {
     fields!(table, table_name = "instancebaseline", table_flags = 1);
     let items: Vec<_> = table.items().map(Result::unwrap).collect();
     assert_eq!(items.len(), 2);
-    assert_eq!((items[0].str, items[0].data), (Some("1"), Some(&[9u8][..])));
+    assert_eq!(
+        (items[0].str, items[0].data),
+        (Some(b"1".as_slice()), Some(&[9u8][..]))
+    );
     assert_eq!(table.items_clientside().checked_len(), Ok(0));
 
     let stream = net_stream(&[(net_messages::TICK, &field_varint(1, 7))]);
@@ -562,8 +565,8 @@ fn stop_recovery_and_file_info_picks_bans_decode() {
         dota,
         radiant_team_id = 1001,
         dire_team_id = 1002,
-        radiant_team_tag = "RAD",
-        dire_team_tag = "DIR"
+        radiant_team_tag = b"RAD".as_slice(),
+        dire_team_tag = b"DIR".as_slice()
     );
     let pb: Vec<_> = dota.picks_bans().collect::<Result<_, _>>().unwrap();
     assert_eq!(pb.len(), 1);
@@ -686,7 +689,7 @@ fn newly_decoded_net_svc_um_te_and_dota_messages_decode() {
 fn remaining_demo_net_svc_te_user_particle_and_dota_messages_decode() {
     assert!(matches!(
         DemoMessage::decode(FrameKind::ConsoleCmd, &text(1, "dota_toggle_autoattack")).unwrap(),
-        DemoMessage::ConsoleCmd(m) if m.cmdstring == Some("dota_toggle_autoattack")
+        DemoMessage::ConsoleCmd(m) if m.cmdstring == Some(b"dota_toggle_autoattack".as_slice())
     ));
     assert!(matches!(
         DemoMessage::decode(
@@ -914,7 +917,7 @@ fn match_metadata_match_details_and_econ_item_decode() {
         dplayers[0],
         account_id = 123_456,
         hero_id = 42,
-        player_name = "player0",
+        player_name = b"player0".as_slice(),
         disable_duration = 37
     );
 
@@ -1038,4 +1041,148 @@ fn spawn_groups_recovery_non_transmitted_and_vbkv_decode() {
         Err(VbkvError::TrailingBytes { remaining: 1, .. })
     ));
     assert!(bad_iter.next().is_none());
+}
+
+#[test]
+fn d3_non_utf8_snapshot_keys_and_user_strings_decode_without_invalid_utf8() {
+    let bad_utf8: &[u8] = b"trunc\xe4\xb8";
+
+    // SnapshotItem::str (CDemoStringTables.items_t.str)
+    let snap_item = field_bytes(1, bad_utf8);
+    assert!(
+        demo::SnapshotItem::decode(&snap_item).is_ok(),
+        "SnapshotItem::str must allow raw non-UTF-8 string table keys"
+    );
+
+    // DotaPlayerInfo::player_name (CDemoFileInfo)
+    let dpi = field_bytes(2, bad_utf8);
+    assert!(
+        demo::DotaPlayerInfo::decode(&dpi).is_ok(),
+        "DotaPlayerInfo::player_name must allow Q_strncpy-truncated bytes"
+    );
+
+    // PlayerInfo::name (userinfo string table)
+    let pi = field_bytes(1, bad_utf8);
+    assert!(
+        net::PlayerInfo::decode(&pi).is_ok(),
+        "PlayerInfo::name must allow Q_strncpy-truncated bytes"
+    );
+
+    // ChatMessage::message_text
+    let chat = field_bytes(3, bad_utf8);
+    assert!(
+        Message::decode(dota_user_messages::CHAT_MESSAGE, &chat).is_ok(),
+        "ChatMessage::message_text must allow Q_strncpy-truncated bytes"
+    );
+
+    // ConsoleCmd::cmdstring & StringCmd::command
+    assert!(DemoMessage::decode(FrameKind::ConsoleCmd, &field_bytes(1, bad_utf8)).is_ok());
+    assert!(Message::decode(net_messages::STRING_CMD, &field_bytes(1, bad_utf8)).is_ok());
+
+    // MatchDetailsPlayer::player_name
+    let mdp = field_bytes(29, bad_utf8);
+    assert!(dotadem::message::match_data::MatchDetailsPlayer::decode(&mdp).is_ok());
+}
+
+#[test]
+fn d4_repeated_numeric_fields_accept_packed_and_mixed_encoding() {
+    let packed_varints = |field: u32, vals: &[u64]| -> Vec<u8> {
+        let mut inner = Vec::new();
+        for &v in vals {
+            inner.extend(varint(v));
+        }
+        field_bytes(field, &inner)
+    };
+    let packed_floats = |field: u32, vals: &[f32]| -> Vec<u8> {
+        let mut inner = Vec::new();
+        for &v in vals {
+            inner.extend(v.to_le_bytes());
+        }
+        field_bytes(field, &inner)
+    };
+
+    // 1. SerializerEntry::fields_index (net.rs:352)
+    let se_bytes = message(&[packed_varints(3, &[1, 2]), field_varint(3, 3)]);
+    let se = net::SerializerEntry::decode(&se_bytes).unwrap();
+    assert_eq!(
+        se.fields_index().collect::<Result<Vec<_>, _>>().unwrap(),
+        vec![1, 2, 3]
+    );
+
+    // 2. CombatLogEntry::assist_players (dota.rs:130)
+    let cl_bytes = packed_varints(40, &[0, 4, 7]);
+    let cl = dotadem::message::dota::CombatLogEntry::decode(&cl_bytes).unwrap();
+    assert_eq!(
+        cl.assist_players().collect::<Result<Vec<_>, _>>().unwrap(),
+        vec![0, 4, 7]
+    );
+
+    // 3 & 4. MutedPlayers::{text_muted_player_ids, voice_muted_player_ids} (dota.rs:603-604)
+    let mp_bytes = message(&[packed_varints(1, &[1, 2]), packed_varints(2, &[3, 4])]);
+    let mp = dotadem::message::dota::MutedPlayers::decode(&mp_bytes).unwrap();
+    assert_eq!(
+        mp.text_muted_player_ids()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        vec![1, 2]
+    );
+    assert_eq!(
+        mp.voice_muted_player_ids()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        vec![3, 4]
+    );
+
+    // 5 & 6. ModifierEntry::{custom_int_values, custom_float_values} (modifiers.rs:53-54)
+    let mod_bytes = message(&[
+        packed_varints(43, &[10, 20]),
+        packed_floats(44, &[1.25, 2.5]),
+    ]);
+    let me = dotadem::ModifierEntry::decode(&mod_bytes).unwrap();
+    assert_eq!(
+        me.custom_int_values()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        vec![10, 20]
+    );
+    assert_eq!(
+        me.custom_float_values()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        vec![1.25, 2.5]
+    );
+
+    // 7. CsGameInfo::round_start_ticks (demo.rs:61)
+    let cs_bytes = packed_varints(1, &[100, 200]);
+    let cs = demo::CsGameInfo::decode(&cs_bytes).unwrap();
+    assert_eq!(
+        cs.round_start_ticks()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        vec![100, 200]
+    );
+
+    // 8 & 9. VoiceMask::{gamerules_masks, ban_masks} (user.rs:127-128)
+    let vm_bytes = message(&[packed_varints(1, &[5, 6]), packed_varints(2, &[7, 8])]);
+    let vm = dotadem::message::user::VoiceMask::decode(&vm_bytes).unwrap();
+    assert_eq!(
+        vm.gamerules_masks().collect::<Result<Vec<_>, _>>().unwrap(),
+        vec![5, 6]
+    );
+    assert_eq!(
+        vm.ban_masks().collect::<Result<Vec<_>, _>>().unwrap(),
+        vec![7, 8]
+    );
+
+    // 10 & 11. UtilActionResponse::{crc_part, crc_part2} (user.rs:293-294)
+    let ua_bytes = message(&[packed_varints(5, &[11, 12]), packed_varints(6, &[13, 14])]);
+    let ua = dotadem::message::user::UtilActionResponse::decode(&ua_bytes).unwrap();
+    assert_eq!(
+        ua.crc_part().collect::<Result<Vec<_>, _>>().unwrap(),
+        vec![11, 12]
+    );
+    assert_eq!(
+        ua.crc_part2().collect::<Result<Vec<_>, _>>().unwrap(),
+        vec![13, 14]
+    );
 }

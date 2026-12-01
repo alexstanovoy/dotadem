@@ -9,7 +9,7 @@ pub use crate::kinds::{
 };
 
 use super::dota_extra::MonsterHunterMaterialQuantity;
-use super::{Fixed32, Fixed64, Sint32};
+use super::{Fixed32, Fixed64, Sint32, StringBytes};
 
 messages! { BASE_GC_MESSAGES in "base_gcmessages.proto";
     EconItemAttribute<'a> = "CSOEconItemAttribute" {
@@ -175,7 +175,7 @@ messages! { DOTA_GC_COMMON_MESSAGES in "dota_gcmessages_common.proto";
         disable_duration: u32 = 85,
         level: u32 = 27,
         time_last_seen: u32 = 28,
-        player_name: &'a str = 29,
+        player_name: &'a [u8] as StringBytes<'a> = 29,
         support_ability_value: u32 = 30,
         feeding_detected: bool = 32,
         search_rank: u32 = 34,
@@ -194,8 +194,8 @@ messages! { DOTA_GC_COMMON_MESSAGES in "dota_gcmessages_common.proto";
         claimed_denies: u32 = 44,
         claimed_misses: u32 = 45,
         misses: u32 = 46,
-        pro_name: &'a str = 72,
-        real_name: &'a str = 73,
+        pro_name: &'a [u8] as StringBytes<'a> = 72,
+        real_name: &'a [u8] as StringBytes<'a> = 73,
         active_plus_subscription: bool = 51,
         net_worth: u32 = 52,
         bot_difficulty: u32 = 58,
@@ -220,7 +220,7 @@ messages! { DOTA_GC_COMMON_MESSAGES in "dota_gcmessages_common.proto";
 
     MatchBroadcasterInfo<'a> = "CMsgDOTAMatch.BroadcasterInfo" {
         account_id: u32 = 1,
-        name: &'a str = 2,
+        name: &'a [u8] as StringBytes<'a> = 2,
     }
 
     MatchBroadcasterChannel<'a> = "CMsgDOTAMatch.BroadcasterChannel" {
@@ -232,7 +232,7 @@ messages! { DOTA_GC_COMMON_MESSAGES in "dota_gcmessages_common.proto";
 
     MatchCoach<'a> = "CMsgDOTAMatch.Coach" {
         account_id: u32 = 1,
-        coach_name: &'a str = 2,
+        coach_name: &'a [u8] as StringBytes<'a> = 2,
         coach_rating: u32 = 3,
         coach_team: u32 = 4,
         coach_party_id: u64 = 5,
@@ -260,8 +260,8 @@ messages! { DOTA_GC_COMMON_MESSAGES in "dota_gcmessages_common.proto";
         radiant_team_id: u32 = 20,
         dire_team_id: u32 = 21,
         leagueid: u32 = 22,
-        radiant_team_name: &'a str = 23,
-        dire_team_name: &'a str = 24,
+        radiant_team_name: &'a [u8] as StringBytes<'a> = 23,
+        dire_team_name: &'a [u8] as StringBytes<'a> = 24,
         radiant_team_logo: u64 = 25,
         dire_team_logo: u64 = 26,
         radiant_team_logo_url: &'a str = 54,
@@ -273,8 +273,8 @@ messages! { DOTA_GC_COMMON_MESSAGES in "dota_gcmessages_common.proto";
         replay_state: ReplayState = 34,
         radiant_guild_id: u32 = 35,
         dire_guild_id: u32 = 36,
-        radiant_team_tag: &'a str = 37,
-        dire_team_tag: &'a str = 38,
+        radiant_team_tag: &'a [u8] as StringBytes<'a> = 37,
+        dire_team_tag: &'a [u8] as StringBytes<'a> = 38,
         series_id: u32 = 39,
         series_type: u32 = 40,
         engine: u32 = 44,

@@ -37,6 +37,15 @@ messages! { DEMO in "demo.proto";
         }
     }
 
+    /// A hero pick or ban in the Dota 2 match summary.
+    HeroSelectEvent<'a> = "CGameInfo.CDotaGameInfo.CHeroSelectEvent" {
+        optional {
+            is_pick: bool = 1,
+            team: u32 = 2,
+            hero_id: i32 = 3,
+        }
+    }
+
     /// The summary of a Dota 2 match.
     DotaGameInfo<'a> = "CGameInfo.CDotaGameInfo" {
         optional {
@@ -44,9 +53,16 @@ messages! { DEMO in "demo.proto";
             game_mode: i32 = 2,
             game_winner: i32 = 3,
             leagueid: u32 = 5,
+            radiant_team_id: u32 = 7,
+            dire_team_id: u32 = 8,
+            radiant_team_tag: &'a str = 9,
+            dire_team_tag: &'a str = 10,
             end_time: u32 = 11,
         }
-        messages { player_info: DotaPlayerInfo = 4 }
+        messages {
+            player_info: DotaPlayerInfo = 4,
+            picks_bans: HeroSelectEvent = 6,
+        }
     }
 
     /// The game a recording is of.
@@ -128,9 +144,26 @@ messages! { DEMO in "demo.proto";
         }
     }
 
+    /// `DEM_Stop`: end-of-playback marker.
+    Stop<'a> = "CDemoStop" {}
+
     /// `DEM_SpawnGroups`: the net messages that load the spawn groups, one message each.
     SpawnGroups<'a> = "CDemoSpawnGroups" {
         repeated { msgs: &'a [u8] = 3 }
+    }
+
+    /// Initial spawn group metadata inside `DEM_Recovery`.
+    InitialSpawnGroupEntry<'a> = "CDemoRecovery.DemoInitialSpawnGroupEntry" {
+        optional {
+            spawngrouphandle: u32 = 1,
+            was_created: bool = 2,
+        }
+    }
+
+    /// `DEM_Recovery`: spawn-group recovery metadata emitted during recording.
+    Recovery<'a> = "CDemoRecovery" {
+        optional { spawn_group_message: &'a [u8] = 2 }
+        message { initial_spawn_group: InitialSpawnGroupEntry = 1 }
     }
 }
 

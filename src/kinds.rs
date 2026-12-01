@@ -661,4 +661,75 @@ enumerations! {
         ACTIVE = "DOTA_MODIFIER_ENTRY_TYPE_ACTIVE" = 1,
         REMOVED = "DOTA_MODIFIER_ENTRY_TYPE_REMOVED" = 2,
     }
+    /// Source 2 temporary entity messages (`ETEProtobufIds`).
+    mod te_messages = "ETEProtobufIds" in "te.proto": u32 {
+        EFFECT_DISPATCH = "TE_EffectDispatchId" = 400,
+        ARMOR_RICOCHET = "TE_ArmorRicochetId" = 401,
+        BEAM_ENT_POINT = "TE_BeamEntPointId" = 402,
+        BEAM_ENTS = "TE_BeamEntsId" = 403,
+        BEAM_POINTS = "TE_BeamPointsId" = 404,
+        BEAM_RING = "TE_BeamRingId" = 405,
+        BUBBLES = "TE_BubblesId" = 408,
+        BUBBLE_TRAIL = "TE_BubbleTrailId" = 409,
+        DECAL = "TE_DecalId" = 410,
+        WORLD_DECAL = "TE_WorldDecalId" = 411,
+        ENERGY_SPLASH = "TE_EnergySplashId" = 412,
+        FIZZ = "TE_FizzId" = 413,
+        SHATTER_SURFACE = "TE_ShatterSurfaceId" = 414,
+        GLOW_SPRITE = "TE_GlowSpriteId" = 415,
+        IMPACT = "TE_ImpactId" = 416,
+        MUZZLE_FLASH = "TE_MuzzleFlashId" = 417,
+        BLOOD_STREAM = "TE_BloodStreamId" = 418,
+        EXPLOSION = "TE_ExplosionId" = 419,
+        DUST = "TE_DustId" = 420,
+        LARGE_FUNNEL = "TE_LargeFunnelId" = 421,
+        SPARKS = "TE_SparksId" = 422,
+        PHYSICS_PROP = "TE_PhysicsPropId" = 423,
+        SMOKE = "TE_SmokeId" = 426,
+    }
+    /// Client/server signon states (`SignonState_t`).
+    mod signon_states as SignonState = "SignonState_t" in "networkbasetypes.proto": i32 {
+        NONE = "SIGNONSTATE_NONE" = 0,
+        CHALLENGE = "SIGNONSTATE_CHALLENGE" = 1,
+        CONNECTED = "SIGNONSTATE_CONNECTED" = 2,
+        NEW = "SIGNONSTATE_NEW" = 3,
+        PRESPAWN = "SIGNONSTATE_PRESPAWN" = 4,
+        SPAWN = "SIGNONSTATE_SPAWN" = 5,
+        FULL = "SIGNONSTATE_FULL" = 6,
+        CHANGELEVEL = "SIGNONSTATE_CHANGELEVEL" = 7,
+    }
+    /// Voice audio formats (`VoiceDataFormat_t`).
+    mod voice_data_formats as VoiceDataFormat = "VoiceDataFormat_t" in "netmessages.proto": i32 {
+        STEAM = "VOICEDATA_FORMAT_STEAM" = 0,
+        ENGINE = "VOICEDATA_FORMAT_ENGINE" = 1,
+        OPUS = "VOICEDATA_FORMAT_OPUS" = 2,
+    }
+    /// Dota 2 unit event submessage kinds (`EDotaEntityMessages`).
+    mod dota_unit_events as DotaUnitEventType = "EDotaEntityMessages" in "dota_usermessages.proto": i32 {
+        SPEECH = "DOTA_UNIT_SPEECH" = 0,
+        SPEECH_MUTE = "DOTA_UNIT_SPEECH_MUTE" = 1,
+        ADD_GESTURE = "DOTA_UNIT_ADD_GESTURE" = 2,
+        REMOVE_GESTURE = "DOTA_UNIT_REMOVE_GESTURE" = 3,
+        REMOVE_ALL_GESTURES = "DOTA_UNIT_REMOVE_ALL_GESTURES" = 4,
+        FADE_GESTURE = "DOTA_UNIT_FADE_GESTURE" = 6,
+        SPEECH_CLIENTSIDE_RULES = "DOTA_UNIT_SPEECH_CLIENTSIDE_RULES" = 7,
+    }
+    /// Dota 2 projection event kinds (`EProjectionEvent`).
+    mod projection_events as ProjectionEventType = "EProjectionEvent" in "dota_usermessages.proto": i32 {
+        FIRST_BLOOD = "ePE_FirstBlood" = 0,
+        KILLSTREAK_GODLIKE = "ePE_Killstreak_godlike" = 1,
+    }
+    /// Dota 2 guild challenge types (`CDOTAUserMsg_GuildChallenge_Progress.EChallengeType`).
+    mod guild_challenge_types as GuildChallengeType = "CDOTAUserMsg_GuildChallenge_Progress.EChallengeType" in "dota_usermessages.proto": i32 {
+        INVALID = "k_EChallengeType_Invalid" = 0,
+        COOPERATIVE = "k_EChallengeType_Cooperative" = 1,
+        CONTRACT = "k_EChallengeType_Contract" = 2,
+    }
+    /// Dota 2 response query fact value types (`CDOTAResponseQuerySerialized.Fact.ValueType`).
+    mod response_fact_types as ResponseFactType = "CDOTAResponseQuerySerialized.Fact.ValueType" in "dota_usermessages.proto": i32 {
+        NUMERIC = "NUMERIC" = 1,
+        STRING = "STRING" = 2,
+        STRINGTABLE_INDEX = "STRINGTABLE_INDEX" = 3,
+        INT_NUMERIC = "INT_NUMERIC" = 4,
+    }
 }

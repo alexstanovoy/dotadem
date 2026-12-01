@@ -582,7 +582,10 @@ fn the_frame_and_net_message_decoders_read_a_whole_synthetic_demo() {
 fn debug_output_leaves_out_the_raw_bytes_of_the_message() {
     let bytes = field_varint(1, 5);
     let tick = net::Tick::decode(&bytes).unwrap();
-    assert_eq!(format!("{tick:?}"), "Tick { tick: Some(5), .. }");
+    let formatted = format!("{tick:?}");
+    assert!(formatted.starts_with("Tick { tick: Some(5), "), "{formatted}");
+    assert!(formatted.ends_with(", .. }"), "{formatted}");
+    assert!(!formatted.contains("raw"), "{formatted}");
 }
 
 #[test]
@@ -595,4 +598,166 @@ fn decoders_know_the_protobuf_name_of_their_message() {
         <demo::SnapshotTable as Decode>::NAME,
         "CDemoStringTables.table_t"
     );
+}
+
+#[test]
+fn stop_recovery_and_file_info_picks_bans_decode() {
+    assert!(matches!(
+        DemoMessage::decode(FrameKind::Stop, &[]).unwrap(),
+        DemoMessage::Stop(_)
+    ));
+
+    let init_sg = message(&[field_varint(1, 7), field_varint(2, 1)]);
+    let recovery_bytes = message(&[field_bytes(1, &init_sg), field_bytes(2, b"sg")]);
+    let DemoMessage::Recovery(rec) =
+        DemoMessage::decode(FrameKind::Recovery, &recovery_bytes).unwrap()
+    else {
+        panic!("expected Recovery");
+    };
+    assert_eq!(rec.spawn_group_message, Some(&b"sg"[..]));
+    let sg = rec.initial_spawn_group().unwrap().unwrap();
+    assert_eq!(sg.spawngrouphandle, Some(7));
+    assert_eq!(sg.was_created, Some(true));
+
+    let pick = message(&[field_varint(1, 1), field_varint(2, 2), field_varint(3, 14)]);
+    let dota_info = message(&[
+        field_varint(1, 9105766118),
+        field_bytes(6, &pick),
+        field_varint(7, 1001),
+        field_varint(8, 1002),
+        text(9, "RAD"),
+        text(10, "DIR"),
+    ]);
+    let file_info = message(&[field_bytes(4, &field_bytes(4, &dota_info))]);
+    let DemoMessage::FileInfo(info) = DemoMessage::decode(FrameKind::FileInfo, &file_info).unwrap()
+    else {
+        panic!("expected FileInfo");
+    };
+    let dota = info.game_info().unwrap().unwrap().dota().unwrap().unwrap();
+    assert_eq!(dota.radiant_team_id, Some(1001));
+    assert_eq!(dota.dire_team_id, Some(1002));
+    assert_eq!(dota.radiant_team_tag, Some("RAD"));
+    assert_eq!(dota.dire_team_tag, Some("DIR"));
+    let pb: Vec<_> = dota.picks_bans().collect::<Result<_, _>>().unwrap();
+    assert_eq!(pb.len(), 1);
+    assert_eq!((pb[0].is_pick, pb[0].team, pb[0].hero_id), (Some(true), Some(2), Some(14)));
+}
+
+#[test]
+fn newly_decoded_net_svc_um_te_and_dota_messages_decode() {
+    use dotadem::kinds::{
+        base_user_messages, dota_user_messages, net_messages, svc_messages, te_messages,
+    };
+
+    // net_SetConVar
+    let cvar = message(&[text(1, "sv_cheats"), text(2, "0")]);
+    let set_cvar = field_bytes(1, &field_bytes(1, &cvar));
+    let Message::SetConVar(scv) = Message::decode(net_messages::SET_CON_VAR, &set_cvar).unwrap()
+    else {
+        panic!("expected SetConVar");
+    };
+    let cv = scv
+        .convars()
+        .unwrap()
+        .unwrap()
+        .cvars()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!((cv.name, cv.value), (Some("sv_cheats"), Some("0")));
+
+    // net_SignonState
+    let signon = message(&[field_varint(1, 6), text(5, "dota")]);
+    let Message::SignonState(ss) = Message::decode(net_messages::SIGNON_STATE, &signon).unwrap()
+    else {
+        panic!("expected SignonState");
+    };
+    assert_eq!(ss.signon_state, Some(net::SignonState::FULL));
+    assert_eq!(ss.map_name, Some("dota"));
+
+    // svc_HLTVStatus
+    let hltv = message(&[text(1, "master"), field_varint(2, 42)]);
+    let Message::HltvStatus(hs) = Message::decode(svc_messages::HLTV_STATUS, &hltv).unwrap() else {
+        panic!("expected HltvStatus");
+    };
+    assert_eq!((hs.master, hs.clients), (Some("master"), Some(42)));
+
+    // UM_SendAudio
+    let audio = message(&[text(1, "announcer_killing_spree"), field_varint(2, 0)]);
+    let Message::SendAudio(sa) = Message::decode(base_user_messages::SEND_AUDIO, &audio).unwrap()
+    else {
+        panic!("expected SendAudio");
+    };
+    assert_eq!((sa.soundname, sa.stop), (Some("announcer_killing_spree"), Some(false)));
+
+    // TE_EffectDispatch
+    let effect_data = message(&[
+        field_fixed32(5, 12345),
+        field_varint(18, 2),
+        field_fixed32(7, 1.5f32.to_bits()),
+    ]);
+    let te = field_bytes(1, &effect_data);
+    let Message::EffectDispatch(ed) = Message::decode(te_messages::EFFECT_DISPATCH, &te).unwrap()
+    else {
+        panic!("expected EffectDispatch");
+    };
+    let edata = ed.effectdata().unwrap().unwrap();
+    assert_eq!(
+        (edata.entity, edata.effectname, edata.scale),
+        (Some(12345), Some(2), Some(1.5))
+    );
+
+    // DOTA_UM_UnitEvent (add gesture)
+    let gesture = message(&[field_varint(1, 1500), field_fixed32(5, 1.0f32.to_bits())]);
+    let ue = message(&[field_varint(1, 2), field_varint(2, 512), field_bytes(5, &gesture)]);
+    let Message::UnitEvent(unit_ev) = Message::decode(dota_user_messages::UNIT_EVENT, &ue).unwrap()
+    else {
+        panic!("expected UnitEvent");
+    };
+    assert_eq!(unit_ev.msg_type, Some(dotadem::message::dota::DotaUnitEventType::ADD_GESTURE));
+    assert_eq!(unit_ev.entity_index, Some(512));
+    assert_eq!(
+        unit_ev.add_gesture().unwrap().unwrap().activity,
+        Some(1500)
+    );
+
+    // DOTA_UM_GamerulesStateChanged & DOTA_UM_AbilitySteal & DOTA_UM_CombatLogDataHLTV
+    let gs = field_varint(1, 5);
+    assert!(matches!(
+        Message::decode(dota_user_messages::GAMERULES_STATE_CHANGED, &gs).unwrap(),
+        Message::GamerulesStateChanged(m) if m.state == Some(5)
+    ));
+    let steal = message(&[field_varint(1, 3), field_varint(2, 5023), field_varint(3, 4)]);
+    assert!(matches!(
+        Message::decode(dota_user_messages::ABILITY_STEAL, &steal).unwrap(),
+        Message::AbilitySteal(m) if m.player_id == Some(3) && m.ability_id == Some(5023) && m.ability_level == Some(4)
+    ));
+    let cl = message(&[field_varint(1, 0), field_varint(13, 250)]);
+    assert!(matches!(
+        Message::decode(dota_user_messages::COMBAT_LOG_DATA_HLTV, &cl).unwrap(),
+        Message::CombatLogEntry(e) if e.value == Some(250)
+    ));
+
+    // ParticleManager newly covered submessages: should_draw (14), set_frozen (15), set_text (19)
+    let pm_bytes = message(&[
+        field_varint(1, 11),
+        field_varint(2, 77),
+        field_bytes(14, &field_varint(1, 1)),
+        field_bytes(15, &message(&[field_varint(1, 1), field_fixed32(2, 0.25f32.to_bits())])),
+        field_bytes(19, &message(&[text(1, "hello"), field_varint(2, 0)])),
+    ]);
+    let Message::ParticleManager(pm) =
+        Message::decode(base_user_messages::PARTICLE_MANAGER, &pm_bytes).unwrap()
+    else {
+        panic!("expected ParticleManager");
+    };
+    assert_eq!(
+        pm.update_particle_should_draw().unwrap().unwrap().should_draw,
+        Some(true)
+    );
+    assert_eq!(
+        pm.update_particle_set_frozen().unwrap().unwrap().transition_duration,
+        Some(0.25)
+    );
+    assert_eq!(pm.set_particle_text().unwrap().unwrap().text, Some("hello"));
 }

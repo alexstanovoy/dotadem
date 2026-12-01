@@ -24,6 +24,7 @@ Files (only the ones the crate reads field numbers and enum values from):
 | `dota_commonmessages.proto` | `dotaunitorder_t` |
 | `dota_modifiers.proto` | `CDOTAModifierBuffTableEntry` and `DOTA_MODIFIER_ENTRY_TYPE` |
 | `dota_shared_enums.proto` | `DOTA_COMBATLOG_TYPES` and `CMsgDOTACombatLogEntry` |
+| `te.proto` | `ETEProtobufIds`, `CMsgTEEffectDispatch`, and `CMsgEffectData` |
 
 The crate does not compile these files: its decoders are written by hand, and a test
 (`tests/definitions.rs`) parses this text to check every field number, field type and enum value

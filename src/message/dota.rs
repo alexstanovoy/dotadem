@@ -4,11 +4,14 @@ use crate::combat_log::CombatLogKind;
 use crate::kinds::dota_user_messages as kinds;
 pub use crate::kinds::{
     ability_ping_types::AbilityPingType, chat_events::ChatEventType,
-    overhead_alerts::OverheadAlert, ping_sources::PingSource, unit_orders::UnitOrder,
+    dota_unit_events::DotaUnitEventType, guild_challenge_types::GuildChallengeType,
+    overhead_alerts::OverheadAlert, ping_sources::PingSource,
+    projection_events::ProjectionEventType, response_fact_types::ResponseFactType,
+    unit_orders::UnitOrder,
 };
 
 use super::net::{Vector, Vector2D};
-use super::{Fixed32, Message, MessageError, Sint32};
+use super::{Fixed32, Message, MessageError, Sfixed32, Sint32};
 
 messages! { DOTA_COMMON_MESSAGES in "dota_commonmessages.proto";
     /// Coordinates and navigation directions of a ping waypoint path.
@@ -410,6 +413,302 @@ messages! { DOTA_USER_MESSAGES in "dota_usermessages.proto";
     ChatMessage<'a> = "CDOTAUserMsg_ChatMessage" {
         optional { source_player_id: i32 = 1, channel_type: u32 = 2, message_text: &'a str = 3 }
     }
+
+    /// A float interval inside `CDOTAUserMsg_UnitEvent.Speech`.
+    UnitEventInterval<'a> = "CDOTAUserMsg_UnitEvent.Interval" {
+        optional { start: f32 = 1, range: f32 = 2 }
+    }
+
+    /// Speech payload of `DOTA_UM_UnitEvent`.
+    UnitEventSpeech<'a> = "CDOTAUserMsg_UnitEvent.Speech" {
+        optional {
+            speech_concept: i32 = 1,
+            response: &'a str = 2,
+            recipient_type: i32 = 3,
+            muteable: bool = 5,
+            flags: u32 = 7,
+            response_type: i32 = 8,
+            speech_target_entity_index: i32 = 9,
+        }
+        message { predelay: UnitEventInterval = 6 }
+    }
+
+    /// Speech mute payload of `DOTA_UM_UnitEvent`.
+    UnitEventSpeechMute<'a> = "CDOTAUserMsg_UnitEvent.SpeechMute" {
+        optional { delay: f32 = 1 }
+    }
+
+    /// Add-gesture payload of `DOTA_UM_UnitEvent`.
+    UnitEventAddGesture<'a> = "CDOTAUserMsg_UnitEvent.AddGesture" {
+        optional {
+            activity: i32 = 1,
+            slot: i32 = 2,
+            fade_in: f32 = 3,
+            fade_out: f32 = 4,
+            playback_rate: f32 = 5,
+            sequence_variant: i32 = 6,
+        }
+    }
+
+    /// Remove-gesture payload of `DOTA_UM_UnitEvent`.
+    UnitEventRemoveGesture<'a> = "CDOTAUserMsg_UnitEvent.RemoveGesture" {
+        optional { activity: i32 = 1 }
+    }
+
+    /// Blood-impact payload of `DOTA_UM_UnitEvent`.
+    UnitEventBloodImpact<'a> = "CDOTAUserMsg_UnitEvent.BloodImpact" {
+        optional { scale: i32 = 1, x_normal: i32 = 2, y_normal: i32 = 3 }
+    }
+
+    /// Fade-gesture payload of `DOTA_UM_UnitEvent`.
+    UnitEventFadeGesture<'a> = "CDOTAUserMsg_UnitEvent.FadeGesture" {
+        optional { activity: i32 = 1 }
+    }
+
+    /// A single response-rule fact inside `CDOTAResponseQuerySerialized`.
+    ResponseQueryFact<'a> = "CDOTAResponseQuerySerialized.Fact" {
+        optional {
+            key: i32 = 1,
+            valtype: ResponseFactType = 2,
+            val_numeric: f32 = 3,
+            val_string: &'a str = 4,
+            val_stringtable_index: i32 = 5,
+            val_int_numeric: i32 as Sint32 = 6,
+        }
+    }
+
+    /// Serialized response query attached to client-side speech matching.
+    ResponseQuerySerialized<'a> = "CDOTAResponseQuerySerialized" {
+        messages { facts: ResponseQueryFact = 1 }
+    }
+
+    /// Client-side speech match payload of `DOTA_UM_UnitEvent`.
+    SpeechMatchOnClient<'a> = "CDOTASpeechMatchOnClient" {
+        optional {
+            speech_concept: i32 = 1,
+            recipient_type: i32 = 2,
+            randomseed: i32 as Sfixed32 = 4,
+        }
+        message { responsequery: ResponseQuerySerialized = 3 }
+    }
+
+    /// `DOTA_UM_UnitEvent`: unit speech, gesture, and blood-impact notifications.
+    UnitEvent<'a> = "CDOTAUserMsg_UnitEvent" {
+        optional {
+            msg_type: DotaUnitEventType = 1,
+            entity_index: i32 = 2,
+        }
+        message {
+            speech: UnitEventSpeech = 3,
+            speech_mute: UnitEventSpeechMute = 4,
+            add_gesture: UnitEventAddGesture = 5,
+            remove_gesture: UnitEventRemoveGesture = 6,
+            blood_impact: UnitEventBloodImpact = 7,
+            fade_gesture: UnitEventFadeGesture = 8,
+            speech_match_on_client: SpeechMatchOnClient = 9,
+        }
+    }
+
+    /// `DOTA_UM_MinimapEvent`: minimap event indicator.
+    MinimapEvent = "CDOTAUserMsg_MinimapEvent" {
+        optional {
+            event_type: i32 = 1,
+            entity_handle: u32 = 2,
+            x: i32 = 3,
+            y: i32 = 4,
+            duration: i32 = 5,
+            target_entity_handle: u32 = 6,
+        }
+    }
+
+    /// `DOTA_UM_GamerulesStateChanged`: transition of the Dota 2 game-rules state machine.
+    GamerulesStateChanged = "CDOTAUserMsg_GamerulesStateChanged" {
+        optional { state: u32 = 1 }
+    }
+
+    /// `DOTA_UM_SendRoshanPopup`: Roshan Aegis reclaim or spawn popup.
+    SendRoshanPopup = "CDOTAUserMsg_SendRoshanPopup" {
+        optional { reclaimed: bool = 1, gametime: i32 = 2 }
+    }
+
+    /// `DOTA_UM_AbilitySteal`: Rubick Spell Steal notification.
+    AbilitySteal = "CDOTAUserMsg_AbilitySteal" {
+        optional { player_id: i32 = 1, ability_id: i32 = 2, ability_level: u32 = 3 }
+    }
+
+    /// An item lost when a courier is killed.
+    CourierLostItem<'a> = "CDOTAUserMsg_CourierKilledAlert.LostItem" {
+        optional { item_ability_id: i32 = 1, quantity: u32 = 2 }
+    }
+
+    /// `DOTA_UM_CourierKilledAlert`: notification that a team's courier was killed.
+    CourierKilledAlert<'a> = "CDOTAUserMsg_CourierKilledAlert" {
+        optional {
+            team: u32 = 1,
+            gold_value: u32 = 2,
+            entity_handle: u32 = 3,
+            timestamp: i32 = 4,
+            killer_player_id: i32 = 6,
+            owning_player_id: i32 = 7,
+        }
+        messages { lost_items: CourierLostItem = 5 }
+    }
+
+    /// `DOTA_UM_ProjectionAbility`: stage/broadcast ability projection event.
+    ProjectionAbility<'a> = "CDOTAUserMsg_ProjectionAbility" {
+        optional {
+            ability_id: i32 = 1,
+            caster_ent_index: i32 = 2,
+            caster_team: i32 = 3,
+            channel_end: bool = 4,
+            track_caster_only: bool = 6,
+            end_time: f32 = 7,
+            victim_ent_index: i32 = 8,
+        }
+        message { origin: Vector = 5 }
+    }
+
+    /// `DOTA_UM_ProjectionEvent`: stage/broadcast match milestone event.
+    ProjectionEvent = "CDOTAUserMsg_ProjectionEvent" {
+        optional { event_id: ProjectionEventType = 1, team: u32 = 2 }
+    }
+
+    /// `DOTA_UM_SelectPenaltyGold`: draft pick-timeout gold penalty.
+    SelectPenaltyGold = "CDOTAUserMsg_SelectPenaltyGold" {
+        optional { player_id: i32 = 1, cost: i32 as Sint32 = 2 }
+    }
+
+    /// `DOTA_UM_TeamCaptainChanged`: Captain's Mode team captain assignment.
+    TeamCaptainChanged = "CDOTAUserMessage_TeamCaptainChanged" {
+        optional { team: u32 = 1, captain_player_id: i32 = 2 }
+    }
+
+    /// `DOTA_UM_HeroRelicProgress`: hero relic progress update.
+    HeroRelicProgress = "CDOTAUserMsg_HeroRelicProgress" {
+        optional {
+            hero_relic_type: u32 = 1,
+            value: u32 = 2,
+            ehandle: u32 = 3,
+            event_id: u32 = 4,
+            value_display: f32 = 5,
+        }
+    }
+
+    /// `DOTA_UM_DamageReport`: damage report broadcast.
+    DamageReport = "CDOTAUserMsg_DamageReport" {
+        optional {
+            player_id: i32 = 1,
+            target_hero_id: i32 = 2,
+            source_hero_id: i32 = 3,
+            damage_amount: i32 = 4,
+            broadcast: bool = 5,
+        }
+    }
+
+    /// `DOTA_UM_SalutePlayer`: in-game player tip/salute.
+    SalutePlayer<'a> = "CDOTAUserMsg_SalutePlayer" {
+        optional {
+            source_player_id: i32 = 1,
+            target_player_id: i32 = 2,
+            tip_amount: u32 = 3,
+            event_id: u32 = 4,
+            custom_tip_style: &'a str = 5,
+            num_recent_tips: u32 = 6,
+        }
+    }
+
+    /// `DOTA_UM_TipAlert`: text tip alert.
+    TipAlert<'a> = "CDOTAUserMsg_TipAlert" {
+        optional { player_id: i32 = 1, tip_text: &'a str = 2 }
+    }
+
+    /// `DOTA_UM_MarsArenaOfBloodAttack`: Mars Arena of Blood wall attack.
+    MarsArenaOfBloodAttack = "CDOTAUserMsg_MarsArenaOfBloodAttack" {
+        optional { source_ehandle: u32 = 1, target_ehandle: u32 = 2, warrior_index: i32 = 3 }
+    }
+
+    /// `DOTA_UM_HighFiveLeftHanging`: unanswered high-five notification.
+    HighFiveLeftHanging = "CDOTAUserMsg_HighFiveLeftHanging" {
+        optional { player_id: i32 = 1 }
+    }
+
+    /// `DOTA_UM_HighFiveCompleted`: completed high-five notification.
+    HighFiveCompleted = "CDOTAUserMsg_HighFiveCompleted" {
+        optional {
+            player_id_1: i32 = 1,
+            player_id_2: i32 = 2,
+            special_high_five: bool = 3,
+            special_entindex: i32 = 4,
+        }
+    }
+
+    /// `DOTA_UM_OutpostCaptured`: outpost capture event.
+    OutpostCaptured = "CDOTAUserMsg_OutpostCaptured" {
+        optional { outpost_entindex: i32 = 1, team_id: u32 = 2 }
+    }
+
+    /// `DOTA_UM_OutpostGrantedXP`: outpost periodic XP grant.
+    OutpostGrantedXp = "CDOTAUserMsg_OutpostGrantedXP" {
+        optional { team_id: u32 = 1, xp_amount: u32 = 2 }
+    }
+
+    /// Per-player guild challenge progress entry.
+    GuildChallengePlayerProgress<'a> = "CDOTAUserMsg_GuildChallenge_Progress.PlayerProgress" {
+        optional { player_id: i32 = 1, progress: u32 = 6 }
+    }
+
+    /// `DOTA_UM_GuildChallenge_Progress`: guild challenge progress update.
+    GuildChallengeProgress<'a> = "CDOTAUserMsg_GuildChallenge_Progress" {
+        optional {
+            guild_id: u32 = 2,
+            challenge_instance_id: u32 = 3,
+            challenge_parameter: u32 = 4,
+            challenge_type: GuildChallengeType = 5,
+            challenge_progress_at_start: u32 = 7,
+            complete: bool = 8,
+        }
+        messages { player_progress: GuildChallengePlayerProgress = 1 }
+    }
+
+    /// `DOTA_UM_MutedPlayers`: players muted for text or voice.
+    MutedPlayers<'a> = "CDOTAUserMsg_MutedPlayers" {
+        repeated {
+            text_muted_player_ids: i32 = 1,
+            voice_muted_player_ids: i32 = 2,
+        }
+    }
+
+    /// `DOTA_UM_KillEffect`: kill effect trigger.
+    KillEffect = "CDOTAUserMsg_KillEffect" {
+        optional { victim_ent_index: i32 = 1, killer_player_id: i32 = 2 }
+    }
+
+    /// `DOTA_UM_NevermoreRequiem`: Shadow Fiend Requiem of Souls release.
+    NevermoreRequiem<'a> = "CDOTAUserMsg_NevermoreRequiem" {
+        optional { entity_handle: u32 = 1, lines: i32 = 2, reverse: bool = 4 }
+        message { origin: Vector = 3 }
+    }
+
+    /// `DOTA_UM_GlobalLightColor`: global lighting color transition.
+    GlobalLightColor = "CDOTAUserMsg_GlobalLightColor" {
+        optional { color: u32 = 1, duration: f32 = 2 }
+    }
+
+    /// `DOTA_UM_GlobalLightDirection`: global lighting direction transition.
+    GlobalLightDirection<'a> = "CDOTAUserMsg_GlobalLightDirection" {
+        optional { duration: f32 = 2 }
+        message { direction: Vector = 1 }
+    }
+
+    /// `DOTA_UM_BotChat`: bot chat line.
+    BotChat<'a> = "CDOTAUserMsg_BotChat" {
+        optional {
+            player_id: i32 = 1,
+            message: &'a str = 3,
+            target: &'a str = 4,
+            team_only: bool = 5,
+        }
+    }
 }
 
 impl SpectatorUnitOrders<'_> {
@@ -511,6 +810,60 @@ pub(super) fn decode_message(kind: u32, payload: &[u8]) -> Result<Message<'_>, M
         kinds::RADAR_ALERT => Message::RadarAlert(RadarAlert::decode(payload)?),
         kinds::FOUND_NEUTRAL_ITEM => Message::FoundNeutralItem(FoundNeutralItem::decode(payload)?),
         kinds::CHAT_MESSAGE => Message::ChatMessage(ChatMessage::decode(payload)?),
+        kinds::COMBAT_LOG_DATA_HLTV | kinds::COMBAT_LOG_DATA => {
+            Message::CombatLogEntry(CombatLogEntry::decode(payload)?)
+        }
+        kinds::COMBAT_LOG_BULK_DATA => {
+            Message::CombatLogBulkData(CombatLogBulkData::decode(payload)?)
+        }
+        kinds::UNIT_EVENT => Message::UnitEvent(UnitEvent::decode(payload)?),
+        kinds::MINIMAP_EVENT => Message::MinimapEvent(MinimapEvent::decode(payload)?),
+        kinds::GAMERULES_STATE_CHANGED => {
+            Message::GamerulesStateChanged(GamerulesStateChanged::decode(payload)?)
+        }
+        kinds::SEND_ROSHAN_POPUP => Message::SendRoshanPopup(SendRoshanPopup::decode(payload)?),
+        kinds::ABILITY_STEAL => Message::AbilitySteal(AbilitySteal::decode(payload)?),
+        kinds::COURIER_KILLED_ALERT => {
+            Message::CourierKilledAlert(CourierKilledAlert::decode(payload)?)
+        }
+        kinds::PROJECTION_ABILITY => {
+            Message::ProjectionAbility(ProjectionAbility::decode(payload)?)
+        }
+        kinds::PROJECTION_EVENT => Message::ProjectionEvent(ProjectionEvent::decode(payload)?),
+        kinds::SELECT_PENALTY_GOLD => {
+            Message::SelectPenaltyGold(SelectPenaltyGold::decode(payload)?)
+        }
+        kinds::TEAM_CAPTAIN_CHANGED => {
+            Message::TeamCaptainChanged(TeamCaptainChanged::decode(payload)?)
+        }
+        kinds::HERO_RELIC_PROGRESS => {
+            Message::HeroRelicProgress(HeroRelicProgress::decode(payload)?)
+        }
+        kinds::DAMAGE_REPORT => Message::DamageReport(DamageReport::decode(payload)?),
+        kinds::SALUTE_PLAYER => Message::SalutePlayer(SalutePlayer::decode(payload)?),
+        kinds::TIP_ALERT => Message::TipAlert(TipAlert::decode(payload)?),
+        kinds::MARS_ARENA_OF_BLOOD_ATTACK => {
+            Message::MarsArenaOfBloodAttack(MarsArenaOfBloodAttack::decode(payload)?)
+        }
+        kinds::HIGH_FIVE_LEFT_HANGING => {
+            Message::HighFiveLeftHanging(HighFiveLeftHanging::decode(payload)?)
+        }
+        kinds::HIGH_FIVE_COMPLETED => {
+            Message::HighFiveCompleted(HighFiveCompleted::decode(payload)?)
+        }
+        kinds::OUTPOST_CAPTURED => Message::OutpostCaptured(OutpostCaptured::decode(payload)?),
+        kinds::OUTPOST_GRANTED_XP => Message::OutpostGrantedXp(OutpostGrantedXp::decode(payload)?),
+        kinds::GUILD_CHALLENGE_PROGRESS => {
+            Message::GuildChallengeProgress(GuildChallengeProgress::decode(payload)?)
+        }
+        kinds::MUTED_PLAYERS => Message::MutedPlayers(MutedPlayers::decode(payload)?),
+        kinds::KILL_EFFECT => Message::KillEffect(KillEffect::decode(payload)?),
+        kinds::NEVERMORE_REQUIEM => Message::NevermoreRequiem(NevermoreRequiem::decode(payload)?),
+        kinds::GLOBAL_LIGHT_COLOR => Message::GlobalLightColor(GlobalLightColor::decode(payload)?),
+        kinds::GLOBAL_LIGHT_DIRECTION => {
+            Message::GlobalLightDirection(GlobalLightDirection::decode(payload)?)
+        }
+        kinds::BOT_CHAT => Message::BotChat(BotChat::decode(payload)?),
         other => Message::Other(other),
     })
 }

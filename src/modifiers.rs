@@ -51,6 +51,10 @@ messages! { DOTA_MODIFIERS in "dota_modifiers.proto";
             has_shard: bool = 42,
             effectiveness: f32 = 45,
         }
+        repeated {
+            custom_int_values: i32 = 43,
+            custom_float_values: f32 = 44,
+        }
         message { v_start: Vector = 16, v_end: Vector = 17 }
     }
 }

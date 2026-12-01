@@ -20,9 +20,12 @@ messages! { USER_MESSAGES in "usermessages.proto";
             update_particle_fallback: UpdateParticleFallback = 10,
             update_particle_offset: UpdateParticleOffset = 11,
             update_particle_ent: UpdateParticleEnt = 12,
+            update_particle_should_draw: UpdateParticleShouldDraw = 14,
+            update_particle_set_frozen: UpdateParticleSetFrozen = 15,
             change_control_point_attachment: ChangeControlPointAttachment = 16,
             update_entity_position: UpdateEntityPosition = 17,
             set_particle_fow_properties: SetParticleFowProperties = 18,
+            set_particle_text: SetParticleText = 19,
             set_particle_should_check_fow: SetParticleShouldCheckFow = 20,
             set_control_point_model: SetControlPointModel = 21,
             set_control_point_snapshot: SetControlPointSnapshot = 22,
@@ -191,6 +194,27 @@ messages! { USER_MESSAGES in "usermessages.proto";
         message {
             position: Vector = 2,
             orientation: Quaternion = 3,
+        }
+    }
+
+    /// `CUserMsg_ParticleManager.UpdateParticleShouldDraw`.
+    UpdateParticleShouldDraw<'a> = "CUserMsg_ParticleManager.UpdateParticleShouldDraw" {
+        optional { should_draw: bool = 1 }
+    }
+
+    /// `CUserMsg_ParticleManager.UpdateParticleSetFrozen`.
+    UpdateParticleSetFrozen<'a> = "CUserMsg_ParticleManager.UpdateParticleSetFrozen" {
+        optional {
+            set_frozen: bool = 1,
+            transition_duration: f32 = 2,
+        }
+    }
+
+    /// `CUserMsg_ParticleManager.SetParticleText`.
+    SetParticleText<'a> = "CUserMsg_ParticleManager.SetParticleText" {
+        optional {
+            text: &'a str = 1,
+            localize: bool = 2,
         }
     }
 

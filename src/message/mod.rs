@@ -176,6 +176,26 @@ macro_rules! fixed_value {
 fixed_value!(Fixed32, u32, FIXED32, Fixed32, "fixed32");
 fixed_value!(Fixed64, u64, FIXED64, Fixed64, "fixed64");
 
+pub(crate) struct Sfixed32(i32);
+
+impl From<Sfixed32> for i32 {
+    fn from(value: Sfixed32) -> Self {
+        value.0
+    }
+}
+
+impl FieldValue<'_> for Sfixed32 {
+    const PROTO_TYPE: &'static str = "sfixed32";
+    const WIRE_TYPE: u8 = protobuf::FIXED32;
+
+    fn from_value(field: u32, value: Value<'_>) -> Result<Self, Fault> {
+        match value {
+            Value::Fixed32(bits) => Ok(Self(bits as i32)),
+            other => Err(wrong_wire_type(field, other, Self::WIRE_TYPE)),
+        }
+    }
+}
+
 pub(crate) struct Sint32(i32);
 
 impl From<Sint32> for i32 {
@@ -397,6 +417,8 @@ impl<'a, T: Decode<'a>> Iterator for Submessages<'a, T> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum DemoMessage<'a> {
+    /// `DEM_Stop`.
+    Stop(demo::Stop<'a>),
     /// `DEM_FileHeader`.
     FileHeader(demo::FileHeader<'a>),
     /// `DEM_FileInfo`.
@@ -415,6 +437,8 @@ pub enum DemoMessage<'a> {
     FullPacket(demo::FullPacket<'a>),
     /// `DEM_SpawnGroups`.
     SpawnGroups(demo::SpawnGroups<'a>),
+    /// `DEM_Recovery`.
+    Recovery(demo::Recovery<'a>),
     /// A kind this crate has no decoder for.
     Other(FrameKind),
 }
@@ -440,6 +464,7 @@ impl<'a> DemoMessage<'a> {
         limits: Limits,
     ) -> Result<Self, MessageError> {
         Ok(match kind {
+            FrameKind::Stop => Self::Stop(demo::Stop::decode(payload)?),
             FrameKind::FileHeader => Self::FileHeader(demo::FileHeader::decode(payload)?),
             FrameKind::FileInfo => Self::FileInfo(demo::FileInfo::decode(payload)?),
             FrameKind::SyncTick => Self::SyncTick(demo::SyncTick::decode(payload)?),
@@ -455,6 +480,7 @@ impl<'a> DemoMessage<'a> {
                 Self::FullPacket(demo::FullPacket::decode(payload)?.with_limits(limits))
             }
             FrameKind::SpawnGroups => Self::SpawnGroups(demo::SpawnGroups::decode(payload)?),
+            FrameKind::Recovery => Self::Recovery(demo::Recovery::decode(payload)?),
             other => Self::Other(other),
         })
     }
@@ -478,24 +504,58 @@ impl<'a> Frame<'a> {
 pub enum Message<'a> {
     /// `net_Tick`.
     Tick(net::Tick<'a>),
+    /// `net_SetConVar`.
+    SetConVar(net::SetConVar<'a>),
+    /// `net_SignonState`.
+    SignonState(net::SignonStateMessage<'a>),
+    /// `net_SpawnGroup_Load`.
+    SpawnGroupLoad(net::SpawnGroupLoad<'a>),
+    /// `net_SpawnGroup_ManifestUpdate`.
+    SpawnGroupManifestUpdate(net::SpawnGroupManifestUpdate<'a>),
+    /// `net_SpawnGroup_SetCreationTick`.
+    SpawnGroupSetCreationTick(net::SpawnGroupSetCreationTick),
+    /// `net_SpawnGroup_Unload`.
+    SpawnGroupUnload(net::SpawnGroupUnload),
+    /// `net_SpawnGroup_LoadCompleted`.
+    SpawnGroupLoadCompleted(net::SpawnGroupLoadCompleted),
     /// `svc_ServerInfo`.
     ServerInfo(net::ServerInfo<'a>),
     /// `svc_ClassInfo`.
     ClassInfo(net::ClassInfo<'a>),
+    /// `svc_SetPause`.
+    SetPause(net::SetPause),
     /// `svc_CreateStringTable`.
     CreateStringTable(net::CreateStringTable<'a>),
     /// `svc_UpdateStringTable`.
     UpdateStringTable(net::UpdateStringTable<'a>),
+    /// `svc_VoiceInit`.
+    VoiceInit(net::VoiceInit<'a>),
+    /// `svc_VoiceData`.
+    VoiceData(net::VoiceData<'a>),
     /// `svc_ClearAllStringTables`.
     ClearAllStringTables(net::ClearAllStringTables<'a>),
     /// `svc_PacketEntities`.
     PacketEntities(net::PacketEntities<'a>),
+    /// `svc_HLTVStatus`.
+    HltvStatus(net::HltvStatus<'a>),
     /// `GE_Source1LegacyGameEventList`.
     GameEventList(net::GameEventList<'a>),
     /// `GE_Source1LegacyGameEvent`.
     GameEvent(net::GameEvent<'a>),
     /// `svc_UserMessage`.
     UserMessage(net::UserMessage<'a>),
+    /// `UM_SayText2`.
+    SayText2(net::SayText2<'a>),
+    /// `UM_VoiceMask`.
+    VoiceMask(net::VoiceMask<'a>),
+    /// `UM_SendAudio`.
+    SendAudio(net::SendAudio<'a>),
+    /// `TE_EffectDispatch`.
+    EffectDispatch(net::EffectDispatch<'a>),
+    /// A single combat log entry (`DOTA_UM_CombatLogDataHLTV` or `DOTA_UM_CombatLogData`).
+    CombatLogEntry(dota::CombatLogEntry<'a>),
+    /// A batch of combat log entries (`DOTA_UM_CombatLogBulkData`).
+    CombatLogBulkData(dota::CombatLogBulkData<'a>),
     /// A spectator unit order.
     SpectatorUnitOrders(dota::SpectatorUnitOrders<'a>),
     /// An overhead alert.
@@ -550,6 +610,58 @@ pub enum Message<'a> {
     FoundNeutralItem(dota::FoundNeutralItem),
     /// A text message sent to a chat channel.
     ChatMessage(dota::ChatMessage<'a>),
+    /// A unit gesture, speech, or blood-impact event (`DOTA_UM_UnitEvent`).
+    UnitEvent(dota::UnitEvent<'a>),
+    /// A minimap event (`DOTA_UM_MinimapEvent`).
+    MinimapEvent(dota::MinimapEvent),
+    /// A game-rules state transition (`DOTA_UM_GamerulesStateChanged`).
+    GamerulesStateChanged(dota::GamerulesStateChanged),
+    /// A Roshan popup notification (`DOTA_UM_SendRoshanPopup`).
+    SendRoshanPopup(dota::SendRoshanPopup),
+    /// An ability steal event (`DOTA_UM_AbilitySteal`).
+    AbilitySteal(dota::AbilitySteal),
+    /// A courier kill alert (`DOTA_UM_CourierKilledAlert`).
+    CourierKilledAlert(dota::CourierKilledAlert<'a>),
+    /// A broadcast projection ability event (`DOTA_UM_ProjectionAbility`).
+    ProjectionAbility(dota::ProjectionAbility<'a>),
+    /// A broadcast projection event (`DOTA_UM_ProjectionEvent`).
+    ProjectionEvent(dota::ProjectionEvent),
+    /// Draft penalty gold deduction (`DOTA_UM_SelectPenaltyGold`).
+    SelectPenaltyGold(dota::SelectPenaltyGold),
+    /// Captain change in Captain's Mode (`DOTA_UM_TeamCaptainChanged`).
+    TeamCaptainChanged(dota::TeamCaptainChanged),
+    /// Hero relic progress update (`DOTA_UM_HeroRelicProgress`).
+    HeroRelicProgress(dota::HeroRelicProgress),
+    /// Damage report (`DOTA_UM_DamageReport`).
+    DamageReport(dota::DamageReport),
+    /// Player tip/salute (`DOTA_UM_SalutePlayer`).
+    SalutePlayer(dota::SalutePlayer<'a>),
+    /// Tip alert (`DOTA_UM_TipAlert`).
+    TipAlert(dota::TipAlert<'a>),
+    /// Mars Arena of Blood spear attack (`DOTA_UM_MarsArenaOfBloodAttack`).
+    MarsArenaOfBloodAttack(dota::MarsArenaOfBloodAttack),
+    /// High-five left hanging (`DOTA_UM_HighFiveLeftHanging`).
+    HighFiveLeftHanging(dota::HighFiveLeftHanging),
+    /// High-five completed (`DOTA_UM_HighFiveCompleted`).
+    HighFiveCompleted(dota::HighFiveCompleted),
+    /// Outpost captured (`DOTA_UM_OutpostCaptured`).
+    OutpostCaptured(dota::OutpostCaptured),
+    /// Outpost XP granted (`DOTA_UM_OutpostGrantedXP`).
+    OutpostGrantedXp(dota::OutpostGrantedXp),
+    /// Guild challenge progress (`DOTA_UM_GuildChallenge_Progress`).
+    GuildChallengeProgress(dota::GuildChallengeProgress<'a>),
+    /// Muted players list (`DOTA_UM_MutedPlayers`).
+    MutedPlayers(dota::MutedPlayers<'a>),
+    /// Kill effect (`DOTA_UM_KillEffect`).
+    KillEffect(dota::KillEffect),
+    /// Shadow Fiend Requiem of Souls (`DOTA_UM_NevermoreRequiem`).
+    NevermoreRequiem(dota::NevermoreRequiem<'a>),
+    /// Global lighting color override (`DOTA_UM_GlobalLightColor`).
+    GlobalLightColor(dota::GlobalLightColor),
+    /// Global lighting direction override (`DOTA_UM_GlobalLightDirection`).
+    GlobalLightDirection(dota::GlobalLightDirection<'a>),
+    /// Bot chat line (`DOTA_UM_BotChat`).
+    BotChat(dota::BotChat<'a>),
     /// A particle system change.
     ParticleManager(particles::ParticleManager<'a>),
     /// A server sound event started.
@@ -575,20 +687,43 @@ impl<'a> Message<'a> {
     pub fn decode(kind: u32, payload: &'a [u8]) -> Result<Self, MessageError> {
         Ok(match kind {
             kinds::net_messages::TICK => Self::Tick(net::Tick::decode(payload)?),
+            kinds::net_messages::SET_CON_VAR => Self::SetConVar(net::SetConVar::decode(payload)?),
+            kinds::net_messages::SIGNON_STATE => {
+                Self::SignonState(net::SignonStateMessage::decode(payload)?)
+            }
+            kinds::net_messages::SPAWN_GROUP_LOAD => {
+                Self::SpawnGroupLoad(net::SpawnGroupLoad::decode(payload)?)
+            }
+            kinds::net_messages::SPAWN_GROUP_MANIFEST_UPDATE => {
+                Self::SpawnGroupManifestUpdate(net::SpawnGroupManifestUpdate::decode(payload)?)
+            }
+            kinds::net_messages::SPAWN_GROUP_SET_CREATION_TICK => {
+                Self::SpawnGroupSetCreationTick(net::SpawnGroupSetCreationTick::decode(payload)?)
+            }
+            kinds::net_messages::SPAWN_GROUP_UNLOAD => {
+                Self::SpawnGroupUnload(net::SpawnGroupUnload::decode(payload)?)
+            }
+            kinds::net_messages::SPAWN_GROUP_LOAD_COMPLETED => {
+                Self::SpawnGroupLoadCompleted(net::SpawnGroupLoadCompleted::decode(payload)?)
+            }
             kinds::svc_messages::SERVER_INFO => Self::ServerInfo(net::ServerInfo::decode(payload)?),
             kinds::svc_messages::CLASS_INFO => Self::ClassInfo(net::ClassInfo::decode(payload)?),
+            kinds::svc_messages::SET_PAUSE => Self::SetPause(net::SetPause::decode(payload)?),
             kinds::svc_messages::CREATE_STRING_TABLE => {
                 Self::CreateStringTable(net::CreateStringTable::decode(payload)?)
             }
             kinds::svc_messages::UPDATE_STRING_TABLE => {
                 Self::UpdateStringTable(net::UpdateStringTable::decode(payload)?)
             }
+            kinds::svc_messages::VOICE_INIT => Self::VoiceInit(net::VoiceInit::decode(payload)?),
+            kinds::svc_messages::VOICE_DATA => Self::VoiceData(net::VoiceData::decode(payload)?),
             kinds::svc_messages::CLEAR_ALL_STRING_TABLES => {
                 Self::ClearAllStringTables(net::ClearAllStringTables::decode(payload)?)
             }
             kinds::svc_messages::PACKET_ENTITIES => {
                 Self::PacketEntities(net::PacketEntities::decode(payload)?)
             }
+            kinds::svc_messages::HLTV_STATUS => Self::HltvStatus(net::HltvStatus::decode(payload)?),
             kinds::base_game_events::SOURCE1_LEGACY_GAME_EVENT_LIST => {
                 Self::GameEventList(net::GameEventList::decode(payload)?)
             }
@@ -598,8 +733,18 @@ impl<'a> Message<'a> {
             kinds::svc_messages::USER_MESSAGE => {
                 Self::UserMessage(net::UserMessage::decode(payload)?)
             }
+            kinds::base_user_messages::SAY_TEXT2 => Self::SayText2(net::SayText2::decode(payload)?),
+            kinds::base_user_messages::VOICE_MASK => {
+                Self::VoiceMask(net::VoiceMask::decode(payload)?)
+            }
+            kinds::base_user_messages::SEND_AUDIO => {
+                Self::SendAudio(net::SendAudio::decode(payload)?)
+            }
             kinds::base_user_messages::PARTICLE_MANAGER => {
                 Self::ParticleManager(particles::ParticleManager::decode(payload)?)
+            }
+            kinds::te_messages::EFFECT_DISPATCH => {
+                Self::EffectDispatch(net::EffectDispatch::decode(payload)?)
             }
             kinds::base_game_events::SOS_START_SOUND_EVENT => {
                 Self::SoundEventStart(sound::SoundEventStart::decode(payload)?)

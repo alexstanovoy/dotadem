@@ -135,6 +135,9 @@ enumerations! {
         REMOTE_SERVER_COMMAND = "UM_RemoteServerCommand" = 169,
         REMOTE_SERVER_RESPONSE = "UM_RemoteServerResponse" = 170,
         MAX_BASE = "UM_MAX_BASE" = 200,
+    } extra {
+        /// `UM_EntitySpawnGroupChanged` (added in Dota 2 build 6997).
+        ENTITY_SPAWN_GROUP_CHANGED = 171,
     }
     /// The entity messages every Source 2 game has.
     mod base_entity_messages = "EBaseEntityMessages" in "usermessages.proto": u32 {
@@ -161,6 +164,9 @@ enumerations! {
         SOS_STOP_SOUND_EVENT_HASH = "GE_SosStopSoundEventHash" = 212,
         CLOTH_STIFFEN_ANIM_EVENT = "GE_ClothStiffenAnimEvent" = 213,
         CLOTH_EFFECT_ANIM_EVENT = "GE_ClothEffectAnimEvent" = 214,
+    } extra {
+        /// `GE_MoveWorldDecalsEvent` (added in Dota 2 build 6997).
+        MOVE_WORLD_DECALS_EVENT = 215,
     }
     /// The user messages of Dota 2.
     mod dota_user_messages = "EDotaUserMessages" in "dota_usermessages.proto": u32 {
@@ -610,6 +616,9 @@ enumerations! {
         STONE_OF_RECALL_USED = "CHAT_MESSAGE_STONE_OF_RECALL_USED" = 124,
         DEITY_BLESSING = "CHAT_MESSAGE_DEITY_BLESSING" = 125,
         SMOKE_ACTIVATED = "CHAT_MESSAGE_SMOKE_ACTIVATED" = 126,
+    } extra {
+        /// `CHAT_MESSAGE_HORN_OF_BATTLE_USED` (observed in patch 7.42a / build 6997 recordings).
+        HORN_OF_BATTLE_USED = 128,
     }
     /// Particle manager event types.
     mod particle_messages as ParticleMessageType = "PARTICLE_MESSAGE" in "usermessages.proto": i32 {
@@ -655,6 +664,9 @@ enumerations! {
         REMOVE_FAN = "GAME_PARTICLE_MANAGER_EVENT_REMOVE_FAN" = 39,
         CREATE_SMOKE_GRID = "GAME_PARTICLE_MANAGER_EVENT_CREATE_SMOKE_GRID" = 40,
         SET_OVERRIDE_TEXTURE = "GAME_PARTICLE_MANAGER_EVENT_SET_OVERRIDE_TEXTURE" = 41,
+    } extra {
+        /// `GAME_PARTICLE_MANAGER_EVENT_SET_CONTROL_POINT_CLIENT_SNAPSHOT` (build 6997).
+        SET_CONTROL_POINT_CLIENT_SNAPSHOT = 42,
     }
     /// Active modifier entry types.
     mod modifier_entries as ModifierEntryType = "DOTA_MODIFIER_ENTRY_TYPE" in "dota_modifiers.proto": i32 {
@@ -731,5 +743,153 @@ enumerations! {
         STRING = "STRING" = 2,
         STRINGTABLE_INDEX = "STRINGTABLE_INDEX" = 3,
         INT_NUMERIC = "INT_NUMERIC" = 4,
+    }
+    /// Split-screen actions (`ESplitScreenMessageType`).
+    mod split_screen_types as SplitScreenMessageType = "ESplitScreenMessageType" in "netmessages.proto": i32 {
+        ADD_USER = "MSG_SPLITSCREEN_ADDUSER" = 0,
+        REMOVE_USER = "MSG_SPLITSCREEN_REMOVEUSER" = 1,
+    }
+    /// Resource prefetch types (`PrefetchType`).
+    mod prefetch_types as PrefetchResourceType = "PrefetchType" in "netmessages.proto": i32 {
+        SOUND = "PFT_SOUND" = 0,
+    }
+    /// Credits roll types (`eRollType`).
+    mod roll_types as RollType = "eRollType" in "usermessages.proto": i32 {
+        NONE = "ROLL_NONE" = -1,
+        STATS = "ROLL_STATS" = 0,
+        CREDITS = "ROLL_CREDITS" = 1,
+        LATE_JOIN_LOGO = "ROLL_LATE_JOIN_LOGO" = 2,
+        OUTTRO = "ROLL_OUTTRO" = 3,
+    }
+    /// Remote server commands (`CUserMessage_RemoteServerCommand.ECommand`).
+    mod remote_server_commands as RemoteServerCommandKind = "CUserMessage_RemoteServerCommand.ECommand" in "usermessages.proto": i32 {
+        CHANGE_CON_VAR = "ECommandChangeConVar" = 1,
+        RUN_COMMAND = "ECommandRunCommand" = 2,
+    }
+    /// Remote server command results (`CUserMessageRemoteServerResponse.ECommandResult`).
+    mod remote_server_results as RemoteServerCommandResult = "CUserMessageRemoteServerResponse.ECommandResult" in "usermessages.proto": i32 {
+        SUCCESS = "EResultSuccess" = 1,
+        SERVER_DOESNT_ALLOW = "EResultServerDoesntAllow" = 2,
+        CLIENT_NOT_AUTHENTICATED = "EResultClientNotAuthenticated" = 3,
+        CLIENT_NOT_ALLOWED = "EResultClientNotAllowed" = 4,
+        COMMAND_NOT_ALLOWED = "EResultCommandNotAllowed" = 5,
+    }
+    /// Dota 2 Game Coordinator teams (`DOTA_GC_TEAM`).
+    mod gc_teams as GcTeam = "DOTA_GC_TEAM" in "dota_shared_enums.proto": i32 {
+        GOOD_GUYS = "DOTA_GC_TEAM_GOOD_GUYS" = 0,
+        BAD_GUYS = "DOTA_GC_TEAM_BAD_GUYS" = 1,
+        BROADCASTER = "DOTA_GC_TEAM_BROADCASTER" = 2,
+        SPECTATOR = "DOTA_GC_TEAM_SPECTATOR" = 3,
+        PLAYER_POOL = "DOTA_GC_TEAM_PLAYER_POOL" = 4,
+        NOTEAM = "DOTA_GC_TEAM_NOTEAM" = 5,
+        CUSTOM_1 = "DOTA_GC_TEAM_CUSTOM_1" = 6,
+        CUSTOM_2 = "DOTA_GC_TEAM_CUSTOM_2" = 7,
+        CUSTOM_3 = "DOTA_GC_TEAM_CUSTOM_3" = 8,
+        CUSTOM_4 = "DOTA_GC_TEAM_CUSTOM_4" = 9,
+        CUSTOM_5 = "DOTA_GC_TEAM_CUSTOM_5" = 10,
+        CUSTOM_6 = "DOTA_GC_TEAM_CUSTOM_6" = 11,
+        CUSTOM_7 = "DOTA_GC_TEAM_CUSTOM_7" = 12,
+        CUSTOM_8 = "DOTA_GC_TEAM_CUSTOM_8" = 13,
+        NEUTRALS = "DOTA_GC_TEAM_NEUTRALS" = 14,
+    }
+    /// Dota 2 map timer alert types (`ETimerAlertType`).
+    mod timer_alert_types as TimerAlertType = "ETimerAlertType" in "dota_shared_enums.proto": i32 {
+        POWER_RUNE = "k_TimerAlertType_PowerRune" = 1,
+        BOUNTY_RUNE = "k_TimerAlertType_BountyRune" = 2,
+        WISDOM_SHRINE = "k_TimerAlertType_WisdomShrine" = 3,
+        JUNGLE_CAMPS = "k_TimerAlertType_JungleCamps" = 4,
+        LOTUS_POOL = "k_TimerAlertType_LotusPool" = 5,
+    }
+    /// Dota 2 map position categories (`DOTA_POSITION_CATEGORY`).
+    mod position_categories as PositionCategory = "DOTA_POSITION_CATEGORY" in "dota_usermessages.proto": i32 {
+        NONE = "DOTA_POSITION_NONE" = 0,
+        BOTTOM_LANE = "DOTA_POSITION_BOTTOM_LANE" = 1,
+        MID_LANE = "DOTA_POSITION_MID_LANE" = 2,
+        TOP_LANE = "DOTA_POSITION_TOP_LANE" = 3,
+        RADIANT_JUNGLE = "DOTA_POSITION_RADIANT_JUNGLE" = 4,
+        DIRE_JUNGLE = "DOTA_POSITION_DIRE_JUNGLE" = 5,
+        RADIANT_ANCIENTS = "DOTA_POSITION_RADIANT_ANCIENTS" = 6,
+        DIRE_ANCIENTS = "DOTA_POSITION_DIRE_ANCIENTS" = 7,
+        RADIANT_SECRET_SHOP = "DOTA_POSITION_RADIANT_SECRET_SHOP" = 8,
+        DIRE_SECRET_SHOP = "DOTA_POSITION_DIRE_SECRET_SHOP" = 9,
+        RIVER = "DOTA_POSITION_RIVER" = 10,
+        ROSHAN_PIT = "DOTA_POSITION_ROSHAN_PIT" = 11,
+        RADIANT_BASE = "DOTA_POSITION_RADIANT_BASE" = 12,
+        DIRE_BASE = "DOTA_POSITION_DIRE_BASE" = 13,
+        FOUNTAIN = "DOTA_POSITION_FOUNTAIN" = 14,
+        OTHER = "DOTA_POSITION_OTHER" = 15,
+    }
+    /// Dota 2 Roshan spectator phases (`DOTA_ROSHAN_PHASE`).
+    mod roshan_phases as RoshanPhase = "DOTA_ROSHAN_PHASE" in "dota_usermessages.proto": i32 {
+        ALIVE = "k_SRSP_ROSHAN_ALIVE" = 0,
+        BASE_TIMER = "k_SRSP_ROSHAN_BASE_TIMER" = 1,
+        VISIBLE_TIMER = "k_SRSP_ROSHAN_VISIBLE_TIMER" = 2,
+    }
+    /// Dota 2 stat popup styles (`EDOTAStatPopupTypes`).
+    mod stat_popup_types as StatPopupType = "EDOTAStatPopupTypes" in "dota_commonmessages.proto": i32 {
+        TEXTLINE = "k_EDOTA_SPT_Textline" = 0,
+        BASIC = "k_EDOTA_SPT_Basic" = 1,
+        POLL = "k_EDOTA_SPT_Poll" = 2,
+        GRID = "k_EDOTA_SPT_Grid" = 3,
+        DUAL_IMAGE = "k_EDOTA_SPT_DualImage" = 4,
+        MOVIE = "k_EDOTA_SPT_Movie" = 5,
+    }
+    /// Versus screen player behaviors (`EDOTAVersusScenePlayerBehavior`).
+    mod versus_scene_behaviors as VersusScenePlayerBehavior = "EDOTAVersusScenePlayerBehavior" in "dota_commonmessages.proto": i32 {
+        PLAY_ACTIVITY = "VS_PLAYER_BEHAVIOR_PLAY_ACTIVITY" = 1,
+        CHAT_WHEEL = "VS_PLAYER_BEHAVIOR_CHAT_WHEEL" = 2,
+        PLAYBACK_RATE = "VS_PLAYER_BEHAVIOR_PLAYBACK_RATE" = 3,
+    }
+    /// Dota 2 hero stat categories (`EHeroStatType`).
+    mod hero_stat_types as HeroStatType = "EHeroStatType" in "dota_usermessages.proto": i32 {
+        NONE = "k_EHeroStatType_None" = 0,
+        AXE_TOTAL_DAMAGE = "k_EHeroStatType_AxeTotalDamage" = 2000,
+        BATTLE_HUNGER_DAMAGE = "k_EHeroStatType_BattleHungerDamage" = 2001,
+        COUNTER_HELIX_DAMAGE = "k_EHeroStatType_CounterHelixDamage" = 2002,
+        CULLING_BLADE_DAMAGE = "k_EHeroStatType_CullingBladeDamage" = 2003,
+        BERSERKERS_CALL_CAST_COUNT = "k_EHeroStatType_BerserkersCallCastCount" = 2004,
+        BERSERKERS_CALL_HEROES_HIT_AVERAGE = "k_EHeroStatType_BerserkersCallHeroesHitAverage" = 2005,
+        BERSERKERS_CALL_OTHER_UNITS_HIT = "k_EHeroStatType_BerserkersCallOtherUnitsHit" = 2006,
+        BERSERKERS_CALL_HERO_ATTACKS_TAKEN = "k_EHeroStatType_BerserkersCallHeroAttacksTaken" = 2007,
+        BERSERKERS_CALL_OTHER_ATTACKS_TAKEN = "k_EHeroStatType_BerserkersCallOtherAttacksTaken" = 2008,
+        BATTLE_HUNGER_CAST_COUNT = "k_EHeroStatType_BattleHungerCastCount" = 2009,
+        BATTLE_HUNGER_POTENTIAL_DURATION = "k_EHeroStatType_BattleHungerPotentialDuration" = 2010,
+        BATTLE_HUNGER_AVERAGE_DURATION = "k_EHeroStatType_BattleHungerAverageDuration" = 2011,
+        COUNTER_HELIX_PROC_COUNT = "k_EHeroStatType_CounterHelixProcCount" = 2012,
+        COUNTER_HELIX_HERO_PROC_COUNT = "k_EHeroStatType_CounterHelixHeroProcCount" = 2013,
+        COUNTER_HELIX_HEROES_HIT_AVERAGE = "k_EHeroStatType_CounterHelixHeroesHitAverage" = 2014,
+        COUNTER_HELIX_OTHER_UNITS_HIT_COUNT = "k_EHeroStatType_CounterHelixOtherUnitsHitCount" = 2015,
+        CULLING_BLADE_CAST_COUNT = "k_EHeroStatType_CullingBladeCastCount" = 2016,
+        CULLING_BLADE_KILL_COUNT = "k_EHeroStatType_CullingBladeKillCount" = 2017,
+        CULLING_BLADE_AVERAGE_HEALTH_CULLED = "k_EHeroStatType_CullingBladeAverageHealthCulled" = 2018,
+        CULLING_BLADE_AVERAGE_DAMAGE_AVAILABLE = "k_EHeroStatType_CullingBladeAverageDamageAvailable" = 2019,
+        CULLING_BLADE_HERO_BUFF_AVERAGE = "k_EHeroStatType_CullingBladeHeroBuffAverage" = 2020,
+    }
+    /// Item-give status (`CDOTAUserMsg_GiveItem.EGiveStatus`).
+    mod give_item_statuses as GiveItemStatus = "CDOTAUserMsg_GiveItem.EGiveStatus" in "dota_usermessages.proto": i32 {
+        START = "Start" = 0,
+        END = "End" = 1,
+    }
+    /// Madstone alert types (`CDOTAUserMsg_MadstoneAlert.EMadstoneAlertType`).
+    mod madstone_alert_types as MadstoneAlertType = "CDOTAUserMsg_MadstoneAlert.EMadstoneAlertType" in "dota_usermessages.proto": i32 {
+        CRAFT_AVAILABLE = "CraftAvailable" = 0,
+        NEED_MADSTONE = "NeedMadstone" = 1,
+        WAITING_FOR_NEXT_TIER = "WaitingForNextTier" = 2,
+    }
+    /// Monster Hunter hunt alert types (`CDOTAUserMsg_MonsterHunter_HuntAlert.EHuntAlertType`).
+    mod hunt_alert_types as HuntAlertType = "CDOTAUserMsg_MonsterHunter_HuntAlert.EHuntAlertType" in "dota_usermessages.proto": i32 {
+        MAIN_OBJECTIVE = "MainObjective" = 0,
+        MAIN_OBJECTIVE_ALL = "MainObjectiveAll" = 1,
+        HUNTED_BY = "HuntedBy" = 2,
+        HUNTED_BY_ALL = "HuntedByAll" = 3,
+        HUNTER_DUEL = "HunterDuel" = 4,
+        HUNTER_DUEL_ALL = "HunterDuelAll" = 5,
+        HUNT_SELECTION = "HuntSelection" = 6,
+    }
+    /// Monster Hunter hunt status types (`CDOTAUserMsg_MonsterHunter_HuntAlert.EHuntStatusType`).
+    mod hunt_status_types as HuntStatusType = "CDOTAUserMsg_MonsterHunter_HuntAlert.EHuntStatusType" in "dota_usermessages.proto": i32 {
+        PENDING = "Pending" = 0,
+        SUCCESS = "Success" = 1,
+        FAILED = "Failed" = 2,
     }
 }

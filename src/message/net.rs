@@ -1,6 +1,12 @@
 //! The net messages of packets.
 
-pub use crate::kinds::{signon_states::SignonState, voice_data_formats::VoiceDataFormat};
+pub use crate::kinds::{
+    prefetch_types::PrefetchResourceType, signon_states::SignonState,
+    split_screen_types::SplitScreenMessageType, voice_data_formats::VoiceDataFormat,
+};
+
+pub use super::te::{EffectData, EffectDispatch};
+pub use super::user::{SayText2, SendAudio, VoiceMask};
 
 use super::{Fixed32, Fixed64, Sint32};
 
@@ -39,6 +45,71 @@ messages! { NETWORK_BASE_TYPES in "networkbasetypes.proto";
     /// A Source 2 quaternion.
     Quaternion<'a> = "CMsgQuaternion" {
         optional { x: f32 = 1, y: f32 = 2, z: f32 = 3, w: f32 = 4 }
+    }
+
+    /// A Source 2 position, scale, and orientation transform (`CMsgTransform`).
+    Transform<'a> = "CMsgTransform" {
+        optional { scale: f32 = 2 }
+        message {
+            position: Vector = 1,
+            orientation: Quaternion = 3,
+        }
+    }
+
+    /// An RGBA color (`CMsgRGBA`).
+    Rgba<'a> = "CMsgRGBA" {
+        optional { r: i32 = 1, g: i32 = 2, b: i32 = 3, a: i32 = 4 }
+    }
+
+    /// Player info entry stored in the `"userinfo"` string table (`CMsgPlayerInfo`).
+    PlayerInfo<'a> = "CMsgPlayerInfo" {
+        optional {
+            name: &'a str = 1,
+            xuid: u64 as Fixed64 = 2,
+            userid: i32 = 3,
+            steamid: u64 as Fixed64 = 4,
+            fakeplayer: bool = 5,
+            ishltv: bool = 6,
+            clan_member: bool = 9,
+            clan_officer: bool = 10,
+        }
+    }
+
+    /// Entity target header nested inside `EM_*` entity messages (`CEntityMsg`).
+    EntityMsg<'a> = "CEntityMsg" {
+        optional { target_entity: u32 = 1 }
+    }
+
+    /// `net_NOP`: no-op padding message.
+    Nop = "CNETMsg_NOP" {}
+
+    /// `net_SplitScreenUser`: selects the active split-screen user slot.
+    SplitScreenUser = "CNETMsg_SplitScreenUser" {
+        optional { slot: i32 = 1 }
+    }
+
+    /// `net_StringCmd`: console command string sent across the net channel.
+    StringCmd<'a> = "CNETMsg_StringCmd" {
+        optional {
+            command: &'a str = 1,
+            prediction_sync: u32 = 2,
+        }
+    }
+
+    /// `net_DebugOverlay`: server-driven debug overlay geometry and annotations.
+    DebugOverlay<'a> = "CNETMsg_DebugOverlay" {
+        optional { etype: i32 = 1 }
+        repeated {
+            dimensions: f32 = 4 packed_floats,
+            times: f32 = 5 packed_floats,
+            bools: bool = 6 packed,
+            uint64s: u64 = 7 packed,
+            strings: &'a str = 8,
+        }
+        messages {
+            vectors: Vector = 2,
+            colors: Rgba = 3,
+        }
     }
 
     /// A single console variable key-value pair inside `net_SetConVar`.
@@ -287,6 +358,7 @@ messages! { NET_MESSAGES in "netmessages.proto";
             cq_starved_command_ticks: u32 = 20,
             cq_discarded_command_ticks: u32 = 21,
         }
+        repeated { cmd_recv_status: i32 = 22 packed_sint32 }
         message {
             non_transmitted_entities: NonTransmittedEntities = 19,
             outofpvs_entity_updates: OutOfPvsEntityUpdates = 23,
@@ -424,76 +496,290 @@ messages! { NET_MESSAGES in "netmessages.proto";
             proxies: i32 = 4,
         }
     }
-}
 
-messages! { BASE_USER_MESSAGES in "usermessages.proto";
-    /// `UM_SayText2`: localized chat line with up to four parameters.
-    SayText2<'a> = "CUserMessageSayText2" {
+    /// `svc_Print`: prints a server message to the client console.
+    Print<'a> = "CSVCMsg_Print" {
+        optional { text: &'a str = 1 }
+    }
+
+    /// One sound entry inside `svc_Sounds` (`CSVCMsg_Sounds.sounddata_t`).
+    SoundData<'a> = "CSVCMsg_Sounds.sounddata_t" {
         optional {
-            entityindex: i32 = 1,
-            chat: bool = 2,
-            messagename: &'a str = 3,
-            param1: &'a str = 4,
-            param2: &'a str = 5,
-            param3: &'a str = 6,
-            param4: &'a str = 7,
-            textallchat: bool = 8,
+            origin_x: i32 as Sint32 = 1,
+            origin_y: i32 as Sint32 = 2,
+            origin_z: i32 as Sint32 = 3,
+            volume: u32 = 4,
+            delay_value: f32 = 5,
+            sequence_number: i32 = 6,
+            entity_index: i32 = 7,
+            channel: i32 = 8,
+            pitch: i32 = 9,
+            flags: i32 = 10,
+            sound_num: u32 = 11,
+            sound_num_handle: u32 as Fixed32 = 12,
+            speaker_entity: i32 = 13,
+            random_seed: i32 = 14,
+            sound_level: i32 = 15,
+            is_sentence: bool = 16,
+            is_ambient: bool = 17,
+            guid: u32 = 18,
+            sound_resource_id: u64 as Fixed64 = 19,
         }
     }
 
-    /// `UM_VoiceMask`: voice channel enable and mute masks.
-    VoiceMask<'a> = "CUserMessageVoiceMask" {
-        optional { mod_enable: bool = 3 }
-        repeated {
-            gamerules_masks: u32 = 1,
-            ban_masks: u32 = 2,
-        }
+    /// `svc_Sounds`: legacy sound playback batch.
+    Sounds<'a> = "CSVCMsg_Sounds" {
+        optional { reliable_sound: bool = 1 }
+        messages { sounds: SoundData = 2 }
     }
 
-    /// `UM_SendAudio`: plays or stops a named audio clip (such as announcer voice lines).
-    SendAudio<'a> = "CUserMessageSendAudio" {
+    /// `svc_Prefetch`: hints the client to prefetch a resource.
+    Prefetch = "CSVCMsg_Prefetch" {
         optional {
-            soundname: &'a str = 1,
-            stop: bool = 2,
+            sound_index: i32 = 1,
+            resource_type: PrefetchResourceType = 2,
         }
     }
-}
 
-messages! { TE_MESSAGES in "te.proto";
-    /// Effect parameters nested inside `TE_EffectDispatch`.
-    EffectData<'a> = "CMsgEffectData" {
+    /// `svc_SetView`: switches the client's view entity.
+    SetView = "CSVCMsg_SetView" {
         optional {
-            entity: u32 as Fixed32 = 5,
-            otherentity: u32 as Fixed32 = 6,
-            scale: f32 = 7,
-            magnitude: f32 = 8,
-            radius: f32 = 9,
-            surfaceprop: u32 as Fixed32 = 10,
-            effectindex: u64 as Fixed64 = 11,
-            damagetype: u32 = 12,
-            material: u32 = 13,
-            hitbox: u32 = 14,
-            color: u32 = 15,
-            flags: u32 = 16,
-            attachmentindex: i32 = 17,
-            effectname: u32 = 18,
-            attachmentname: u32 = 19,
-        }
-        message {
-            origin: Vector = 1,
-            start: Vector = 2,
-            normal: Vector = 3,
-            angles: QAngle = 4,
+            entity_index: i32 = 1,
+            slot: i32 = 2,
         }
     }
 
-    /// `TE_EffectDispatch`: temporary-entity effect dispatch.
-    EffectDispatch<'a> = "CMsgTEEffectDispatch" {
-        message { effectdata: EffectData = 1 }
+    /// `svc_BSPDecal`: places a decal on world BSP geometry.
+    BspDecal<'a> = "CSVCMsg_BSPDecal" {
+        optional {
+            decal_texture_index: i32 = 2,
+            entity_index: i32 = 3,
+            model_index: i32 = 4,
+            low_priority: bool = 5,
+        }
+        message { pos: Vector = 1 }
+    }
+
+    /// `svc_SplitScreen`: adds or removes a split-screen user.
+    SplitScreen = "CSVCMsg_SplitScreen" {
+        optional {
+            action as "type": SplitScreenMessageType = 1,
+            slot: i32 = 2,
+            player_index: i32 = 3,
+        }
+    }
+
+    /// `svc_GetCvarValue`: queries a client convar value.
+    GetCvarValue<'a> = "CSVCMsg_GetCvarValue" {
+        optional {
+            cookie: i32 = 1,
+            cvar_name: &'a str = 2,
+        }
+    }
+
+    /// `svc_Menu`: displays a server VGUI menu dialog.
+    Menu<'a> = "CSVCMsg_Menu" {
+        optional {
+            dialog_type: i32 = 1,
+            menu_key_values: &'a [u8] = 2,
+        }
+    }
+
+    /// `svc_CmdKeyValues`: server key-values command payload.
+    CmdKeyValues<'a> = "CSVCMsg_CmdKeyValues" {
+        optional { data: &'a [u8] = 1 }
+    }
+
+    /// `svc_StopSound`: stops a sound by GUID.
+    StopSound = "CSVCMsg_StopSound" {
+        optional { guid: u32 as Fixed32 = 1 }
+    }
+
+    /// Local IPC address nested inside `CMsgServerPeer`.
+    IpcAddress<'a> = "CMsgIPCAddress" {
+        optional {
+            computer_guid: u64 as Fixed64 = 1,
+            process_id: u32 = 2,
+        }
+    }
+
+    /// A peer entry inside `svc_PeerList`.
+    ServerPeer<'a> = "CMsgServerPeer" {
+        optional {
+            player_slot: i32 = 1,
+            steamid: u64 as Fixed64 = 2,
+            they_hear_you: bool = 4,
+            you_hear_them: bool = 5,
+            is_listenserver_host: bool = 6,
+        }
+        message { ipc: IpcAddress = 3 }
+    }
+
+    /// `svc_PeerList`: peer voice/connectivity roster.
+    PeerList<'a> = "CSVCMsg_PeerList" {
+        messages { peer: ServerPeer = 1 }
+    }
+
+    /// `svc_PacketReliable`: reliable packet tracking metadata.
+    PacketReliable = "CSVCMsg_PacketReliable" {
+        optional {
+            tick: i32 = 1,
+            messagessize: i32 = 2,
+            state: bool = 3,
+        }
+    }
+
+    /// `svc_ServerSteamID`: server Steam ID notification.
+    ServerSteamId = "CSVCMsg_ServerSteamID" {
+        optional { steam_id: u64 = 1 }
+    }
+
+    /// `svc_FullFrameSplit`: one chunk of a split full frame.
+    FullFrameSplit<'a> = "CSVCMsg_FullFrameSplit" {
+        optional {
+            tick: i32 = 1,
+            section: i32 = 2,
+            total: i32 = 3,
+            data: &'a [u8] = 4,
+        }
+    }
+
+    /// `svc_RconServerDetails`: RCON server details payload.
+    RconServerDetails<'a> = "CSVCMsg_RconServerDetails" {
+        optional {
+            token: &'a [u8] = 1,
+            details: &'a str = 2,
+        }
+    }
+
+    /// `svc_Broadcast_Command`: SourceTV broadcast command string.
+    BroadcastCommand<'a> = "CSVCMsg_Broadcast_Command" {
+        optional { cmd: &'a str = 1 }
+    }
+
+    /// `svc_HltvFixupOperatorStatus`: SourceTV camera operator override status.
+    HltvFixupOperatorStatus<'a> = "CSVCMsg_HltvFixupOperatorStatus" {
+        optional {
+            mode: u32 = 1,
+            override_operator_name: &'a str = 2,
+        }
+    }
+
+    /// One server-forwarded user command inside `svc_UserCmds`.
+    ServerUserCmd<'a> = "CMsgServerUserCmd" {
+        optional {
+            data: &'a [u8] = 1,
+            cmd_number: i32 = 2,
+            player_slot: i32 = 3,
+            server_tick_executed: i32 = 4,
+            client_tick: i32 = 5,
+            delta_data: &'a [u8] = 6,
+            delta_processed: bool = 7,
+        }
+    }
+
+    /// `svc_UserCmds` / `svc_UserCmdKeyframe`: server-forwarded user input commands.
+    UserCommands<'a> = "CSVCMsg_UserCommands" {
+        messages { commands: ServerUserCmd = 1 }
+    }
+
+    /// `svc_NextMsgPredicted`: marks the next message as predicted for a player slot.
+    NextMsgPredicted = "CSVCMsg_NextMsgPredicted" {
+        optional {
+            predicted_by_player_slot: i32 = 1,
+            message_type_id: u32 = 2,
+        }
+    }
+
+    /// `svc_EncryptedData`: encrypted message payload.
+    EncryptedData<'a> = "CSVCMsg_EncryptedData" {
+        optional {
+            encrypted: &'a [u8] = 1,
+            key_type: i32 = 2,
+        }
     }
 }
 
 messages! { GAME_EVENTS in "gameevents.proto";
+    /// `GE_VDebugGameSessionIDEvent`: debug game session identifier.
+    VDebugGameSessionId<'a> = "CMsgVDebugGameSessionIDEvent" {
+        optional {
+            clientid: i32 = 1,
+            gamesessionid: &'a str = 2,
+        }
+    }
+
+    /// `GE_PlaceDecalEvent`: places a decal on world or entity geometry.
+    PlaceDecal<'a> = "CMsgPlaceDecalEvent" {
+        optional {
+            boneindex: i32 = 4,
+            flags: u32 = 5,
+            color: u32 as Fixed32 = 6,
+            random_seed: i32 = 7,
+            decal_group_name: u32 = 8,
+            size_override: f32 = 9,
+            entityhandle: u32 = 10,
+            material_id: u64 = 11,
+            sequence_name: u32 = 12,
+            triangleindex: i32 = 13,
+        }
+        message {
+            position: Vector = 1,
+            normal: Vector = 2,
+            saxis: Vector = 3,
+            position_objectspace: Vector = 14,
+            normal_objectspace: Vector = 15,
+        }
+    }
+
+    /// `GE_ClearWorldDecalsEvent`: clears world decals matching `flagstoclear`.
+    ClearWorldDecals = "CMsgClearWorldDecalsEvent" {
+        optional { flagstoclear: u32 = 1 }
+    }
+
+    /// `GE_ClearEntityDecalsEvent`: clears entity decals matching `flagstoclear`.
+    ClearEntityDecals = "CMsgClearEntityDecalsEvent" {
+        optional { flagstoclear: u32 = 1 }
+    }
+
+    /// `GE_ClearDecalsForEntityEvent`: clears decals on one entity.
+    ClearDecalsForEntity = "CMsgClearDecalsForEntityEvent" {
+        optional {
+            flagstoclear: u32 = 1,
+            entityhandle: u32 = 2,
+        }
+    }
+
+    /// `GE_Source1LegacyListenEvents`: game-event subscription bitmask for a player slot.
+    Source1LegacyListenEvents<'a> = "CMsgSource1LegacyListenEvents" {
+        optional { playerslot: i32 = 1 }
+        repeated { eventarraybits: u32 = 2 packed }
+    }
+
+    /// `GE_ClothStiffenAnimEvent`: cloth stiffening animation event.
+    ClothStiffenAnimEvent = "CMsgClothStiffenAnimEvent" {
+        optional {
+            source_entity_index: i32 = 1,
+            vertex_set_hash: i32 = 2,
+            intensity: f32 = 3,
+            length: f32 = 4,
+            speed_in: f32 = 5,
+            speed_out: f32 = 6,
+        }
+    }
+
+    /// `GE_ClothEffectAnimEvent`: cloth effect animation event.
+    ClothEffectAnimEvent<'a> = "CMsgClothEffectAnimEvent" {
+        optional {
+            source_entity_index: i32 = 1,
+            effect_name_hash: i32 = 2,
+            operation: i32 = 3,
+            flags: i32 = 4,
+            tags: &'a str = 5,
+        }
+        message { pte: Vector = 6 }
+    }
+
     /// A key definition inside a game event descriptor.
     GameEventDescriptorKey<'a> = "CMsgSource1LegacyGameEventList.key_t" {
         optional {

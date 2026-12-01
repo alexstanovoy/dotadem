@@ -480,9 +480,13 @@ fn every_kind_with_a_decoder_decodes_to_its_variant_and_others_stay_unread() {
         decode(FrameKind::SpawnGroups, &[]),
         DemoMessage::SpawnGroups(_)
     ));
+    assert!(matches!(
+        decode(FrameKind::ConsoleCmd, &[]),
+        DemoMessage::ConsoleCmd(_)
+    ));
     assert_eq!(
-        decode(FrameKind::ConsoleCmd, &[0xff]),
-        DemoMessage::Other(FrameKind::ConsoleCmd)
+        decode(FrameKind::Error, &[0xff]),
+        DemoMessage::Other(FrameKind::Error)
     );
     assert_eq!(
         decode(FrameKind::Unknown(99), &[]),
@@ -534,11 +538,11 @@ fn net_messages_decode_by_kind_and_unknown_kinds_are_not_read() {
         decode(base_game_events::SOURCE1_LEGACY_GAME_EVENT, &[]),
         Message::GameEvent(_)
     ));
-    assert_eq!(
-        decode(dota_user_messages::COMBAT_HERO_POSITIONS, &[0xff, 0xff]),
-        Message::Other(dota_user_messages::COMBAT_HERO_POSITIONS)
-    );
-    assert_eq!(decode(u32::MAX, &[]), Message::Other(u32::MAX));
+    assert!(matches!(
+        decode(dota_user_messages::COMBAT_HERO_POSITIONS, &[]),
+        Message::CombatHeroPositions(_)
+    ));
+    assert_eq!(decode(u32::MAX, &[0xff, 0xff]), Message::Other(u32::MAX));
 }
 
 #[test]
@@ -564,7 +568,7 @@ fn the_frame_and_net_message_decoders_read_a_whole_synthetic_demo() {
     let packet = packet_payload(&[
         (net_messages::TICK, &tick),
         (svc_messages::CREATE_STRING_TABLE, &created),
-        (dota_user_messages::COMBAT_HERO_POSITIONS, &[1, 2, 3]),
+        (999_999, &[1, 2, 3]),
     ]);
     let file = demo(&[
         frame(
@@ -592,10 +596,7 @@ fn the_frame_and_net_message_decoders_read_a_whole_synthetic_demo() {
     assert!(
         matches!(decoded[1], Message::CreateStringTable(t) if t.name == Some("instancebaseline") && t.num_entries == Some(163))
     );
-    assert_eq!(
-        decoded[2],
-        Message::Other(dota_user_messages::COMBAT_HERO_POSITIONS)
-    );
+    assert_eq!(decoded[2], Message::Other(999_999));
 }
 
 #[test]
@@ -806,4 +807,176 @@ fn newly_decoded_net_svc_um_te_and_dota_messages_decode() {
         Some(0.25)
     );
     assert_eq!(pm.set_particle_text().unwrap().unwrap().text, Some("hello"));
+}
+
+#[test]
+fn remaining_demo_net_svc_te_user_particle_and_dota_messages_decode() {
+    use dotadem::kinds::{base_entity_messages, base_user_messages, te_messages};
+
+    // Remaining demo frames: ConsoleCmd, CustomData, CustomDataCallbacks, UserCmd, SaveGame,
+    // AnimationHeader, AnimationData.
+    let cmd = text(1, "dota_toggle_autoattack");
+    assert!(matches!(
+        DemoMessage::decode(FrameKind::ConsoleCmd, &cmd).unwrap(),
+        DemoMessage::ConsoleCmd(m) if m.cmdstring == Some("dota_toggle_autoattack")
+    ));
+    let custom = message(&[field_varint(1, 3), field_bytes(2, b"payload")]);
+    assert!(matches!(
+        DemoMessage::decode(FrameKind::CustomData, &custom).unwrap(),
+        DemoMessage::CustomData(m) if m.callback_index == Some(3) && m.data == Some(&b"payload"[..])
+    ));
+    let callbacks = message(&[text(1, "cb0"), text(1, "cb1")]);
+    let DemoMessage::CustomDataCallbacks(cbs) =
+        DemoMessage::decode(FrameKind::CustomDataCallbacks, &callbacks).unwrap()
+    else {
+        panic!("expected CustomDataCallbacks");
+    };
+    assert_eq!(
+        cbs.save_id().collect::<Result<Vec<_>, _>>().unwrap(),
+        ["cb0", "cb1"]
+    );
+    let ucmd = message(&[field_varint(1, 99), field_bytes(2, b"u")]);
+    assert!(matches!(
+        DemoMessage::decode(FrameKind::UserCmd, &ucmd).unwrap(),
+        DemoMessage::UserCmd(m) if m.cmd_number == Some(99) && m.data == Some(&b"u"[..])
+    ));
+    let anim = message(&[
+        field_varint(1, 3), // zigzag -2
+        field_varint(2, 10),
+        field_varint(3, 20),
+    ]);
+    assert!(matches!(
+        DemoMessage::decode(FrameKind::AnimationData, &anim).unwrap(),
+        DemoMessage::AnimationData(m)
+            if m.entity_id == Some(-2) && m.start_tick == Some(10) && m.end_tick == Some(20)
+    ));
+
+    // PackedSint32 on PacketEntities.cmd_recv_status (packed [0 -> 0, 1 -> -1, 2 -> 1] + unpacked 3 -> -2).
+    let pe_bytes = message(&[field_bytes(22, &[0, 1, 2]), field_varint(22, 3)]);
+    let Message::PacketEntities(pe) =
+        Message::decode(svc_messages::PACKET_ENTITIES, &pe_bytes).unwrap()
+    else {
+        panic!("expected PacketEntities");
+    };
+    assert_eq!(
+        pe.cmd_recv_status().collect::<Result<Vec<_>, _>>().unwrap(),
+        [0, -1, 1, -2]
+    );
+
+    // PackedFloats on DebugOverlay.dimensions (packed + unpacked).
+    let mut packed_f32 = Vec::new();
+    packed_f32.extend_from_slice(&1.5f32.to_le_bytes());
+    packed_f32.extend_from_slice(&(-2.25f32).to_le_bytes());
+    let dbg_bytes = message(&[
+        field_varint(1, 7),
+        field_bytes(4, &packed_f32),
+        field_fixed32(4, 3.0f32.to_bits()),
+    ]);
+    let Message::DebugOverlay(dbg) =
+        Message::decode(net_messages::DEBUG_OVERLAY, &dbg_bytes).unwrap()
+    else {
+        panic!("expected DebugOverlay");
+    };
+    assert_eq!(
+        dbg.dimensions().collect::<Result<Vec<_>, _>>().unwrap(),
+        [1.5, -2.25, 3.0]
+    );
+
+    // SVC / GE / TE / EM / UM coverage.
+    assert!(matches!(
+        Message::decode(svc_messages::PRINT, &text(1, "hi")).unwrap(),
+        Message::Print(m) if m.text == Some("hi")
+    ));
+    assert!(matches!(
+        Message::decode(
+            base_game_events::CLEAR_DECALS_FOR_ENTITY_EVENT,
+            &message(&[field_varint(1, 5), field_varint(2, 99)])
+        )
+        .unwrap(),
+        Message::ClearDecalsForEntity(m) if m.flagstoclear == Some(5) && m.entityhandle == Some(99)
+    ));
+    assert!(matches!(
+        Message::decode(te_messages::SMOKE, &field_fixed32(2, 2.5f32.to_bits())).unwrap(),
+        Message::TeSmoke(m) if m.scale == Some(2.5)
+    ));
+    assert!(matches!(
+        Message::decode(base_entity_messages::SCREEN_OVERLAY, &field_varint(1, 1)).unwrap(),
+        Message::ScreenOverlay(m) if m.start_effect == Some(true)
+    ));
+    assert!(matches!(
+        Message::decode(base_user_messages::HUD_TEXT, &text(1, "banner")).unwrap(),
+        Message::HudText(m) if m.message == Some("banner")
+    ));
+
+    // ParticleManager remaining submessages: tint/desat (25), named value context (29).
+    let float_ctx = message(&[field_varint(1, 0x1234), field_fixed32(2, 4.5f32.to_bits())]);
+    let ctx_bytes = field_bytes(1, &float_ctx);
+    let pm_bytes = message(&[
+        field_varint(1, 26),
+        field_varint(2, 55),
+        field_bytes(
+            25,
+            &message(&[
+                field_fixed32(1, 0xff00_ff00),
+                field_fixed32(2, 0.5f32.to_bits()),
+            ]),
+        ),
+        field_bytes(29, &ctx_bytes),
+    ]);
+    let Message::ParticleManager(pm) =
+        Message::decode(dota_user_messages::PARTICLE_MANAGER, &pm_bytes).unwrap()
+    else {
+        panic!("expected ParticleManager");
+    };
+    let tint = pm.set_scene_object_tint_and_desat().unwrap().unwrap();
+    assert_eq!(tint.tint, Some(0xff00_ff00));
+    assert_eq!(tint.desat, Some(0.5));
+    let ctx = pm.set_named_value_context().unwrap().unwrap();
+    let fvals: Vec<_> = ctx.float_values().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(fvals.len(), 1);
+    assert_eq!(fvals[0].value_name_hash, Some(0x1234));
+    assert_eq!(fvals[0].value, Some(4.5));
+
+    // Dota user messages observed in real replays: WorldLine, RollDiceResult, FlipCoinResult,
+    // ESArcanaCombo, WRArcanaProgress, InnatePing, TidehunterArcanaProgress_Ravages.
+    let wl = message(&[
+        field_varint(1, 4),
+        field_bytes(2, &message(&[field_varint(1, 100), field_varint(2, 200)])),
+    ]);
+    let Message::WorldLine(world_line) =
+        Message::decode(dota_user_messages::WORLD_LINE, &wl).unwrap()
+    else {
+        panic!("expected WorldLine");
+    };
+    assert_eq!(world_line.player_id, Some(4));
+    assert_eq!(world_line.worldline().unwrap().unwrap().x, Some(100));
+
+    let dice = message(&[
+        field_varint(1, 2),
+        field_varint(3, 1),
+        field_varint(4, 100),
+        field_varint(5, 73),
+    ]);
+    assert!(matches!(
+        Message::decode(dota_user_messages::ROLL_DICE_RESULT, &dice).unwrap(),
+        Message::RollDiceResult(m) if m.player_id == Some(2) && m.result == Some(73)
+    ));
+    let es = message(&[field_varint(1, 10), field_varint(2, 5), field_varint(3, 2)]);
+    assert!(matches!(
+        Message::decode(dota_user_messages::ES_ARCANA_COMBO, &es).unwrap(),
+        Message::EsArcanaCombo(m) if m.combo_count == Some(5) && m.arcana_level == Some(2)
+    ));
+    let innate = message(&[
+        field_varint(1, 3),
+        field_varint(2, 1234),
+        field_varint(3, 1),
+    ]);
+    assert!(matches!(
+        Message::decode(dota_user_messages::INNATE_PING, &innate).unwrap(),
+        Message::InnatePing(m) if m.player_id == Some(3) && m.entity_id == Some(1234) && m.all_chat == Some(true)
+    ));
+    assert!(matches!(
+        Message::decode(dota_user_messages::TIDEHUNTER_ARCANA_PROGRESS_RAVAGES, &[]).unwrap(),
+        Message::TidehunterArcanaProgressRavages(_)
+    ));
 }

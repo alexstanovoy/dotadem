@@ -10,6 +10,7 @@ pub use crate::kinds::{
     unit_orders::UnitOrder,
 };
 
+pub use super::dota_extra::*;
 use super::net::{Vector, Vector2D};
 use super::{Fixed32, Message, MessageError, Sfixed32, Sint32};
 
@@ -864,6 +865,6 @@ pub(super) fn decode_message(kind: u32, payload: &[u8]) -> Result<Message<'_>, M
             Message::GlobalLightDirection(GlobalLightDirection::decode(payload)?)
         }
         kinds::BOT_CHAT => Message::BotChat(BotChat::decode(payload)?),
-        other => Message::Other(other),
+        other => return super::dota_extra::decode_message(other, payload),
     })
 }

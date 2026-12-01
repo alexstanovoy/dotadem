@@ -119,6 +119,31 @@ macro_rules! scalar_decoder {
 macro_rules! repeated_type {
     ($lifetime:lifetime, $ty:ty) => { $crate::message::Repeated<$lifetime, $ty> };
     ($lifetime:lifetime, $ty:ty, packed) => { $crate::message::PackedVarints<$lifetime, $ty> };
+    ($lifetime:lifetime, $ty:ty, packed_sint32) => { $crate::message::PackedSint32<$lifetime> };
+    ($lifetime:lifetime, $ty:ty, packed_floats) => { $crate::message::PackedFloats<$lifetime> };
+    ($lifetime:lifetime, $ty:ty, packed_fixed32) => { $crate::message::PackedFixed32<$lifetime> };
+    ($lifetime:lifetime, $ty:ty, packed_fixed64) => { $crate::message::PackedFixed64<$lifetime> };
+}
+
+macro_rules! repeated_proto_type {
+    ($ty:ty) => {
+        <$ty as $crate::message::FieldValue>::PROTO_TYPE
+    };
+    ($ty:ty, packed) => {
+        <$ty as $crate::message::FieldValue>::PROTO_TYPE
+    };
+    ($ty:ty, packed_sint32) => {
+        "sint32"
+    };
+    ($ty:ty, packed_floats) => {
+        "float"
+    };
+    ($ty:ty, packed_fixed32) => {
+        "fixed32"
+    };
+    ($ty:ty, packed_fixed64) => {
+        "fixed64"
+    };
 }
 
 macro_rules! message_decode_nested {
@@ -178,7 +203,7 @@ macro_rules! messages {
                                 $crate::definitions::FieldDefinition {
                                     name: proto_field_name!($rfield $(, $rfname)?),
                                     number: $rnumber,
-                                    proto_type: <$rty as $crate::message::FieldValue>::PROTO_TYPE,
+                                    proto_type: repeated_proto_type!($rty $(, $packed)?),
                                     label: $crate::definitions::Label::Repeated,
                                 },
                             )+)?

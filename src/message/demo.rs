@@ -1,7 +1,7 @@
 //! The messages of demo frames.
 
 use crate::error::Fault;
-use crate::message::MessageError;
+use crate::message::{Fixed64, MessageError, Sint32};
 use crate::{Limits, PacketMessages};
 
 messages! { DEMO in "demo.proto";
@@ -65,9 +65,17 @@ messages! { DEMO in "demo.proto";
         }
     }
 
+    /// Counter-Strike game info inside `CGameInfo`.
+    CsGameInfo<'a> = "CGameInfo.CCSGameInfo" {
+        repeated { round_start_ticks: i32 = 1 }
+    }
+
     /// The game a recording is of.
     GameInfo<'a> = "CGameInfo" {
-        message { dota: DotaGameInfo = 4 }
+        message {
+            dota: DotaGameInfo = 4,
+            cs: CsGameInfo = 5,
+        }
     }
 
     /// `DEM_FileInfo`: the last frame of a finished recording, with its length and the match.
@@ -164,6 +172,62 @@ messages! { DEMO in "demo.proto";
     Recovery<'a> = "CDemoRecovery" {
         optional { spawn_group_message: &'a [u8] = 2 }
         message { initial_spawn_group: InitialSpawnGroupEntry = 1 }
+    }
+
+    /// `DEM_ConsoleCmd`: a console command recorded in the demo.
+    ConsoleCmd<'a> = "CDemoConsoleCmd" {
+        optional { cmdstring: &'a str = 1 }
+    }
+
+    /// `DEM_CustomData`: custom callback data recorded in the demo.
+    CustomData<'a> = "CDemoCustomData" {
+        optional {
+            callback_index: i32 = 1,
+            data: &'a [u8] = 2,
+        }
+    }
+
+    /// `DEM_CustomDataCallbacks`: names of custom data callbacks.
+    CustomDataCallbacks<'a> = "CDemoCustomDataCallbacks" {
+        repeated { save_id: &'a str = 1 }
+    }
+
+    /// `DEM_UserCmd`: a recorded user input command.
+    UserCmd<'a> = "CDemoUserCmd" {
+        optional {
+            cmd_number: i32 = 1,
+            data: &'a [u8] = 2,
+        }
+    }
+
+    /// `DEM_SaveGame`: an embedded save game snapshot.
+    SaveGame<'a> = "CDemoSaveGame" {
+        optional {
+            data: &'a [u8] = 1,
+            steam_id: u64 as Fixed64 = 2,
+            signature: u64 as Fixed64 = 3,
+            version: i32 = 4,
+        }
+    }
+
+    /// `DEM_AnimationHeader`: animation stream header for an entity.
+    AnimationHeader<'a> = "CDemoAnimationHeader" {
+        optional {
+            entity_id: i32 as Sint32 = 1,
+            tick: i32 = 2,
+            data: &'a [u8] = 3,
+        }
+    }
+
+    /// `DEM_AnimationData`: animation stream chunk for an entity.
+    AnimationData<'a> = "CDemoAnimationData" {
+        optional {
+            entity_id: i32 as Sint32 = 1,
+            start_tick: i32 = 2,
+            end_tick: i32 = 3,
+            data: &'a [u8] = 4,
+            data_checksum: i64 = 5,
+        }
     }
 }
 

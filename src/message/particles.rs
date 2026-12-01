@@ -2,8 +2,8 @@
 
 pub use crate::kinds::particle_messages::ParticleMessageType;
 
-use super::Fixed64;
 use super::net::{QAngle, Quaternion, Vector};
+use super::{Fixed32, Fixed64};
 
 messages! { USER_MESSAGES in "usermessages.proto";
     /// A particle manager event. The submessage for an operation is decoded by its accessor.
@@ -30,8 +30,26 @@ messages! { USER_MESSAGES in "usermessages.proto";
             set_control_point_model: SetControlPointModel = 21,
             set_control_point_snapshot: SetControlPointSnapshot = 22,
             set_texture_attribute: SetTextureAttribute = 23,
+            set_scene_object_generic_flag: SetSceneObjectGenericFlag = 24,
+            set_scene_object_tint_and_desat: SetSceneObjectTintAndDesat = 25,
             destroy_particle_named: DestroyParticleNamed = 26,
+            particle_skip_to_time: ParticleSkipToTime = 27,
+            particle_can_freeze: ParticleCanFreeze = 28,
+            set_named_value_context: SetParticleNamedValueContext = 29,
             update_particle_transform: UpdateParticleTransform = 30,
+            particle_freeze_transition_override: ParticleFreezeTransitionOverride = 31,
+            freeze_particle_involving: FreezeParticleInvolving = 32,
+            add_modellist_override_element: AddModellistOverrideElement = 33,
+            clear_modellist_override: ClearModellistOverride = 34,
+            create_physics_sim: CreatePhysicsSim = 35,
+            destroy_physics_sim: DestroyPhysicsSim = 36,
+            set_vdata: SetVData = 37,
+            set_material_override: SetMaterialOverride = 38,
+            add_fan: AddFan = 39,
+            update_fan: UpdateFan = 40,
+            set_particle_cluster_growth: SetParticleClusterGrowth = 41,
+            remove_fan: RemoveFan = 42,
+            create_smoke_grid: CreateSmokeGrid = 43,
             set_override_texture: SetOverrideTexture = 44,
         }
     }
@@ -221,5 +239,177 @@ messages! { USER_MESSAGES in "usermessages.proto";
     /// `CUserMsg_ParticleManager.SetOverrideTexture`.
     SetOverrideTexture<'a> = "CUserMsg_ParticleManager.SetOverrideTexture" {
         optional { texture_name: &'a str = 1 }
+    }
+
+    /// `CUserMsg_ParticleManager.SetSceneObjectGenericFlag`.
+    SetSceneObjectGenericFlag<'a> = "CUserMsg_ParticleManager.SetSceneObjectGenericFlag" {
+        optional { flag_value: bool = 1 }
+    }
+
+    /// `CUserMsg_ParticleManager.SetSceneObjectTintAndDesat`.
+    SetSceneObjectTintAndDesat<'a> = "CUserMsg_ParticleManager.SetSceneObjectTintAndDesat" {
+        optional {
+            tint: u32 as Fixed32 = 1,
+            desat: f32 = 2,
+        }
+    }
+
+    /// `CUserMsg_ParticleManager.ParticleSkipToTime`.
+    ParticleSkipToTime<'a> = "CUserMsg_ParticleManager.ParticleSkipToTime" {
+        optional { skip_to_time: f32 = 1 }
+    }
+
+    /// `CUserMsg_ParticleManager.ParticleCanFreeze`.
+    ParticleCanFreeze<'a> = "CUserMsg_ParticleManager.ParticleCanFreeze" {
+        optional { can_freeze: bool = 1 }
+    }
+
+    /// `CUserMsg_ParticleManager.ParticleFreezeTransitionOverride`.
+    ParticleFreezeTransitionOverride<'a> = "CUserMsg_ParticleManager.ParticleFreezeTransitionOverride" {
+        optional { freeze_transition_override: f32 = 1 }
+    }
+
+    /// `CUserMsg_ParticleManager.FreezeParticleInvolving`.
+    FreezeParticleInvolving<'a> = "CUserMsg_ParticleManager.FreezeParticleInvolving" {
+        optional {
+            set_frozen: bool = 1,
+            transition_duration: f32 = 2,
+            entity_handle: u32 = 3,
+        }
+    }
+
+    /// `CUserMsg_ParticleManager.AddModellistOverrideElement`.
+    AddModellistOverrideElement<'a> = "CUserMsg_ParticleManager.AddModellistOverrideElement" {
+        optional {
+            model_name: &'a str = 1,
+            spawn_probability: f32 = 2,
+            groupid: u32 = 3,
+        }
+    }
+
+    /// `CUserMsg_ParticleManager.ClearModellistOverride`.
+    ClearModellistOverride<'a> = "CUserMsg_ParticleManager.ClearModellistOverride" {
+        optional { groupid: u32 = 1 }
+    }
+
+    /// `CUserMsg_ParticleManager.SetParticleNamedValueContext.FloatContextValue`.
+    FloatContextValue<'a> = "CUserMsg_ParticleManager.SetParticleNamedValueContext.FloatContextValue" {
+        optional {
+            value_name_hash: u32 = 1,
+            value: f32 = 2,
+        }
+    }
+
+    /// `CUserMsg_ParticleManager.SetParticleNamedValueContext.VectorContextValue`.
+    VectorContextValue<'a> = "CUserMsg_ParticleManager.SetParticleNamedValueContext.VectorContextValue" {
+        optional { value_name_hash: u32 = 1 }
+        message { value: Vector = 2 }
+    }
+
+    /// `CUserMsg_ParticleManager.SetParticleNamedValueContext.TransformContextValue`.
+    TransformContextValue<'a> = "CUserMsg_ParticleManager.SetParticleNamedValueContext.TransformContextValue" {
+        optional { value_name_hash: u32 = 1 }
+        message {
+            angles: QAngle = 2,
+            translation: Vector = 3,
+        }
+    }
+
+    /// `CUserMsg_ParticleManager.SetParticleNamedValueContext.EHandleContext`.
+    EHandleContext<'a> = "CUserMsg_ParticleManager.SetParticleNamedValueContext.EHandleContext" {
+        optional {
+            value_name_hash: u32 = 1,
+            ent_index: u32 = 2,
+        }
+    }
+
+    /// `CUserMsg_ParticleManager.SetParticleNamedValueContext`.
+    SetParticleNamedValueContext<'a> = "CUserMsg_ParticleManager.SetParticleNamedValueContext" {
+        messages {
+            float_values: FloatContextValue = 1,
+            vector_values: VectorContextValue = 2,
+            transform_values: TransformContextValue = 3,
+            ehandle_values: EHandleContext = 4,
+        }
+    }
+
+    /// `CUserMsg_ParticleManager.CreatePhysicsSim`.
+    CreatePhysicsSim<'a> = "CUserMsg_ParticleManager.CreatePhysicsSim" {
+        optional {
+            prop_group_name: &'a str = 1,
+            use_high_quality_simulation: bool = 2,
+            max_particle_count: u32 = 3,
+        }
+    }
+
+    /// `CUserMsg_ParticleManager.DestroyPhysicsSim`.
+    DestroyPhysicsSim<'a> = "CUserMsg_ParticleManager.DestroyPhysicsSim" {}
+
+    /// `CUserMsg_ParticleManager.CreateSmokeGrid`.
+    CreateSmokeGrid<'a> = "CUserMsg_ParticleManager.CreateSmokeGrid" {
+        optional { vdata_name: &'a str = 1 }
+    }
+
+    /// `CUserMsg_ParticleManager.SetVData`.
+    SetVData<'a> = "CUserMsg_ParticleManager.SetVData" {
+        optional { vdata_name: &'a str = 1 }
+    }
+
+    /// `CUserMsg_ParticleManager.SetMaterialOverride`.
+    SetMaterialOverride<'a> = "CUserMsg_ParticleManager.SetMaterialOverride" {
+        optional {
+            material_name: &'a str = 1,
+            include_children: bool = 2,
+        }
+    }
+
+    /// `CUserMsg_ParticleManager.AddFan`.
+    AddFan<'a> = "CUserMsg_ParticleManager.AddFan" {
+        optional {
+            active: bool = 1,
+            force: f32 = 7,
+            fan_force_curve: &'a str = 8,
+            falloff: bool = 9,
+            pull_towards_point: bool = 10,
+            curve_min_dist: f32 = 11,
+            curve_max_dist: f32 = 12,
+            fan_type: u32 = 13,
+            cone_start_radius: f32 = 14,
+            cone_end_radius: f32 = 15,
+            cone_length: f32 = 16,
+            entity_handle: u32 = 17,
+            attachment_name: &'a str = 18,
+        }
+        message {
+            bounds_mins: Vector = 2,
+            bounds_maxs: Vector = 3,
+            fan_origin: Vector = 4,
+            fan_origin_offset: Vector = 5,
+            fan_direction: Vector = 6,
+        }
+    }
+
+    /// `CUserMsg_ParticleManager.UpdateFan`.
+    UpdateFan<'a> = "CUserMsg_ParticleManager.UpdateFan" {
+        optional {
+            active: bool = 1,
+            fan_ramp_ratio: f32 = 7,
+        }
+        message {
+            fan_origin: Vector = 2,
+            fan_origin_offset: Vector = 3,
+            fan_direction: Vector = 4,
+            bounds_mins: Vector = 5,
+            bounds_maxs: Vector = 6,
+        }
+    }
+
+    /// `CUserMsg_ParticleManager.RemoveFan`.
+    RemoveFan<'a> = "CUserMsg_ParticleManager.RemoveFan" {}
+
+    /// `CUserMsg_ParticleManager.SetParticleClusterGrowth`.
+    SetParticleClusterGrowth<'a> = "CUserMsg_ParticleManager.SetParticleClusterGrowth" {
+        optional { duration: f32 = 1 }
+        message { origin: Vector = 2 }
     }
 }

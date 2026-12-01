@@ -980,3 +980,94 @@ fn remaining_demo_net_svc_te_user_particle_and_dota_messages_decode() {
         Message::TidehunterArcanaProgressRavages(_)
     ));
 }
+
+#[test]
+fn match_metadata_match_details_and_econ_item_decode() {
+    use dotadem::message::match_data::EconItem;
+
+    let neutral = message(&[
+        field_varint(1, 355),
+        field_varint(2, 901),
+        field_varint(3, 2),
+    ]);
+    let player_meta = message(&[
+        field_varint(3, 0),
+        field_fixed32(23, 5200.0f32.to_bits()),
+        field_varint(63, 2),
+        field_bytes(64, &neutral),
+    ]);
+    let team_meta = message(&[
+        field_varint(1, 2),
+        field_bytes(2, &player_meta),
+        field_fixed32(5, 15000.0f32.to_bits()),
+    ]);
+    let meta = message(&[field_bytes(1, &team_meta)]);
+    let meta_file = message(&[
+        field_varint(1, 2),
+        field_varint(2, 9_105_766_118),
+        field_bytes(3, &meta),
+    ]);
+    let Message::MatchMetadata(decoded_meta) =
+        Message::decode(dota_user_messages::MATCH_METADATA, &meta_file).unwrap()
+    else {
+        panic!("expected MatchMetadata");
+    };
+    assert_eq!(decoded_meta.version, Some(2));
+    assert_eq!(decoded_meta.match_id, Some(9_105_766_118));
+    let inner = decoded_meta.metadata().unwrap().unwrap();
+    let teams: Vec<_> = inner.teams().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(teams.len(), 1);
+    assert_eq!(
+        teams[0]
+            .graph_net_worth()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        [15000.0]
+    );
+    let players: Vec<_> = teams[0].players().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(players[0].wisdom_shrines_taken, Some(2));
+    let neutrals: Vec<_> = players[0]
+        .neutral_items()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(neutrals[0].trinket_id, Some(355));
+    assert_eq!(neutrals[0].enchantment_id, Some(901));
+    assert_eq!(neutrals[0].tier, Some(2));
+
+    let details_player = message(&[
+        field_varint(1, 123_456),
+        field_varint(3, 42),
+        text(29, "player0"),
+        field_varint(85, 37),
+    ]);
+    let details_bytes = message(&[
+        field_varint(3, 2400),
+        field_bytes(5, &details_player),
+        field_varint(6, 9_105_766_118),
+    ]);
+    let Message::MatchDetails(details) =
+        Message::decode(dota_user_messages::MATCH_DETAILS, &details_bytes).unwrap()
+    else {
+        panic!("expected MatchDetails");
+    };
+    assert_eq!(details.duration, Some(2400));
+    assert_eq!(details.match_id, Some(9_105_766_118));
+    let dplayers: Vec<_> = details.players().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(dplayers[0].account_id, Some(123_456));
+    assert_eq!(dplayers[0].hero_id, Some(42));
+    assert_eq!(dplayers[0].player_name, Some("player0"));
+    assert_eq!(dplayers[0].disable_duration, Some(37));
+
+    let attr = message(&[field_varint(1, 211), field_varint(2, 7)]);
+    let econ_bytes = message(&[
+        field_varint(1, 999),
+        field_varint(4, 12345),
+        field_bytes(12, &attr),
+    ]);
+    let econ = EconItem::decode(&econ_bytes).unwrap();
+    assert_eq!(econ.id, Some(999));
+    assert_eq!(econ.def_index, Some(12345));
+    let attrs: Vec<_> = econ.attribute().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(attrs[0].def_index, Some(211));
+    assert_eq!(attrs[0].value, Some(7));
+}

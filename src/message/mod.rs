@@ -11,6 +11,7 @@
 pub mod demo;
 pub mod dota;
 pub(crate) mod dota_extra;
+pub mod match_data;
 pub mod net;
 pub mod particles;
 pub mod sound;
@@ -1127,6 +1128,10 @@ pub enum Message<'a> {
     XpAlert(dota::XpAlert),
     /// `DOTA_UM_UpdateQuestProgress`.
     UpdateQuestProgress(dota::UpdateQuestProgress),
+    /// `DOTA_UM_MatchMetadata`: post-match metadata file (`CDOTAMatchMetadataFile`).
+    MatchMetadata(match_data::MatchMetadataFile<'a>),
+    /// `DOTA_UM_MatchDetails`: post-match summary (`CMsgDOTAMatch`).
+    MatchDetails(match_data::MatchDetails<'a>),
     /// `DOTA_UM_QuestStatus`.
     QuestStatus(dota::QuestStatus),
     /// `DOTA_UM_SuggestHeroPick`.

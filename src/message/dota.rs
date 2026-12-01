@@ -11,6 +11,7 @@ pub use crate::kinds::{
 };
 
 pub use super::dota_extra::*;
+pub use super::match_data::{EconItem, MatchDetails, MatchMetadataFile};
 use super::net::{Vector, Vector2D};
 use super::{Fixed32, Message, MessageError, Sfixed32, Sint32};
 
@@ -865,6 +866,8 @@ pub(super) fn decode_message(kind: u32, payload: &[u8]) -> Result<Message<'_>, M
             Message::GlobalLightDirection(GlobalLightDirection::decode(payload)?)
         }
         kinds::BOT_CHAT => Message::BotChat(BotChat::decode(payload)?),
+        kinds::MATCH_METADATA => Message::MatchMetadata(MatchMetadataFile::decode(payload)?),
+        kinds::MATCH_DETAILS => Message::MatchDetails(MatchDetails::decode(payload)?),
         other => return super::dota_extra::decode_message(other, payload),
     })
 }

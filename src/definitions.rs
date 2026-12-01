@@ -4,7 +4,7 @@
 //! [`kinds`] are generated from these same tables, so a number exists once in the
 //! source; the tests compare the tables with the text of the `.proto` files.
 
-use crate::message::{demo, dota, dota_extra, net, particles, te, user};
+use crate::message::{demo, dota, dota_extra, match_data, net, particles, te, user};
 use crate::{kinds, modifiers};
 
 /// How a field is declared in the `.proto` file.
@@ -68,6 +68,14 @@ pub fn messages() -> impl Iterator<Item = &'static MessageDefinition> {
         dota_extra::DOTA_SHARED_EXTRA,
         dota::DOTA_USER_MESSAGES,
         dota_extra::DOTA_USER_EXTRA,
+        match_data::BASE_GC_MESSAGES,
+        match_data::GCSDK_MESSAGES,
+        match_data::OVERWORLD_MESSAGES,
+        match_data::CRAFTWORKS_MESSAGES,
+        match_data::MONSTER_HUNTER_MESSAGES,
+        match_data::MATCH_MANAGEMENT_MESSAGES,
+        match_data::DOTA_GC_COMMON_MESSAGES,
+        match_data::MATCH_METADATA_MESSAGES,
         modifiers::DOTA_MODIFIERS,
         particles::USER_MESSAGES,
     ]

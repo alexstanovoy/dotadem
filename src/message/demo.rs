@@ -9,149 +9,111 @@ use crate::{Limits, NetMessage, PacketMessages};
 messages! { DEMO in "demo.proto";
     /// `DEM_FileHeader`: the first frame, which says what recorded the file.
     FileHeader<'a> = "CDemoFileHeader" {
-        optional {
-            demo_file_stamp: &'a str = 1,
-            patch_version: i32 = 2,
-            server_name: &'a str = 3,
-            client_name: &'a str = 4,
-            map_name: &'a str = 5,
-            game_directory: &'a str = 6,
-            fullpackets_version: i32 = 7,
-            allow_clientside_entities: bool = 8,
-            allow_clientside_particles: bool = 9,
-            addons: &'a str = 10,
-            demo_version_name: &'a str = 11,
-            demo_version_guid: &'a str = 12,
-            build_num: i32 = 13,
-            game: &'a str = 14,
-            server_start_tick: i32 = 15,
-        }
+        demo_file_stamp: &'a str = 1,
+        patch_version: i32 = 2,
+        server_name: &'a str = 3,
+        client_name: &'a str = 4,
+        map_name: &'a str = 5,
+        game_directory: &'a str = 6,
+        fullpackets_version: i32 = 7,
+        allow_clientside_entities: bool = 8,
+        allow_clientside_particles: bool = 9,
+        addons: &'a str = 10,
+        demo_version_name: &'a str = 11,
+        demo_version_guid: &'a str = 12,
+        build_num: i32 = 13,
+        game: &'a str = 14,
+        server_start_tick: i32 = 15,
     }
 
     /// A player listed in the Dota 2 match summary.
     DotaPlayerInfo<'a> = "CGameInfo.CDotaGameInfo.CPlayerInfo" {
-        optional {
-            hero_name: &'a str = 1,
-            player_name: &'a str = 2,
-            is_fake_client: bool = 3,
-            steamid: u64 = 4,
-            game_team: i32 = 5,
-        }
+        hero_name: &'a str = 1,
+        player_name: &'a str = 2,
+        is_fake_client: bool = 3,
+        steamid: u64 = 4,
+        game_team: i32 = 5,
     }
 
     /// A hero pick or ban in the Dota 2 match summary.
     HeroSelectEvent<'a> = "CGameInfo.CDotaGameInfo.CHeroSelectEvent" {
-        optional {
-            is_pick: bool = 1,
-            team: u32 = 2,
-            hero_id: i32 = 3,
-        }
+        is_pick: bool = 1,
+        team: u32 = 2,
+        hero_id: i32 = 3,
     }
 
     /// The summary of a Dota 2 match.
     DotaGameInfo<'a> = "CGameInfo.CDotaGameInfo" {
-        optional {
-            match_id: u64 = 1,
-            game_mode: i32 = 2,
-            game_winner: i32 = 3,
-            leagueid: u32 = 5,
-            radiant_team_id: u32 = 7,
-            dire_team_id: u32 = 8,
-            radiant_team_tag: &'a str = 9,
-            dire_team_tag: &'a str = 10,
-            end_time: u32 = 11,
-        }
-        messages {
-            player_info: DotaPlayerInfo = 4,
-            picks_bans: HeroSelectEvent = 6,
-        }
+        match_id: u64 = 1,
+        game_mode: i32 = 2,
+        game_winner: i32 = 3,
+        leagueid: u32 = 5,
+        radiant_team_id: u32 = 7,
+        dire_team_id: u32 = 8,
+        radiant_team_tag: &'a str = 9,
+        dire_team_tag: &'a str = 10,
+        end_time: u32 = 11,
+        msgs player_info: DotaPlayerInfo = 4,
+        msgs picks_bans: HeroSelectEvent = 6,
     }
 
     /// Counter-Strike game info inside `CGameInfo`.
-    CsGameInfo<'a> = "CGameInfo.CCSGameInfo" {
-        repeated { round_start_ticks: i32 = 1 }
-    }
+    CsGameInfo<'a> = "CGameInfo.CCSGameInfo" { rep round_start_ticks: i32 = 1 }
 
     /// The game a recording is of.
-    GameInfo<'a> = "CGameInfo" {
-        message {
-            dota: DotaGameInfo = 4,
-            cs: CsGameInfo = 5,
-        }
-    }
+    GameInfo<'a> = "CGameInfo" { msg dota: DotaGameInfo = 4, msg cs: CsGameInfo = 5 }
 
     /// `DEM_FileInfo`: the last frame of a finished recording, with its length and the match.
     FileInfo<'a> = "CDemoFileInfo" {
-        optional {
-            playback_time: f32 = 1,
-            playback_ticks: i32 = 2,
-            playback_frames: i32 = 3,
-        }
-        message { game_info: GameInfo = 4 }
+        playback_time: f32 = 1,
+        playback_ticks: i32 = 2,
+        playback_frames: i32 = 3,
+        msg game_info: GameInfo = 4,
     }
 
     /// `DEM_Packet` and `DEM_SignonPacket`: net messages in a bit stream, see
     /// [`packet_messages`](crate::packet_messages).
     Packet<'a> = "CDemoPacket" {
         with_limits: limits;
-        optional { data: &'a [u8] = 3 }
+        data: &'a [u8] = 3,
     }
 
     /// `DEM_SyncTick`: the point where the recording's ticks start to count.
     SyncTick<'a> = "CDemoSyncTick" {}
 
     /// `DEM_SendTables`: the entity serializers.
-    SendTables<'a> = "CDemoSendTables" {
-        optional { data: &'a [u8] = 1 }
-    }
+    SendTables<'a> = "CDemoSendTables" { data: &'a [u8] = 1 }
 
     /// A class of entities by its id.
     ClassEntry<'a> = "CDemoClassInfo.class_t" {
-        optional {
-            class_id: i32 = 1,
-            network_name: &'a str = 2,
-            table_name: &'a str = 3,
-        }
+        class_id: i32 = 1,
+        network_name: &'a str = 2,
+        table_name: &'a str = 3,
     }
 
     /// `DEM_ClassInfo`: the entity classes.
-    ClassInfo<'a> = "CDemoClassInfo" {
-        messages { classes: ClassEntry = 1 }
-    }
+    ClassInfo<'a> = "CDemoClassInfo" { msgs classes: ClassEntry = 1 }
 
     /// A row of a string table snapshot.
-    SnapshotItem<'a> = "CDemoStringTables.items_t" {
-        optional {
-            str: &'a str = 1,
-            data: &'a [u8] = 2,
-        }
-    }
+    SnapshotItem<'a> = "CDemoStringTables.items_t" { str: &'a str = 1, data: &'a [u8] = 2 }
 
     /// A string table of a snapshot.
     SnapshotTable<'a> = "CDemoStringTables.table_t" {
-        optional {
-            table_name: &'a str = 1,
-            table_flags: i32 = 4,
-        }
-        messages {
-            items: SnapshotItem = 2,
-            items_clientside: SnapshotItem = 3,
-        }
+        table_name: &'a str = 1,
+        table_flags: i32 = 4,
+        msgs items: SnapshotItem = 2,
+        msgs items_clientside: SnapshotItem = 3,
     }
 
     /// `DEM_StringTables`: a snapshot of all string tables.
-    StringTablesSnapshot<'a> = "CDemoStringTables" {
-        messages { tables: SnapshotTable = 1 }
-    }
+    StringTablesSnapshot<'a> = "CDemoStringTables" { msgs tables: SnapshotTable = 1 }
 
     /// `DEM_FullPacket`: a snapshot of the string tables and a packet that brings all entities
     /// up to date.
     FullPacket<'a> = "CDemoFullPacket" {
         with_limits: limits;
-        message {
-            string_table: StringTablesSnapshot = 1,
-            packet: Packet = 2 propagate,
-        }
+        msg string_table: StringTablesSnapshot = 1,
+        msg packet: Packet = 2 propagate,
     }
 
     /// `DEM_Stop`: end-of-playback marker.
@@ -160,78 +122,56 @@ messages! { DEMO in "demo.proto";
     /// `DEM_SpawnGroups`: the net messages that load the spawn groups, one bit stream per entry.
     SpawnGroups<'a> = "CDemoSpawnGroups" {
         with_limits: limits;
-        repeated { msgs: &'a [u8] = 3 }
+        rep msgs: &'a [u8] = 3,
     }
 
     /// Initial spawn group metadata inside `DEM_Recovery`.
     InitialSpawnGroupEntry<'a> = "CDemoRecovery.DemoInitialSpawnGroupEntry" {
-        optional {
-            spawngrouphandle: u32 = 1,
-            was_created: bool = 2,
-        }
+        spawngrouphandle: u32 = 1,
+        was_created: bool = 2,
     }
 
     /// `DEM_Recovery`: spawn-group recovery metadata emitted during recording.
     Recovery<'a> = "CDemoRecovery" {
         with_limits: limits;
-        optional { spawn_group_message: &'a [u8] = 2 }
-        message { initial_spawn_group: InitialSpawnGroupEntry = 1 }
+        spawn_group_message: &'a [u8] = 2,
+        msg initial_spawn_group: InitialSpawnGroupEntry = 1,
     }
 
     /// `DEM_ConsoleCmd`: a console command recorded in the demo.
-    ConsoleCmd<'a> = "CDemoConsoleCmd" {
-        optional { cmdstring: &'a str = 1 }
-    }
+    ConsoleCmd<'a> = "CDemoConsoleCmd" { cmdstring: &'a str = 1 }
 
     /// `DEM_CustomData`: custom callback data recorded in the demo.
-    CustomData<'a> = "CDemoCustomData" {
-        optional {
-            callback_index: i32 = 1,
-            data: &'a [u8] = 2,
-        }
-    }
+    CustomData<'a> = "CDemoCustomData" { callback_index: i32 = 1, data: &'a [u8] = 2 }
 
     /// `DEM_CustomDataCallbacks`: names of custom data callbacks.
-    CustomDataCallbacks<'a> = "CDemoCustomDataCallbacks" {
-        repeated { save_id: &'a str = 1 }
-    }
+    CustomDataCallbacks<'a> = "CDemoCustomDataCallbacks" { rep save_id: &'a str = 1 }
 
     /// `DEM_UserCmd`: a recorded user input command.
-    UserCmd<'a> = "CDemoUserCmd" {
-        optional {
-            cmd_number: i32 = 1,
-            data: &'a [u8] = 2,
-        }
-    }
+    UserCmd<'a> = "CDemoUserCmd" { cmd_number: i32 = 1, data: &'a [u8] = 2 }
 
     /// `DEM_SaveGame`: an embedded save game snapshot.
     SaveGame<'a> = "CDemoSaveGame" {
-        optional {
-            data: &'a [u8] = 1,
-            steam_id: u64 as Fixed64 = 2,
-            signature: u64 as Fixed64 = 3,
-            version: i32 = 4,
-        }
+        data: &'a [u8] = 1,
+        steam_id: u64 as Fixed64 = 2,
+        signature: u64 as Fixed64 = 3,
+        version: i32 = 4,
     }
 
     /// `DEM_AnimationHeader`: animation stream header for an entity.
     AnimationHeader<'a> = "CDemoAnimationHeader" {
-        optional {
-            entity_id: i32 as Sint32 = 1,
-            tick: i32 = 2,
-            data: &'a [u8] = 3,
-        }
+        entity_id: i32 as Sint32 = 1,
+        tick: i32 = 2,
+        data: &'a [u8] = 3,
     }
 
     /// `DEM_AnimationData`: animation stream chunk for an entity.
     AnimationData<'a> = "CDemoAnimationData" {
-        optional {
-            entity_id: i32 as Sint32 = 1,
-            start_tick: i32 = 2,
-            end_tick: i32 = 3,
-            data: &'a [u8] = 4,
-            data_checksum: i64 = 5,
-        }
+        entity_id: i32 as Sint32 = 1,
+        start_tick: i32 = 2,
+        end_tick: i32 = 3,
+        data: &'a [u8] = 4,
+        data_checksum: i64 = 5,
     }
 }
 

@@ -20,30 +20,33 @@ messages! { SOUND_EVENTS in "gameevents.proto";
     /// A sound started by the server. Packed parameters can be read via [`Self::params`] or
     /// [`Self::position`].
     SoundEventStart<'a> = "CMsgSosStartSoundEvent" {
-        optional {
-            soundevent_guid: i32 = 1,
-            soundevent_hash: u32 as Fixed32 = 2,
-            source_entity_index: i32 = 3,
-            seed: i32 = 4,
-            packed_params: &'a [u8] = 5,
-            start_time: f32 = 6,
-        }
+        soundevent_guid: i32 = 1,
+        soundevent_hash: u32 as Fixed32 = 2,
+        source_entity_index: i32 = 3,
+        seed: i32 = 4,
+        packed_params: &'a [u8] = 5,
+        start_time: f32 = 6,
     }
+
     /// A sound stopped by its event GUID.
-    SoundEventStop = "CMsgSosStopSoundEvent" {
-        optional { soundevent_guid: i32 = 1 }
-    }
+    SoundEventStop = "CMsgSosStopSoundEvent" { soundevent_guid: i32 = 1 }
+
     /// A sound stopped by name hash, optionally bound to an entity.
     SoundEventStopHash = "CMsgSosStopSoundEventHash" {
-        optional { soundevent_hash: u32 as Fixed32 = 1, source_entity_index: i32 = 2 }
+        soundevent_hash: u32 as Fixed32 = 1,
+        source_entity_index: i32 = 2,
     }
+
     /// Packed parameter changes for a running sound.
     SoundEventParams<'a> = "CMsgSosSetSoundEventParams" {
-        optional { soundevent_guid: i32 = 1, packed_params: &'a [u8] = 5 }
+        soundevent_guid: i32 = 1,
+        packed_params: &'a [u8] = 5,
     }
+
     /// Packed fields for a sound-library stack.
     SoundEventStackFields<'a> = "CMsgSosSetLibraryStackFields" {
-        optional { stack_hash: u32 as Fixed32 = 1, packed_fields: &'a [u8] = 5 }
+        stack_hash: u32 as Fixed32 = 1,
+        packed_fields: &'a [u8] = 5,
     }
 }
 
@@ -65,41 +68,38 @@ impl<'a> PackedParam<'a> {
     /// Reads a 4-byte little-endian `f32` value.
     #[must_use]
     pub fn as_f32(&self) -> Option<f32> {
-        let bytes: [u8; 4] = self.data.try_into().ok()?;
-        Some(f32::from_le_bytes(bytes))
+        self.data.try_into().ok().map(f32::from_le_bytes)
     }
 
     /// Reads a 12-byte little-endian `[f32; 3]` vector value (such as `"public.position"`).
     #[must_use]
     pub fn as_vec3(&self) -> Option<[f32; 3]> {
-        if self.data.len() != 12 {
+        let ([x, y, z], []) = self.data.as_chunks::<4>() else {
             return None;
-        }
-        let x = f32::from_le_bytes(self.data[0..4].try_into().ok()?);
-        let y = f32::from_le_bytes(self.data[4..8].try_into().ok()?);
-        let z = f32::from_le_bytes(self.data[8..12].try_into().ok()?);
-        Some([x, y, z])
+        };
+        Some([
+            f32::from_le_bytes(*x),
+            f32::from_le_bytes(*y),
+            f32::from_le_bytes(*z),
+        ])
     }
 
     /// Reads a 4-byte little-endian `u32` value.
     #[must_use]
     pub fn as_u32(&self) -> Option<u32> {
-        let bytes: [u8; 4] = self.data.try_into().ok()?;
-        Some(u32::from_le_bytes(bytes))
+        self.data.try_into().ok().map(u32::from_le_bytes)
     }
 
     /// Reads a 4-byte little-endian `i32` value.
     #[must_use]
     pub fn as_i32(&self) -> Option<i32> {
-        let bytes: [u8; 4] = self.data.try_into().ok()?;
-        Some(i32::from_le_bytes(bytes))
+        self.data.try_into().ok().map(i32::from_le_bytes)
     }
 
     /// Reads an 8-byte little-endian `u64` value.
     #[must_use]
     pub fn as_u64(&self) -> Option<u64> {
-        let bytes: [u8; 8] = self.data.try_into().ok()?;
-        Some(u64::from_le_bytes(bytes))
+        self.data.try_into().ok().map(u64::from_le_bytes)
     }
 
     /// Reads a UTF-8 string value, stripping a trailing NUL byte if present.

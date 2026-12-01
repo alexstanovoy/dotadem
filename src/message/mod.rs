@@ -87,15 +87,15 @@ fn wrong_wire_type(field: u32, found: Value<'_>, expected: u8) -> Fault {
 
 /// Integers keep the low bits of their varint, as protobuf libraries do: a negative `int32` is
 /// sent as 10 bytes, and an `int32` field holding more than 32 bits is read truncated.
-macro_rules! varint_value {
-    ($($ty:ty => $proto:literal),+) => {$(
+macro_rules! field_value {
+    ($($ty:ty => ($proto:literal, $wire:ident, $pat:pat => $out:expr);)+) => {$(
         impl FieldValue<'_> for $ty {
             const PROTO_TYPE: &'static str = $proto;
-            const WIRE_TYPE: u8 = protobuf::VARINT;
+            const WIRE_TYPE: u8 = protobuf::$wire;
 
             fn from_value(field: u32, value: Value<'_>) -> Result<Self, Fault> {
                 match value {
-                    Value::Varint(number) => Ok(number as $ty),
+                    $pat => Ok($out),
                     other => Err(wrong_wire_type(field, other, Self::WIRE_TYPE)),
                 }
             }
@@ -103,42 +103,14 @@ macro_rules! varint_value {
     )+};
 }
 
-varint_value!(i32 => "int32", u32 => "uint32", u64 => "uint64", i64 => "int64");
-
-impl FieldValue<'_> for bool {
-    const PROTO_TYPE: &'static str = "bool";
-    const WIRE_TYPE: u8 = protobuf::VARINT;
-
-    fn from_value(field: u32, value: Value<'_>) -> Result<Self, Fault> {
-        match value {
-            Value::Varint(number) => Ok(number != 0),
-            other => Err(wrong_wire_type(field, other, Self::WIRE_TYPE)),
-        }
-    }
-}
-
-impl FieldValue<'_> for f32 {
-    const PROTO_TYPE: &'static str = "float";
-    const WIRE_TYPE: u8 = protobuf::FIXED32;
-
-    fn from_value(field: u32, value: Value<'_>) -> Result<Self, Fault> {
-        match value {
-            Value::Fixed32(bits) => Ok(f32::from_bits(bits)),
-            other => Err(wrong_wire_type(field, other, Self::WIRE_TYPE)),
-        }
-    }
-}
-
-impl FieldValue<'_> for f64 {
-    const PROTO_TYPE: &'static str = "double";
-    const WIRE_TYPE: u8 = protobuf::FIXED64;
-
-    fn from_value(field: u32, value: Value<'_>) -> Result<Self, Fault> {
-        match value {
-            Value::Fixed64(bits) => Ok(f64::from_bits(bits)),
-            other => Err(wrong_wire_type(field, other, Self::WIRE_TYPE)),
-        }
-    }
+field_value! {
+    i32 => ("int32", VARINT, Value::Varint(n) => n as i32);
+    u32 => ("uint32", VARINT, Value::Varint(n) => n as u32);
+    u64 => ("uint64", VARINT, Value::Varint(n) => n);
+    i64 => ("int64", VARINT, Value::Varint(n) => n as i64);
+    bool => ("bool", VARINT, Value::Varint(n) => n != 0);
+    f32 => ("float", FIXED32, Value::Fixed32(b) => f32::from_bits(b));
+    f64 => ("double", FIXED64, Value::Fixed64(b) => f64::from_bits(b));
 }
 
 impl<'a> FieldValue<'a> for &'a [u8] {
@@ -166,90 +138,34 @@ impl<'a> FieldValue<'a> for &'a str {
     }
 }
 
-macro_rules! fixed_value {
-    ($name:ident, $type:ty, $wire:ident, $variant:ident, $proto:literal) => {
+macro_rules! wire_wrapper {
+    ($($name:ident $(<$lt:lifetime>)? ($ty:ty) => ($proto:literal, $wire:ident, |$field:ident, $val:ident| $decode:expr);)+) => {$(
         #[derive(Clone, Copy, Debug)]
-        pub(crate) struct $name($type);
+        pub(crate) struct $name $(<$lt>)? ($ty);
 
-        impl From<$name> for $type {
-            fn from(value: $name) -> Self {
+        impl $(<$lt>)? From<$name $(<$lt>)?> for $ty {
+            fn from(value: $name $(<$lt>)?) -> Self {
                 value.0
             }
         }
 
-        impl FieldValue<'_> for $name {
+        impl<'a> FieldValue<'a> for $name $(<$lt>)? {
             const PROTO_TYPE: &'static str = $proto;
             const WIRE_TYPE: u8 = protobuf::$wire;
 
-            fn from_value(field: u32, value: Value<'_>) -> Result<Self, Fault> {
-                match value {
-                    Value::$variant(value) => Ok(Self(value)),
-                    other => Err(wrong_wire_type(field, other, Self::WIRE_TYPE)),
-                }
+            fn from_value($field: u32, $val: Value<'a>) -> Result<Self, Fault> {
+                $decode.map(Self)
             }
         }
-    };
+    )+};
 }
 
-fixed_value!(Fixed32, u32, FIXED32, Fixed32, "fixed32");
-fixed_value!(Fixed64, u64, FIXED64, Fixed64, "fixed64");
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Sfixed32(i32);
-
-impl From<Sfixed32> for i32 {
-    fn from(value: Sfixed32) -> Self {
-        value.0
-    }
-}
-
-impl FieldValue<'_> for Sfixed32 {
-    const PROTO_TYPE: &'static str = "sfixed32";
-    const WIRE_TYPE: u8 = protobuf::FIXED32;
-
-    fn from_value(field: u32, value: Value<'_>) -> Result<Self, Fault> {
-        match value {
-            Value::Fixed32(bits) => Ok(Self(bits as i32)),
-            other => Err(wrong_wire_type(field, other, Self::WIRE_TYPE)),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Sint32(i32);
-
-impl From<Sint32> for i32 {
-    fn from(value: Sint32) -> Self {
-        value.0
-    }
-}
-
-impl FieldValue<'_> for Sint32 {
-    const PROTO_TYPE: &'static str = "sint32";
-    const WIRE_TYPE: u8 = protobuf::VARINT;
-
-    fn from_value(field: u32, value: Value<'_>) -> Result<Self, Fault> {
-        let zigzag = u32::from_value(field, value)?;
-        Ok(Self((zigzag >> 1) as i32 ^ -((zigzag & 1) as i32)))
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct StringBytes<'a>(&'a [u8]);
-
-impl<'a> From<StringBytes<'a>> for &'a [u8] {
-    fn from(value: StringBytes<'a>) -> Self {
-        value.0
-    }
-}
-
-impl<'a> FieldValue<'a> for StringBytes<'a> {
-    const PROTO_TYPE: &'static str = "string";
-    const WIRE_TYPE: u8 = protobuf::LENGTH_DELIMITED;
-
-    fn from_value(field: u32, value: Value<'a>) -> Result<Self, Fault> {
-        <&[u8]>::from_value(field, value).map(Self)
-    }
+wire_wrapper! {
+    Fixed32(u32) => ("fixed32", FIXED32, |f, v| match v { Value::Fixed32(b) => Ok(b), o => Err(wrong_wire_type(f, o, Self::WIRE_TYPE)) });
+    Fixed64(u64) => ("fixed64", FIXED64, |f, v| match v { Value::Fixed64(b) => Ok(b), o => Err(wrong_wire_type(f, o, Self::WIRE_TYPE)) });
+    Sfixed32(i32) => ("sfixed32", FIXED32, |f, v| match v { Value::Fixed32(b) => Ok(b as i32), o => Err(wrong_wire_type(f, o, Self::WIRE_TYPE)) });
+    Sint32(i32) => ("sint32", VARINT, |f, v| u32::from_value(f, v).map(|z| (z >> 1) as i32 ^ -((z & 1) as i32)));
+    StringBytes<'a>(&'a [u8]) => ("string", LENGTH_DELIMITED, |f, v| <&[u8]>::from_value(f, v));
 }
 
 /// The values of one field of a message, in order, without reading them: its raw wire values.
@@ -292,6 +208,73 @@ impl<'a> Occurrences<'a> {
         }
         Ok(len)
     }
+
+    fn next_fused<T>(
+        &mut self,
+        failed: &mut bool,
+        decode: impl FnOnce(&'static str, u32, usize, Value<'a>) -> Result<T, MessageError>,
+    ) -> Option<Result<T, MessageError>> {
+        if *failed {
+            return None;
+        }
+        let (name, number) = (self.message, self.number);
+        let value = self
+            .next()?
+            .and_then(|(offset, value)| decode(name, number, offset, value));
+        *failed = value.is_err();
+        Some(value)
+    }
+}
+
+/// Shared state for packed-or-unpacked repeated scalar iterators. Ends after the first error.
+#[derive(Clone, Debug)]
+struct PackedStream<'a> {
+    occurrences: Occurrences<'a>,
+    packed: Cursor<'a>,
+    offset: usize,
+    failed: bool,
+}
+
+impl<'a> PackedStream<'a> {
+    fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
+        Self {
+            occurrences: Occurrences::new(message, raw, number),
+            packed: Cursor::new(&[]),
+            offset: 0,
+            failed: false,
+        }
+    }
+
+    fn next_with<T: FieldValue<'a>>(
+        &mut self,
+        mut read_packed: impl FnMut(&mut Cursor<'a>) -> Result<Value<'a>, Fault>,
+    ) -> Option<Result<T, MessageError>> {
+        if self.failed {
+            return None;
+        }
+        let (name, number) = (self.occurrences.message, self.occurrences.number);
+        let value = loop {
+            if self.packed.remaining() != 0 {
+                break read_packed(&mut self.packed);
+            }
+            let (offset, value) = match self.occurrences.next()? {
+                Ok(field) => field,
+                Err(error) => {
+                    self.failed = true;
+                    return Some(Err(error));
+                }
+            };
+            self.offset = offset;
+            match value {
+                Value::Bytes(bytes) => self.packed = Cursor::new(bytes),
+                value => break Ok(value),
+            }
+        }
+        .and_then(|value| T::from_value(number, value))
+        .map_err(|fault| MessageError::new(name, self.offset, fault));
+        self.failed = value.is_err();
+        Some(value)
+    }
 }
 
 /// The values of a repeated scalar field, in order. Ends after the first error.
@@ -325,16 +308,10 @@ impl<'a, T: FieldValue<'a>> Iterator for Repeated<'a, T> {
     type Item = Result<T, MessageError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.failed {
-            return None;
-        }
-        let name = self.occurrences.message;
-        let number = self.occurrences.number;
-        let value = self.occurrences.next()?.and_then(|(offset, value)| {
-            T::from_value(number, value).map_err(|fault| MessageError::new(name, offset, fault))
-        });
-        self.failed = value.is_err();
-        Some(value)
+        self.occurrences
+            .next_fused(&mut self.failed, |name, number, offset, value| {
+                T::from_value(number, value).map_err(|fault| MessageError::new(name, offset, fault))
+            })
     }
 }
 
@@ -344,49 +321,16 @@ impl<'a, T: FieldValue<'a>> FusedIterator for Repeated<'a, T> {}
 /// occurrences in the same message. Ends after the first error.
 #[derive(Clone, Debug)]
 pub struct PackedVarints<'a, T> {
-    occurrences: Occurrences<'a>,
-    packed: Cursor<'a>,
-    offset: usize,
-    failed: bool,
+    stream: PackedStream<'a>,
     marker: PhantomData<fn() -> T>,
 }
 
 impl<'a, T> PackedVarints<'a, T> {
     pub(crate) fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
         Self {
-            occurrences: Occurrences::new(message, raw, number),
-            packed: Cursor::new(&[]),
-            offset: 0,
-            failed: false,
+            stream: PackedStream::new(message, raw, number),
             marker: PhantomData,
         }
-    }
-}
-
-impl<'a, T: FieldValue<'a>> PackedVarints<'a, T> {
-    fn read(&mut self) -> Option<Result<T, MessageError>> {
-        let name = self.occurrences.message;
-        let number = self.occurrences.number;
-        let value = loop {
-            if self.packed.remaining() != 0 {
-                let value = self.packed.varint64("packed varint").map(Value::Varint);
-                break value;
-            }
-            let (offset, value) = match self.occurrences.next()? {
-                Ok(field) => field,
-                Err(error) => return Some(Err(error)),
-            };
-            self.offset = offset;
-            match value {
-                Value::Bytes(bytes) => self.packed = Cursor::new(bytes),
-                value => break Ok(value),
-            }
-        };
-        Some(
-            value
-                .and_then(|value| T::from_value(number, value))
-                .map_err(|fault| MessageError::new(name, self.offset, fault)),
-        )
     }
 }
 
@@ -394,12 +338,8 @@ impl<'a, T: FieldValue<'a>> Iterator for PackedVarints<'a, T> {
     type Item = Result<T, MessageError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.failed {
-            return None;
-        }
-        let value = self.read()?;
-        self.failed = value.is_err();
-        Some(value)
+        self.stream
+            .next_with(|cursor| cursor.varint64("packed varint").map(Value::Varint))
     }
 }
 
@@ -434,45 +374,14 @@ impl FusedIterator for PackedSint32<'_> {}
 /// occurrences in the same message. Ends after the first error.
 #[derive(Clone, Debug)]
 pub struct PackedFloats<'a> {
-    occurrences: Occurrences<'a>,
-    packed: Cursor<'a>,
-    offset: usize,
-    failed: bool,
+    stream: PackedStream<'a>,
 }
 
 impl<'a> PackedFloats<'a> {
     pub(crate) fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
         Self {
-            occurrences: Occurrences::new(message, raw, number),
-            packed: Cursor::new(&[]),
-            offset: 0,
-            failed: false,
+            stream: PackedStream::new(message, raw, number),
         }
-    }
-
-    fn read(&mut self) -> Option<Result<f32, MessageError>> {
-        let name = self.occurrences.message;
-        let number = self.occurrences.number;
-        let value = loop {
-            if self.packed.remaining() != 0 {
-                let value = self
-                    .packed
-                    .array::<4>("packed float")
-                    .map(|bytes| f32::from_bits(u32::from_le_bytes(bytes)));
-                break value;
-            }
-            let (offset, value) = match self.occurrences.next()? {
-                Ok(field) => field,
-                Err(error) => return Some(Err(error)),
-            };
-            self.offset = offset;
-            match value {
-                Value::Bytes(bytes) => self.packed = Cursor::new(bytes),
-                Value::Fixed32(bits) => break Ok(f32::from_bits(bits)),
-                other => break Err(wrong_wire_type(number, other, protobuf::FIXED32)),
-            }
-        };
-        Some(value.map_err(|fault| MessageError::new(name, self.offset, fault)))
     }
 }
 
@@ -480,12 +389,11 @@ impl Iterator for PackedFloats<'_> {
     type Item = Result<f32, MessageError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.failed {
-            return None;
-        }
-        let value = self.read()?;
-        self.failed = value.is_err();
-        Some(value)
+        self.stream.next_with(|cursor| {
+            cursor
+                .array::<4>("packed float")
+                .map(|bytes| Value::Fixed32(u32::from_le_bytes(bytes)))
+        })
     }
 }
 
@@ -523,18 +431,12 @@ impl<'a, T: Decode<'a>> Iterator for Submessages<'a, T> {
     type Item = Result<T, MessageError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.failed {
-            return None;
-        }
-        let name = self.occurrences.message;
-        let number = self.occurrences.number;
-        let value = self.occurrences.next()?.and_then(|(offset, value)| {
-            let bytes = <&[u8]>::from_value(number, value)
-                .map_err(|fault| MessageError::new(name, offset, fault))?;
-            T::decode(bytes)
-        });
-        self.failed = value.is_err();
-        Some(value)
+        self.occurrences
+            .next_fused(&mut self.failed, |name, number, offset, value| {
+                let bytes = <&[u8]>::from_value(number, value)
+                    .map_err(|fault| MessageError::new(name, offset, fault))?;
+                T::decode(bytes)
+            })
     }
 }
 

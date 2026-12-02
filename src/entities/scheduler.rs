@@ -227,8 +227,7 @@ mod tests {
         out
     }
 
-    #[test]
-    fn deferred_alternate_baselines_compact_retained_capacity_within_budget() {
+    fn empty_tracker(limits: Limits) -> Entities {
         let serializers = Serializers::from_bytes(&[]).unwrap();
         let classes = Classes::new(
             &serializers,
@@ -236,14 +235,15 @@ mod tests {
             1,
         )
         .unwrap();
-        let mut entities = Entities::with_limits(
-            serializers,
-            classes,
-            Limits {
-                max_deferred_bytes: 64,
-                ..Limits::DEFAULT
-            },
-        );
+        Entities::with_limits(serializers, classes, limits)
+    }
+
+    #[test]
+    fn deferred_alternate_baselines_compact_retained_capacity_within_budget() {
+        let mut entities = empty_tracker(Limits {
+            max_deferred_bytes: 64,
+            ..Limits::DEFAULT
+        });
         // 128 repeated assignments collapse to 1 exact-sized Box slice entry (<= 64 bytes).
         let repeated = packet_with_alternates(&vec![(0, 1); 128]);
         let body = Body::read(&PacketEntities::decode(&repeated).unwrap()).unwrap();
@@ -262,5 +262,87 @@ mod tests {
             *err.fault,
             EntityFault::TooManyDeferredBytes { limit: 64 }
         ));
+    }
+
+    #[test]
+    fn alternate_baselines_validate_index_and_count_before_deduplicating() {
+        let max = MAX_ENTITIES as u64;
+        let out_of_range = packet_with_alternates(&[(max, 1)]);
+        let error = Body::read(&PacketEntities::decode(&out_of_range).unwrap()).unwrap_err();
+        assert!(matches!(*error.fault, EntityFault::EntityIndex { index } if index == max as i64));
+
+        let mut entries = vec![(max - 1, 2); MAX_ENTITIES];
+        entries.push((0, 1));
+        let exact = packet_with_alternates(&entries[..MAX_ENTITIES]);
+        let body = Body::read(&PacketEntities::decode(&exact).unwrap()).unwrap();
+        assert_eq!(
+            body.alternate_baseline_for(MAX_ENTITIES as u32 - 1),
+            Some(Some(2))
+        );
+
+        let over = packet_with_alternates(&entries);
+        let error = Body::read(&PacketEntities::decode(&over).unwrap()).unwrap_err();
+        assert!(matches!(
+            *error.fault,
+            EntityFault::TooManyValues {
+                limit: MAX_ENTITIES
+            }
+        ));
+    }
+
+    #[test]
+    fn stale_delta_refunds_capacity_and_current_tick_delta_stays_ready() {
+        let mut entities = empty_tracker(Limits {
+            max_deferred_packets: 1,
+            max_deferred_bytes: 4,
+            ..Limits::DEFAULT
+        });
+        let bytes = [0x18, 1, 0x30, 2, 0x3a, 4, 0, 0, 0, 0];
+        let packet = PacketEntities::decode(&bytes).unwrap();
+        let tables = StringTables::default();
+        entities
+            .defer(Body::read(&packet).unwrap(), 3, false)
+            .unwrap();
+        assert!(matches!(
+            *entities
+                .defer(Body::read(&packet).unwrap(), 4, false)
+                .unwrap_err()
+                .fault,
+            EntityFault::TooManyDeferred { limit: 1 }
+        ));
+        entities.entities_tick = Some(4);
+        assert!(!entities.drain_deferred(&tables, None, false).unwrap());
+        assert_eq!(entities.deferred_bytes, 0);
+
+        entities
+            .defer(Body::read(&packet).unwrap(), 4, true)
+            .unwrap();
+        assert!(!entities.drain_deferred(&tables, Some(4), true).unwrap());
+        assert_eq!(entities.deferred_bytes, 4);
+        assert!(entities.drain_deferred(&tables, Some(5), true).unwrap());
+        assert_eq!(entities.deferred_bytes, 0);
+        assert_eq!(entities.server_tick, 4);
+    }
+
+    #[test]
+    fn failed_deferred_packet_reinstates_its_byte_reservation() {
+        let mut entities = empty_tracker(Limits {
+            max_deferred_bytes: 4,
+            ..Limits::DEFAULT
+        });
+        // A four-byte stream starts with an update of an entity that does not exist.
+        let bytes = [0x10, 1, 0x18, 1, 0x30, 1, 0x3a, 4, 0, 0, 0, 0];
+        let packet = PacketEntities::decode(&bytes).unwrap();
+        entities
+            .defer(Body::read(&packet).unwrap(), 2, true)
+            .unwrap();
+        entities.entities_tick = Some(1);
+        let error = entities
+            .drain_deferred(&StringTables::default(), None, true)
+            .unwrap_err();
+        assert!(matches!(*error.fault, EntityFault::MissingEntity));
+        assert_eq!(entities.deferred_bytes, 4);
+        assert_eq!(entities.server_tick(), 0);
+        assert_eq!(entities.deferred.front().unwrap().tick, 2);
     }
 }

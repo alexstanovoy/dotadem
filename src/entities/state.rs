@@ -627,4 +627,270 @@ mod tests {
         );
         budget.release(1, usize::MAX);
     }
+
+    fn prepare(state: &State, writes: &[(&[u16], Write)]) -> Result<PreparedEdits, OverBudget> {
+        let mut edits = Edits::default();
+        let mut staged = StagingReservation::new(state.budget());
+        let mut position = 0;
+        for (components, write) in writes {
+            let path = path(components);
+            state.stage_item(
+                Item {
+                    key: pack(&path),
+                    depth: path.depth(),
+                    write: write.clone(),
+                },
+                &mut position,
+                &mut edits,
+                &mut staged,
+            )?;
+        }
+        edits.prepare(state, staged)
+    }
+
+    #[test]
+    fn adjacent_subtree_removals_keep_boundary_values_and_allow_reinsertion() {
+        let budget = Budget::new(8, usize::MAX);
+        let mut state = State::new(&budget);
+        let fixed = Write::Pointer(true);
+        prepare(
+            &state,
+            &[
+                (&[1], fixed.clone()),
+                (&[1, 0], Write::Value(Value::U32(10))),
+                (&[2], fixed),
+                (&[2, 0], Write::Value(Value::U32(20))),
+                (&[3], Write::Value(Value::U32(30))),
+            ],
+        )
+        .unwrap()
+        .commit(&mut state);
+
+        prepare(
+            &state,
+            &[
+                (&[0], Write::Value(Value::U32(4))),
+                (&[1], Write::Pointer(false)),
+                (&[2], Write::Pointer(false)),
+                (&[2, 0], Write::Value(Value::U32(25))),
+                (&[3], Write::Value(Value::U32(31))),
+                (&[4], Write::Value(Value::U32(40))),
+            ],
+        )
+        .unwrap()
+        .commit(&mut state);
+        assert_eq!(
+            state
+                .iter()
+                .map(|(path, value)| (path, value.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (path(&[0]), Value::U32(4)),
+                (path(&[2, 0]), Value::U32(25)),
+                (path(&[3]), Value::U32(31)),
+                (path(&[4]), Value::U32(40)),
+            ]
+        );
+        assert_eq!(state.keys.capacity(), 4);
+        assert_eq!(state.values.capacity(), 4);
+    }
+
+    #[test]
+    fn dropping_prepared_edits_refunds_values_and_payload_bytes() {
+        let payload: Arc<[u8]> = Arc::from(b"owner".as_slice());
+        let cost = ENTRY_BASE_BYTES + payload.len();
+        let budget = Budget::new(1, cost);
+        let mut state = State::new(&budget);
+        let writes = [(&[3u16][..], Write::Value(Value::String(payload)))];
+
+        let edits = prepare(&state, &writes).unwrap();
+        assert_eq!(budget.remaining_bytes(), 0);
+        assert_eq!(budget.reserve(1, 0), Err(OverBudget::Values { limit: 1 }));
+        assert_eq!(state.len(), 0);
+
+        drop(edits);
+        assert_eq!(budget.remaining_bytes(), cost);
+        prepare(&state, &writes).unwrap().commit(&mut state);
+        assert_eq!(
+            state.get(&path(&[3])).and_then(Value::as_str),
+            Some("owner")
+        );
+        assert_eq!(budget.remaining_bytes(), 0);
+
+        drop(state);
+        assert_eq!(budget.remaining_bytes(), cost);
+        let _ = prepare(&State::new(&budget), &writes).unwrap();
+    }
+
+    #[test]
+    fn vector_shrink_preserves_children_below_length_and_handles_maximum_index() {
+        let budget = Budget::new(8, usize::MAX);
+        let mut state = State::new(&budget);
+        prepare(
+            &state,
+            &[
+                (&[1], Write::VectorLength(4096)),
+                (&[1, 0], Write::Value(Value::U32(1))),
+                (&[1, 4095], Write::Value(Value::U32(4096))),
+                (&[2], Write::Value(Value::U32(5))),
+            ],
+        )
+        .unwrap()
+        .commit(&mut state);
+        assert_eq!(state.get(&path(&[1, 4095])), Some(&Value::U32(4096)));
+
+        prepare(&state, &[(&[1], Write::VectorLength(4095))])
+            .unwrap()
+            .commit(&mut state);
+        assert_eq!(state.get(&path(&[1, 4095])), None);
+        assert_eq!(state.get(&path(&[1, 0])), Some(&Value::U32(1)));
+        assert_eq!(state.get(&path(&[2])), Some(&Value::U32(5)));
+
+        prepare(&state, &[(&[1], Write::VectorLength(0))])
+            .unwrap()
+            .commit(&mut state);
+        assert_eq!(state.get(&path(&[1])), Some(&Value::U32(0)));
+        assert_eq!(state.get(&path(&[1, 0])), None);
+    }
+
+    #[test]
+    fn deepest_path_has_no_child_and_highest_valid_child_fits() {
+        let deep = path(&[0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(child_key(pack(&deep), deep.depth(), 0), None);
+        let parent = path(&[0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            child_key(pack(&parent), parent.depth(), 15).map(unpack),
+            Some(path(&[0, 0, 0, 0, 0, 0, 15]))
+        );
+        assert_eq!(child_key(pack(&parent), parent.depth(), 16), None);
+    }
+
+    #[test]
+    fn transform_charges_all_six_components_against_entity_bytes() {
+        let cost = ENTRY_BASE_BYTES + 6 * std::mem::size_of::<f32>();
+        let value = Value::Transform(Arc::new([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+        let budget = Budget::new(1, cost - 1);
+        let writes = [(&[0u16][..], Write::Value(value))];
+        assert_eq!(
+            prepare(&State::new(&budget), &writes).unwrap_err(),
+            OverBudget::Bytes { limit: cost - 1 }
+        );
+        assert_eq!(budget.remaining_bytes(), cost - 1);
+
+        let budget = Budget::new(1, cost);
+        let mut state = State::new(&budget);
+        prepare(&state, &writes).unwrap().commit(&mut state);
+        assert_eq!(budget.remaining_bytes(), 0);
+        assert_eq!(
+            state.get(&path(&[0])).and_then(Value::as_transform),
+            Some([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        );
+    }
+
+    #[test]
+    fn recycling_releases_oversized_buffers_for_each_edit_kind() {
+        let mut edits = Edits {
+            updates: Vec::with_capacity(33),
+            inserts: Vec::with_capacity(33),
+            drops: Vec::with_capacity(33),
+        };
+        assert!(!edits.retain_capacity(32));
+        assert_eq!(
+            (
+                edits.updates.capacity(),
+                edits.inserts.capacity(),
+                edits.drops.capacity()
+            ),
+            (0, 0, 0)
+        );
+
+        let mut edits = Edits {
+            updates: Vec::with_capacity(32),
+            inserts: Vec::with_capacity(32),
+            drops: Vec::with_capacity(32),
+        };
+        assert!(edits.retain_capacity(32));
+        assert_eq!(
+            (
+                edits.updates.capacity(),
+                edits.inserts.capacity(),
+                edits.drops.capacity()
+            ),
+            (32, 32, 32)
+        );
+    }
+
+    #[test]
+    fn rejecting_an_edit_refunds_the_prefix_and_leaves_unset_vectors_absent() {
+        let budget = Budget::new(2, ENTRY_BASE_BYTES);
+        let mut state = State::new(&budget);
+        let writes = [
+            (&[1u16][..], Write::Value(Value::U32(10))),
+            (&[2u16][..], Write::Value(Value::U32(20))),
+        ];
+        assert_eq!(
+            prepare(&state, &writes).unwrap_err(),
+            OverBudget::Bytes {
+                limit: ENTRY_BASE_BYTES
+            }
+        );
+        assert_eq!(budget.remaining_bytes(), ENTRY_BASE_BYTES);
+        assert_eq!(state.len(), 0);
+
+        prepare(&state, &[(&[0], Write::VectorLength(0))])
+            .unwrap()
+            .commit(&mut state);
+        assert_eq!(state.get(&path(&[0])), None);
+        prepare(&state, &writes[..1]).unwrap().commit(&mut state);
+        assert_eq!(state.get(&path(&[1])), Some(&Value::U32(10)));
+    }
+
+    #[test]
+    fn recycled_edits_use_any_available_buffer() {
+        let mut updates = Edits {
+            updates: Vec::with_capacity(4),
+            ..Edits::default()
+        };
+        let mut drops = Edits {
+            drops: Vec::with_capacity(4),
+            ..Edits::default()
+        };
+        assert!(updates.retain_capacity(32));
+        assert!(drops.retain_capacity(32));
+    }
+
+    #[test]
+    fn drop_ranges_are_sorted_and_merge_at_shared_boundaries() {
+        let mut edits = Edits::default();
+        edits.drop(1..3);
+        edits.drop(5..7);
+        edits.drop(8..9);
+        assert_eq!(edits.drops, [1..3, 5..7, 8..9]);
+        edits.drop(3..5);
+        edits.drop(9..9);
+        assert_eq!(edits.drops, [1..7, 8..9]);
+        assert!(edits.drops_position(1));
+        assert!(!edits.drops_position(7));
+        assert!(edits.drops_position(8));
+    }
+
+    #[test]
+    fn overwriting_at_value_limit_refunds_staged_or_replaced_bytes() {
+        let budget = Budget::new(1, 2 * ENTRY_BASE_BYTES);
+        let mut state = State::new(&budget);
+        prepare(&state, &[(&[0], Write::Value(Value::U32(1)))])
+            .unwrap()
+            .commit(&mut state);
+        let replacement = [(&[0u16][..], Write::Value(Value::U32(2)))];
+
+        let pending = prepare(&state, &replacement).unwrap();
+        assert_eq!(budget.remaining_bytes(), 0);
+        drop(pending);
+        assert_eq!(budget.remaining_bytes(), ENTRY_BASE_BYTES);
+        assert_eq!(state.get(&path(&[0])), Some(&Value::U32(1)));
+
+        prepare(&state, &replacement).unwrap().commit(&mut state);
+        assert_eq!(budget.remaining_bytes(), ENTRY_BASE_BYTES);
+        assert_eq!(state.get(&path(&[0])), Some(&Value::U32(2)));
+    }
 }

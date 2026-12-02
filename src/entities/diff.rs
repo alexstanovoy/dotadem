@@ -84,3 +84,40 @@ fn same_value(a: &Value, b: &Value) -> bool {
         _ => a == b,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recreation_treats_nan_payloads_as_equal_and_preserves_signed_zero() {
+        let other_nan = f32::from_bits(0xffc0_0012);
+        for (before, equal, changed) in [
+            (Value::F32(f32::NAN), Value::F32(other_nan), Value::F32(1.0)),
+            (Value::F32(0.0), Value::F32(0.0), Value::F32(-0.0)),
+            (
+                Value::Vector2([f32::NAN, 0.0]),
+                Value::Vector2([other_nan, 0.0]),
+                Value::Vector2([other_nan, -0.0]),
+            ),
+            (
+                Value::Vector3([2.0, f32::NAN, 0.0]),
+                Value::Vector3([2.0, other_nan, 0.0]),
+                Value::Vector3([2.0, other_nan, -0.0]),
+            ),
+            (
+                Value::Vector4([1.0, 2.0, f32::NAN, 0.0]),
+                Value::Vector4([1.0, 2.0, other_nan, 0.0]),
+                Value::Vector4([1.0, 2.0, other_nan, -0.0]),
+            ),
+            (
+                Value::Transform(std::sync::Arc::new([1.0, 2.0, 3.0, 4.0, f32::NAN, 0.0])),
+                Value::Transform(std::sync::Arc::new([1.0, 2.0, 3.0, 4.0, other_nan, 0.0])),
+                Value::Transform(std::sync::Arc::new([1.0, 2.0, 3.0, 4.0, other_nan, -0.0])),
+            ),
+        ] {
+            assert!(same_value(&before, &equal), "{before:?}, {equal:?}");
+            assert!(!same_value(&before, &changed), "{before:?}, {changed:?}");
+        }
+    }
+}

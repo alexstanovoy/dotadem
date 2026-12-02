@@ -242,3 +242,112 @@ pub(super) fn read_update(
     scratch.recycle(edits.commit(state));
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entities::state::Budget;
+
+    fn insert_buffer(entries: u16) -> Edits {
+        let budget = Budget::new(usize::MAX, usize::MAX);
+        let mut state = State::new(&budget);
+        let mut edits = Edits::default();
+        let mut staged = StagingReservation::new(&budget);
+        let mut position = 0;
+        for index in 0..entries {
+            state
+                .stage_item(
+                    Item {
+                        key: pack(&FieldPath::new(&[index]).unwrap()),
+                        depth: 1,
+                        write: Write::Value(Value::U32(u32::from(index))),
+                    },
+                    &mut position,
+                    &mut edits,
+                    &mut staged,
+                )
+                .unwrap();
+        }
+        edits.prepare(&state, staged).unwrap().commit(&mut state)
+    }
+
+    #[test]
+    fn scratch_retains_small_edit_buffers_up_to_the_count_limit() {
+        let mut scratch = Scratch::default();
+        scratch.recycle(Edits::default());
+        scratch.recycle(insert_buffer(33));
+        assert!(scratch.recycled_edits.is_empty());
+
+        for _ in 0..513 {
+            scratch.recycle(insert_buffer(1));
+        }
+        assert_eq!(scratch.recycled_edits.len(), 512);
+    }
+
+    #[test]
+    fn scratch_resets_alternatives_and_releases_only_large_buffers() {
+        for capacity in [64, 65] {
+            let mut scratch = Scratch {
+                alternatives: Vec::with_capacity(capacity),
+                ..Scratch::default()
+            };
+            scratch.alternatives.push((1, Some(2)));
+            scratch.trim();
+            assert!(scratch.alternatives.is_empty());
+            assert_eq!(
+                scratch.alternatives.capacity(),
+                if capacity == 64 { 64 } else { 0 }
+            );
+        }
+    }
+
+    #[test]
+    fn vector_capacity_follows_next_path_component_and_ends_at_maximum_depth() {
+        assert_eq!(vector_limit(1), 4096);
+        assert_eq!(vector_limit(2), 2048);
+        assert_eq!(vector_limit(MAX_DEPTH - 1), 16);
+        assert_eq!(vector_limit(MAX_DEPTH), 0);
+    }
+
+    #[test]
+    fn value_limits_distinguish_declared_blob_cap_from_remaining_budget() {
+        let path = FieldPath::new(&[3]).unwrap();
+        let budget = Budget::new(1, ENTRY_BASE_BYTES + 3);
+        let staged = StagingReservation::new(&budget);
+        let decode = |bytes| {
+            decode_bounded_value(
+                &Decoder::Blob,
+                &mut BitReader::new(bytes),
+                2,
+                path,
+                &staged,
+                10,
+            )
+        };
+        assert!(matches!(
+            decode(&[4]),
+            Err(EntityFault::TooManyBytes { limit }) if limit == ENTRY_BASE_BYTES + 3
+        ));
+        assert!(matches!(
+            decode(&[0x81, 0x80, 0x40]),
+            Err(EntityFault::Value {
+                number: 2,
+                path: actual,
+                fault: Fault::BlobTooLarge { size: 1_048_577, limit: 1_048_576 }
+            }) if actual == path
+        ));
+    }
+
+    #[test]
+    fn value_limits_report_string_exhausting_remaining_state_bytes() {
+        let path = FieldPath::new(&[3]).unwrap();
+        let budget = Budget::new(1, ENTRY_BASE_BYTES + 3);
+        let staged = StagingReservation::new(&budget);
+        assert!(matches!(
+            decode_bounded_value(
+                &Decoder::String, &mut BitReader::new(b"abcd\0"), 2, path, &staged, 10
+            ),
+            Err(EntityFault::TooManyBytes { limit }) if limit == ENTRY_BASE_BYTES + 3
+        ));
+    }
+}

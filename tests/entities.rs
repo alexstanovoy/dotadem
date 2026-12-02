@@ -689,6 +689,10 @@ fn polymorphic_pointers_select_switch_clear_and_reject_invalid_alternatives() {
         "no field named \"m_flB\" at name segment 1"
     );
 
+    w.apply_entries(None, &[(0, Entry::update(&[(&[0, 0], Signed(9))]))])
+        .unwrap();
+    assert_eq!(w.entities.get(0).unwrap().i32(&fp(&[0, 0])), Some(9));
+
     w.set_tick(2);
     w.apply_entries(
         None,
@@ -1346,6 +1350,67 @@ fn failed_snapshot_does_not_consume_class_baseline_budget() {
 }
 
 #[test]
+fn handles_round_trip_raw_slot_and_serial() {
+    let handle = Handle::from_raw(0x48d_4123);
+    assert_eq!(handle.raw(), 0x48d_4123);
+    assert_eq!((handle.index(), handle.serial()), (0x123, 0x1235));
+    assert_eq!(Handle::new(0x123, 0x1235), handle);
+}
+
+#[test]
+fn entity_value_count_and_indices_include_retained_inactive_entities() {
+    let mut w = world();
+    w.apply_entries(
+        None,
+        &[(4, thing(7, &[])), (9, thing(8, &[(HEALTH, Signed(42))]))],
+    )
+    .unwrap();
+    w.set_tick(2);
+    w.apply_entries(Some(1), &[(9, Entry::Leave)]).unwrap();
+    let entries: Vec<_> = w
+        .entities
+        .iter()
+        .map(|entity| (entity.index(), entity.is_empty(), entity.is_active()))
+        .collect();
+    assert_eq!(entries, [(4, true, true), (9, false, false)]);
+    let entity = w.entities.get(9).unwrap();
+    assert_eq!(w.entities.class_of(entity).unwrap().name(), "CThing");
+    assert_eq!(w.entities.get(9).unwrap().i32(&fp(HEALTH)), Some(42));
+}
+
+#[test]
+fn events_distinguish_slot_class_serial_kind_and_packet_generation() {
+    let mut w = world();
+    w.apply_entries(None, &[(3, thing(21, &[]))]).unwrap();
+    let created = w.entities.events()[0];
+    assert_ne!(created, w.entities.events()[1]);
+    assert!(format!("{created:?}").starts_with("Event { kind: Created, index: 3, serial: 21"));
+
+    let mut different_index = created;
+    different_index.index = 4;
+    let mut different_serial = created;
+    different_serial.serial = 22;
+    let mut different_class = created;
+    different_class.class_id = STATS;
+    for other in [different_index, different_serial, different_class] {
+        assert_ne!(created, other);
+    }
+
+    w.set_tick(2);
+    let update = [(3, Entry::update(&[(HEALTH, Signed(15))]))];
+    w.apply_entries(Some(1), &update).unwrap();
+    let first = w.entities.events()[0];
+    w.set_tick(3);
+    w.apply_entries(Some(2), &update).unwrap();
+    assert_ne!(first, w.entities.events()[0]);
+    assert!(w.entities.changed_paths(&first).is_empty());
+    assert_eq!(
+        w.entities.changed_paths(&w.entities.events()[0]),
+        [fp(HEALTH)]
+    );
+}
+
+#[test]
 fn updating_baseline_revision_releases_the_old_cache_before_decoding() {
     let (serializers, classes) = layout();
     let mut w = World::new(
@@ -1363,6 +1428,329 @@ fn updating_baseline_revision_releases_the_old_cache_before_decoding() {
     replace_baseline(&mut w, 0, THING, &update_bytes(&[(HEALTH, Signed(30))]));
     w.apply_entries(None, &[(1, thing(1, &[]))]).unwrap();
     assert_eq!(w.entities.get(1).unwrap().i32(&fp(HEALTH)), Some(30));
+}
+
+#[test]
+fn equally_timed_deferred_deltas_keep_wire_order_and_separate_changed_paths() {
+    let mut w = world();
+    w.set_tick(10);
+    w.apply_entries(None, &[(3, thing(7, &[]))]).unwrap();
+
+    let mut pending = w.delta_packet(12);
+    pending.server_tick = Some(13);
+    w.apply(&pending.bytes(&[(3, Entry::update(&[(HEALTH, Signed(11))]))], &[]))
+        .unwrap();
+    w.apply(&pending.bytes(
+        &[(
+            3,
+            Entry::update(&[(HEALTH, Signed(22)), (MANA, Float(8.0))]),
+        )],
+        &[],
+    ))
+    .unwrap();
+    assert!(w.entities.events().is_empty());
+
+    let mut base = w.delta_packet(10);
+    base.server_tick = Some(12);
+    w.apply(&base.bytes(&[(3, Entry::update(&[(NAME, Text("base"))]))], &[]))
+        .unwrap();
+    let entity = w.entities.get(3).unwrap();
+    assert_eq!(entity.i32(&fp(HEALTH)), Some(22));
+    assert_eq!(w.entities.server_tick(), 13);
+    let paths: Vec<_> = w
+        .entities
+        .events()
+        .iter()
+        .map(|event| w.entities.changed_paths(event).to_vec())
+        .collect();
+    assert_eq!(
+        paths,
+        [vec![fp(NAME)], vec![fp(HEALTH)], vec![fp(HEALTH), fp(MANA)]]
+    );
+    assert_ne!(w.entities.events()[1], w.entities.events()[2]);
+}
+
+#[test]
+fn deferred_failure_keeps_earlier_commits_and_requeues_the_rejected_delta() {
+    let mut w = world();
+    w.set_tick(10);
+    w.apply_entries(None, &[(3, thing(7, &[(HEALTH, Signed(10))]))])
+        .unwrap();
+    let mut pending = w.delta_packet(12);
+    pending.server_tick = Some(14);
+    w.apply(&pending.bytes(
+        &[
+            (3, Entry::update(&[(HEALTH, Signed(90))])),
+            (9, Entry::update(&[])),
+        ],
+        &[],
+    ))
+    .unwrap();
+
+    let mut trigger = w.delta_packet(10);
+    trigger.server_tick = Some(12);
+    let packet = trigger.bytes(&[(3, Entry::update(&[(HEALTH, Signed(20))]))], &[]);
+    let error = w.apply(&packet).unwrap_err();
+    assert!(error.starts_with("entities, entity 9 at bit "));
+    assert!(error.ends_with("an update is for an entity that does not exist"));
+    assert_eq!(w.entities.get(3).unwrap().i32(&fp(HEALTH)), Some(20));
+    assert_eq!(w.entities.server_tick(), 12);
+    assert_eq!(w.events(), [(EventKind::Updated, 3, 7)]);
+
+    let mut next = w.delta_packet(12);
+    next.server_tick = Some(15);
+    assert_eq!(w.apply(&next.bytes(&[], &[])).unwrap_err(), error);
+    assert_eq!(w.entities.get(3).unwrap().i32(&fp(HEALTH)), Some(20));
+    assert_eq!(w.entities.server_tick(), 12);
+}
+
+#[test]
+fn snapshot_tracks_presence_across_slots_and_bitset_word_boundaries() {
+    let mut w = world();
+    let initial = [1, 63, 64, 65, 127, 128, 129, 16382]
+        .map(|index| (index, thing(index, &[(HEALTH, Signed(1))])));
+    w.apply_entries(None, &initial).unwrap();
+
+    let keep = [63, 64, 129, 16382].map(|index| (index, thing(index, &[])));
+    let snapshot = w.packet().bytes(&keep, &[]);
+    w.apply_snapshot(&snapshot).unwrap();
+    assert_eq!(
+        w.entities
+            .iter()
+            .map(dotadem::Entity::index)
+            .collect::<Vec<_>>(),
+        [63, 64, 129, 16382]
+    );
+}
+
+#[test]
+fn deletion_list_checks_count_before_reading_indices_and_accepts_exact_limit() {
+    let mut w = world();
+    w.apply_entries(None, &[(0, thing(1, &[]))]).unwrap();
+    let mut delta = w.delta_packet(1);
+    delta.server_tick = Some(2);
+
+    let max = dotadem::entities::MAX_ENTITIES;
+    let mut overflow = BitWriter::default();
+    overflow.ubitvar(max as u32 + 1);
+    let packet = delta.bytes_of(0, overflow.finish());
+    let error = w
+        .entities
+        .apply(&PacketEntities::decode(&packet).unwrap(), &w.tables)
+        .unwrap_err();
+    assert!(matches!(*error.fault, EntityFault::Deletions { count } if count == max as u32 + 1));
+    assert_eq!(error.bit, Some(0));
+    assert!(w.entities.get(0).is_some());
+
+    let deletions: Vec<_> = (0..max as u32).collect();
+    let packet = delta.bytes(&[], &deletions);
+    w.apply(&packet).unwrap();
+    assert!(w.entities.get(0).is_none());
+    assert_eq!(
+        w.events(),
+        [(EventKind::Left, 0, 1), (EventKind::Deleted, 0, 1)]
+    );
+}
+
+#[test]
+fn deferred_arrival_retains_events_applied_while_draining_older_ready_delta() {
+    let mut w = world();
+    baseline_table(&mut w, &[(THING, vec![0xff, 0xff])]);
+    w.set_tick(10);
+    w.apply_entries(None, &[]).unwrap();
+    let mut waiting = w.delta_packet(12);
+    waiting.server_tick = Some(13);
+    w.apply(&waiting.bytes(&[(3, thing(7, &[]))], &[])).unwrap();
+
+    let mut base = w.delta_packet(10);
+    base.server_tick = Some(12);
+    assert!(
+        w.apply(&base.bytes(&[], &[]))
+            .unwrap_err()
+            .contains("in its baseline")
+    );
+    assert!(w.entities.get(3).is_none());
+
+    replace_baseline(&mut w, 0, THING, &update_bytes(&[(HEALTH, Signed(8))]));
+    let mut later = w.delta_packet(16);
+    later.server_tick = Some(15);
+    w.apply(&later.bytes(&[], &[])).unwrap();
+    assert_eq!(w.entities.get(3).unwrap().i32(&fp(HEALTH)), Some(8));
+    assert_eq!(w.entities.server_tick(), 13);
+    assert_eq!(
+        w.events(),
+        [(EventKind::Created, 3, 7), (EventKind::Entered, 3, 7)]
+    );
+}
+
+#[test]
+fn baseline_switch_from_set_one_copies_untouched_and_stores_created_and_recreated() {
+    let mut w = world();
+    let mut initial = w.packet();
+    initial.update_baseline = true;
+    w.apply(&initial.bytes(
+        &[
+            (0, thing(1, &[(HEALTH, Signed(10))])),
+            (1, thing(1, &[(HEALTH, Signed(40))])),
+        ],
+        &[],
+    ))
+    .unwrap();
+
+    let mut switch = w.delta_packet(1);
+    switch.server_tick = Some(2);
+    switch.update_baseline = true;
+    switch.baseline = 1;
+    w.apply(&switch.bytes(
+        &[
+            (0, thing(1, &[(HEALTH, Signed(20))])),
+            (2, thing(1, &[(HEALTH, Signed(30))])),
+        ],
+        &[],
+    ))
+    .unwrap();
+
+    let mut read_set_zero = w.delta_packet(2);
+    read_set_zero.server_tick = Some(3);
+    w.apply(&read_set_zero.bytes(
+        &[(0, thing(1, &[])), (1, thing(1, &[])), (2, thing(1, &[]))],
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(
+        [0, 1, 2].map(|index| w.entities.get(index).unwrap().i32(&fp(HEALTH))),
+        [Some(20), Some(40), Some(30)]
+    );
+}
+
+#[test]
+fn trailing_deletion_targets_old_slot_occupant_after_create_replaces_it() {
+    for (class, serial) in [(THING, 8), (STATS, 7)] {
+        let mut w = world();
+        w.apply_entries(None, &[(3, thing(7, &[]))]).unwrap();
+
+        let mut delta = w.delta_packet(1);
+        delta.server_tick = Some(2);
+        w.apply(&delta.bytes(&[(3, Entry::create(class, serial, &[]))], &[3]))
+            .unwrap();
+        let entity = w.entities.get(3).unwrap();
+        assert_eq!((entity.class_id(), entity.serial()), (class, serial));
+        assert_eq!(
+            w.events(),
+            [
+                (EventKind::Left, 3, 7),
+                (EventKind::Deleted, 3, 7),
+                (EventKind::Created, 3, serial),
+                (EventKind::Entered, 3, serial),
+            ]
+        );
+    }
+}
+
+#[test]
+fn class_baseline_cache_reuses_same_layout_and_decodes_shared_entry_per_class() {
+    let mut builder = SerializerBuilder::default();
+    builder.serializer("CSigned", vec![value("int32", "m_value")]);
+    builder.serializer("CUnsigned", vec![value("uint32", "m_value")]);
+    let serializers = builder.build();
+    let classes = classes_for(&serializers, &[(0, "CSigned"), (1, "CUnsigned")]);
+    let mut w = World::new(
+        serializers,
+        classes,
+        Limits {
+            max_entity_values: 3,
+            ..Limits::DEFAULT
+        },
+        7,
+    );
+    baseline_table(&mut w, &[(THING, update_bytes(&[(HEALTH, Signed(-1))]))]);
+    w.apply_entries(None, &[(0, thing(1, &[]))]).unwrap();
+    w.apply_entries(None, &[(1, thing(1, &[]))]).unwrap();
+    assert_eq!(
+        w.entities.get(1).unwrap().get(&fp(HEALTH)),
+        Some(&dotadem::Value::I32(-1))
+    );
+    w.apply_entries(None, &[(0, Entry::Delete), (1, Entry::Delete)])
+        .unwrap();
+
+    let mut alternate = w.packet();
+    alternate.alternate_baselines = vec![(2, 0)];
+    w.apply(&alternate.bytes(&[(2, Entry::create(STATS, 1, &[]))], &[]))
+        .unwrap();
+    assert_eq!(
+        w.entities.get(2).unwrap().get(&fp(HEALTH)),
+        Some(&dotadem::Value::U32(1))
+    );
+}
+
+#[test]
+fn clearing_tables_invalidates_cached_class_and_slot_alternate_baselines() {
+    let mut w = world();
+    baseline_table(
+        &mut w,
+        &[
+            (THING, update_bytes(&[(HEALTH, Signed(2))])),
+            (STATS, update_bytes(&[(HEALTH, Signed(90))])),
+        ],
+    );
+    let mut first = w.packet();
+    first.alternate_baselines = vec![(3, 1)];
+    w.apply(&first.bytes(&[(0, thing(1, &[]))], &[])).unwrap();
+
+    w.tables.clear();
+    baseline_table(
+        &mut w,
+        &[
+            (THING, update_bytes(&[(HEALTH, Signed(8))])),
+            (STATS, update_bytes(&[(HEALTH, Signed(30))])),
+        ],
+    );
+    w.apply_entries(None, &[(3, thing(1, &[]))]).unwrap();
+    assert_eq!(w.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(2));
+    assert_eq!(w.entities.get(3).unwrap().i32(&fp(HEALTH)), Some(8));
+}
+
+#[test]
+fn recreate_diff_interleaves_removed_added_and_changed_leaves_in_path_order() {
+    let mut w = world();
+    let old = &[
+        (HEALTH, Signed(1)),
+        (NAME, Text("old")),
+        (OWNER, Unsigned(32)),
+    ];
+    w.apply_entries(None, &[(0, thing(1, old))]).unwrap();
+    let new = &[
+        (MANA, Float(8.0)),
+        (NAME, Text("new")),
+        (POINTER, Flag(true)),
+        (KILLS, Signed(9)),
+    ];
+    w.apply_entries(None, &[(0, thing(1, new))]).unwrap();
+    let [event] = w.entities.events() else {
+        panic!("expected one recreation update")
+    };
+    assert_eq!(event.kind, EventKind::Updated);
+    assert_eq!(
+        w.entities.changed_paths(event),
+        [fp(HEALTH), fp(MANA), fp(NAME), fp(KILLS), fp(OWNER)]
+    );
+}
+
+#[test]
+fn vector_length_at_field_path_capacity_keeps_last_addressable_child() {
+    let mut w = world();
+    let last = &[3, 4095];
+    w.apply_entries(
+        None,
+        &[(
+            0,
+            thing(1, &[(VALUES, Unsigned(4096)), (last, Unsigned(27))]),
+        )],
+    )
+    .unwrap();
+    let entity = w.entities.get(0).unwrap();
+    assert_eq!(entity.vector_length(&fp(VALUES)), 4096);
+    assert_eq!(entity.u32(&fp(last)), Some(27));
 }
 
 #[test]
@@ -1386,4 +1774,43 @@ fn reinterpreting_shared_baseline_releases_previous_layout_at_value_limit() {
     w.apply(&alternate.bytes(&[(1, Entry::create(STATS, 1, &[]))], &[]))
         .unwrap();
     assert_eq!(w.entities.get(1).unwrap().i32(&fp(HEALTH)), Some(10));
+}
+
+#[test]
+fn clearing_entities_refunds_a_committed_sparse_alternate_baseline() {
+    let (serializers, classes) = layout();
+    let mut w = World::new(
+        serializers,
+        classes,
+        Limits {
+            max_entity_values: 2,
+            ..Limits::DEFAULT
+        },
+        7,
+    );
+    baseline_table(
+        &mut w,
+        &[
+            (4, vec![]),
+            (5, vec![]),
+            (6, vec![]),
+            (7, update_bytes(&[(HEALTH, Signed(50))])),
+        ],
+    );
+    let mut alternate = w.packet();
+    alternate.alternate_baselines = vec![(3, 3)];
+    w.apply(&alternate.bytes(&[(3, thing(1, &[]))], &[]))
+        .unwrap();
+    assert_eq!(w.entities.get(3).unwrap().i32(&fp(HEALTH)), Some(50));
+
+    w.entities.clear();
+    w.apply_entries(
+        None,
+        &[(
+            2,
+            Entry::create(STATS, 1, &[(HEALTH, Signed(4)), (MANA, Signed(8))]),
+        )],
+    )
+    .unwrap();
+    assert_eq!(w.entities.get(2).unwrap().i32(&fp(MANA)), Some(8));
 }

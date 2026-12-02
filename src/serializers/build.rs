@@ -24,8 +24,11 @@ use crate::limits::Limits;
 use crate::message::net::{FlattenedSerializer, SerializerFieldEntry};
 
 /// Array lengths the game's tools know by the name of a constant.
-const NAMED_LENGTHS: [(&str, u16); 2] =
-    [("MAX_ITEM_STOCKS", 8), ("MAX_ABILITY_DRAFT_ABILITIES", 48)];
+const NAMED_LENGTHS: [(&str, u16); 3] = [
+    ("MAX_ITEM_STOCKS", 8),
+    ("MAX_ABILITY_DRAFT_ABILITIES", 48),
+    ("DOTA_ABILITY_DRAFT_HEROES_PER_GAME", 12),
+];
 
 /// Base types that are pointers to a component's serializer, without a star.
 const COMPONENT_TYPES: [&str; 5] = [

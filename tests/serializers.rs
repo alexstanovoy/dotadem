@@ -742,3 +742,19 @@ fn flattened_serializer_decodes_coord_size_params_and_enum_info() {
         Some(true)
     );
 }
+
+#[test]
+fn r2_p2_8_ability_draft_heroes_named_length_resolves_to_12() {
+    let mut b = Builder::default();
+    b.serializer(
+        "CDOTAGameRules",
+        vec![value(
+            "HeroID_t[DOTA_ABILITY_DRAFT_HEROES_PER_GAME]",
+            "m_AbilityDraftHeroes",
+        )],
+    );
+    let serializers = b.build();
+    let id = serializers.find("CDOTAGameRules", 0).unwrap();
+    let field = serializers.field(id, 0).unwrap();
+    assert!(matches!(field.kind(), FieldKind::Array { length: 12, .. }));
+}

@@ -2,6 +2,7 @@
 
 use crate::entities::Handle;
 pub use crate::kinds::modifier_entries::ModifierEntryType;
+use crate::limits::Limits;
 use crate::message::net::Vector;
 use crate::message::{MessageError, StringBytes};
 use crate::string_tables::{StringTables, Table};
@@ -156,37 +157,100 @@ pub enum ActiveModifiersError {
     Decode(#[from] MessageError),
 }
 
-/// Tracks live modifiers in caller-provided slots indexed by their string-table entry index.
+#[derive(Debug)]
+enum Slots<'a> {
+    Borrowed(&'a mut [Option<ModifierInstance>]),
+    Owned {
+        slots: Vec<Option<ModifierInstance>>,
+        limit: usize,
+    },
+}
+
+/// Tracks live modifiers in slots indexed by their `"ActiveModifiers"` string-table entry index.
+///
+/// Use [`ActiveModifiersTable::new`] for zero-allocation caller-provided storage, or
+/// [`ActiveModifiersTable::with_limits`] / [`ActiveModifiersTable::owned`] (and [`Default`]) for
+/// dynamically growing storage bounded by [`Limits::max_string_table_entries`] (long matches can
+/// exceed 4,096 modifier slots).
+///
 /// Apply each write from the callback of [`StringTables::apply_message`] or
 /// [`StringTables::apply_frame`] to observe changes in wire order. Call [`Self::clear`]
 /// when the underlying string tables are cleared.
 #[derive(Debug)]
 pub struct ActiveModifiersTable<'a> {
-    slots: &'a mut [Option<ModifierInstance>],
+    slots: Slots<'a>,
+}
+
+impl Default for ActiveModifiersTable<'static> {
+    fn default() -> Self {
+        Self::owned()
+    }
+}
+
+impl ActiveModifiersTable<'static> {
+    /// Starts an empty dynamically growing tracker bounded by
+    /// [`Limits::DEFAULT`]'s `max_string_table_entries`.
+    #[must_use]
+    pub fn owned() -> Self {
+        Self::with_limits(Limits::DEFAULT)
+    }
+
+    /// Starts an empty dynamically growing tracker bounded by `limits.max_string_table_entries`.
+    #[must_use]
+    pub fn with_limits(limits: Limits) -> Self {
+        Self {
+            slots: Slots::Owned {
+                slots: Vec::new(),
+                limit: limits.max_string_table_entries,
+            },
+        }
+    }
 }
 
 impl<'a> ActiveModifiersTable<'a> {
-    /// Starts an empty tracker using the supplied storage.
+    /// Starts an empty tracker using the supplied fixed-capacity storage.
     pub fn new(slots: &'a mut [Option<ModifierInstance>]) -> Self {
-        let mut table = Self { slots };
+        let mut table = Self {
+            slots: Slots::Borrowed(slots),
+        };
         table.clear();
         table
     }
 
+    /// Maximum number of modifier slots this tracker can hold.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        match &self.slots {
+            Slots::Borrowed(slots) => slots.len(),
+            Slots::Owned { limit, .. } => *limit,
+        }
+    }
+
     /// Discards all tracked instances.
     pub fn clear(&mut self) {
-        self.slots.fill(None);
+        match &mut self.slots {
+            Slots::Borrowed(slots) => slots.fill(None),
+            Slots::Owned { slots, .. } => slots.clear(),
+        }
     }
 
     /// The live modifier at a string-table index.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<ModifierInstance> {
-        self.slots.get(index).copied().flatten()
+        let slice = match &self.slots {
+            Slots::Borrowed(slots) => &**slots,
+            Slots::Owned { slots, .. } => slots.as_slice(),
+        };
+        slice.get(index).copied().flatten()
     }
 
     /// Live modifiers with their string-table indices, in index order.
     pub fn iter(&self) -> impl Iterator<Item = (usize, ModifierInstance)> + '_ {
-        self.slots
+        let slice = match &self.slots {
+            Slots::Borrowed(slots) => &**slots,
+            Slots::Owned { slots, .. } => slots.as_slice(),
+        };
+        slice
             .iter()
             .enumerate()
             .filter_map(|(index, slot)| Some((index, (*slot)?)))
@@ -199,14 +263,14 @@ impl<'a> ActiveModifiersTable<'a> {
     ///
     /// # Errors
     ///
-    /// When `"ActiveModifiers"` has more entries than the supplied storage or an entry's payload
+    /// When `"ActiveModifiers"` has more entries than the tracker's capacity or an entry's payload
     /// is malformed.
     pub fn sync(&mut self, tables: &StringTables) -> Result<(), ActiveModifiersError> {
         let Some(table) = tables.by_name("ActiveModifiers") else {
             self.clear();
             return Ok(());
         };
-        let capacity = self.slots.len();
+        let capacity = self.capacity();
         if table.len() > capacity {
             return Err(ActiveModifiersError::Capacity {
                 index: capacity,
@@ -214,7 +278,7 @@ impl<'a> ActiveModifiersTable<'a> {
             });
         }
         // Validate all non-empty entries before mutating slots so sync is atomic on error without
-        // heap allocation.
+        // temporary heap allocation.
         for entry in table.entries() {
             if let Some(value) = entry.value.filter(|bytes| !bytes.is_empty()) {
                 let _ = ModifierEntry::decode(value)?;
@@ -225,6 +289,20 @@ impl<'a> ActiveModifiersTable<'a> {
             let _ = self.observe(table, index)?;
         }
         Ok(())
+    }
+
+    fn write_slot(&mut self, index: usize, value: Option<ModifierInstance>) {
+        match &mut self.slots {
+            Slots::Borrowed(slots) => slots[index] = value,
+            Slots::Owned { slots, .. } => {
+                if index < slots.len() {
+                    slots[index] = value;
+                } else if value.is_some() {
+                    slots.resize(index + 1, None);
+                    slots[index] = value;
+                }
+            }
+        }
     }
 
     /// Applies a string-table callback and gives the decoded entry when it has a value.
@@ -247,26 +325,28 @@ impl<'a> ActiveModifiersTable<'a> {
         else {
             return Ok(None);
         };
-        let capacity = self.slots.len();
-        let slot = self
-            .slots
-            .get_mut(index)
-            .ok_or(ActiveModifiersError::Capacity { index, capacity })?;
+        let capacity = self.capacity();
+        if index >= capacity {
+            return Err(ActiveModifiersError::Capacity { index, capacity });
+        }
         let Some(value) = write.value.filter(|bytes| !bytes.is_empty()) else {
-            *slot = None;
+            self.write_slot(index, None);
             return Ok(None);
         };
         let entry = ModifierEntry::decode(value)?;
         match entry.entry_type.unwrap_or(ModifierEntryType::ACTIVE) {
             ModifierEntryType::ACTIVE => {
                 if let Some(key) = entry.key() {
-                    *slot = Some(ModifierInstance {
-                        key,
-                        modifier_class: entry.modifier_class,
-                    });
+                    self.write_slot(
+                        index,
+                        Some(ModifierInstance {
+                            key,
+                            modifier_class: entry.modifier_class,
+                        }),
+                    );
                 }
             }
-            ModifierEntryType::REMOVED => *slot = None,
+            ModifierEntryType::REMOVED => self.write_slot(index, None),
             _ => {}
         }
         Ok(Some(entry))

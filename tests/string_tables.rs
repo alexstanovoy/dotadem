@@ -665,12 +665,7 @@ fn snapshots_merge_replace_and_report_errors() {
     assert_eq!((seen.len(), seen[3].clone()), (4, ("t".to_owned(), 3)));
     assert_eq!(
         values(tables.get(0).unwrap()),
-        [
-            Some(b"A".to_vec()),
-            Some(b"2".to_vec()),
-            Some(vec![]),
-            Some(vec![])
-        ]
+        [Some(b"A".to_vec()), None, Some(vec![]), Some(vec![])]
     );
 
     // Snapshot errors: shrink, mismatched key, malformed inner protobuf
@@ -1159,10 +1154,169 @@ fn p3_string_table_create_and_apply_snapshot_are_atomic_on_error() {
         values(snap_tables.by_name("t").unwrap()),
         [
             Some(b"A2".to_vec()),
-            Some(b"B1".to_vec()),
+            None,
             Some(b"C2".to_vec()),
             Some(b"D2".to_vec()),
         ]
     );
     assert_eq!(seen_indices, vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn r2_p1_4_apply_snapshot_clears_existing_value_and_modifier_on_none_data() {
+    let mut tables = StringTables::default();
+    let mut slots = [None; 4];
+    let mut live = ActiveModifiersTable::new(&mut slots);
+    let m0 = modifier_write(ACTIVE as u64, 100, 1, 10);
+    let m1 = modifier_write(ACTIVE as u64, 200, 2, 20);
+    create_def(
+        &mut tables,
+        "ActiveModifiers",
+        &[entry("0", &m0), entry("1", &m1)],
+    )
+    .unwrap();
+    live.sync(&tables).unwrap();
+    assert_eq!(live.get(0).map(|m| m.key.serial_num), Some(10));
+    assert_eq!(live.get(1).map(|m| m.key.serial_num), Some(20));
+
+    // Mid-match DEM_StringTables snapshot where slot 0 has absent `data` (None).
+    let snap_bytes = string_table_snapshot(&[(
+        "ActiveModifiers",
+        vec![snapshot_item("0", None), snapshot_item("1", Some(&m1))],
+    )]);
+    let snap = StringTablesSnapshot::decode(&snap_bytes).unwrap();
+    tables
+        .apply_snapshot(&snap, |table, idx| {
+            live.observe(table, idx).unwrap();
+        })
+        .unwrap();
+
+    assert_eq!(
+        tables
+            .by_name("ActiveModifiers")
+            .unwrap()
+            .get(0)
+            .unwrap()
+            .value,
+        None,
+        "apply_snapshot with data=None must clear existing value instead of keeping zombie data"
+    );
+    assert_eq!(
+        live.get(0),
+        None,
+        "zombie modifier must be cleared when snapshot omits entry data"
+    );
+    assert_eq!(live.get(1).map(|m| m.key.serial_num), Some(20));
+
+    // Byte reclamation & atomic rollback: clearing a large value reclaims budget, while a failing
+    // later item leaves earlier entries untouched.
+    let mut tight = StringTables::new(Limits {
+        max_string_tables_bytes: 256,
+        ..Limits::DEFAULT
+    });
+    let payload_a = vec![b'A'; 100];
+    let payload_b = vec![b'B'; 100];
+    create_def(&mut tight, "t", &[entry("0", &payload_a), entry("1", b"")]).unwrap();
+    let bad_snap = string_table_snapshot(&[(
+        "t",
+        vec![snapshot_item("0", None), snapshot_item("WRONG", None)],
+    )]);
+    assert!(apply_snap(&mut tight, &bad_snap).is_err());
+    assert_eq!(
+        tight.by_name("t").unwrap().get(0).unwrap().value,
+        Some(payload_a.as_slice()),
+        "failed apply_snapshot must not clear earlier entry"
+    );
+    let reclaim_snap = string_table_snapshot(&[(
+        "t",
+        vec![
+            snapshot_item("0", None),
+            snapshot_item("1", Some(&payload_b)),
+        ],
+    )]);
+    apply_snap(&mut tight, &reclaim_snap).unwrap();
+    assert_eq!(tight.by_name("t").unwrap().get(0).unwrap().value, None);
+    assert_eq!(
+        tight.by_name("t").unwrap().get(1).unwrap().value,
+        Some(payload_b.as_slice())
+    );
+
+    // Duplicate table in a single snapshot cycling Some -> None -> Some -> None keeps byte
+    // accounting exact across both existing and appended entries.
+    let payload_c = vec![b'C'; 20];
+    let cycle_snap = string_table_snapshot(&[
+        (
+            "t",
+            vec![
+                snapshot_item("0", Some(&payload_c)),
+                snapshot_item("1", None),
+                snapshot_item("2", Some(&payload_c)),
+            ],
+        ),
+        (
+            "t",
+            vec![
+                snapshot_item("0", None),
+                snapshot_item("1", Some(&payload_c)),
+                snapshot_item("2", None),
+            ],
+        ),
+        (
+            "t",
+            vec![
+                snapshot_item("0", None),
+                snapshot_item("1", None),
+                snapshot_item("2", Some(&payload_c)),
+            ],
+        ),
+    ]);
+    apply_snap(&mut tight, &cycle_snap).unwrap();
+    assert_eq!(
+        values(tight.by_name("t").unwrap()),
+        [None, None, Some(payload_c)]
+    );
+}
+
+#[test]
+fn r2_p2_7_active_modifiers_handles_slot_4215_and_enforces_limit() {
+    let mut tables = StringTables::default();
+    let m_last = modifier_write(ACTIVE as u64, 900, 3, 4215);
+    let mut entries = Vec::with_capacity(4216);
+    for _ in 0..4215usize {
+        entries.push(entry("", b""));
+    }
+    entries.push(entry("4215", &m_last));
+    create_def(&mut tables, "ActiveModifiers", &entries).unwrap();
+    let table = tables.by_name("ActiveModifiers").unwrap();
+
+    // Dynamic storage under Limits::DEFAULT handles 103-min match slot 4215 cleanly.
+    let mut live = ActiveModifiersTable::with_limits(Limits::DEFAULT);
+    live.observe(table, 4215).unwrap();
+    assert_eq!(live.get(4215).map(|m| m.key.serial_num), Some(4215));
+    assert_eq!(live.iter().count(), 1);
+
+    // sync() rebuilds across >4096 slots cleanly.
+    let mut synced = ActiveModifiersTable::owned();
+    synced.sync(&tables).unwrap();
+    assert_eq!(synced.get(4215).map(|m| m.key.serial_num), Some(4215));
+
+    // Tight Limits::max_string_table_entries is strictly enforced and atomic.
+    let mut tight = ActiveModifiersTable::with_limits(Limits {
+        max_string_table_entries: 4096,
+        ..Limits::DEFAULT
+    });
+    assert!(matches!(
+        tight.observe(table, 4215),
+        Err(ActiveModifiersError::Capacity {
+            index: 4215,
+            capacity: 4096
+        })
+    ));
+    assert!(matches!(
+        tight.sync(&tables),
+        Err(ActiveModifiersError::Capacity {
+            index: 4096,
+            capacity: 4096
+        })
+    ));
 }

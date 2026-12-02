@@ -671,7 +671,8 @@ impl StringTables {
     }
 
     /// Applies a snapshot of the tables (`DEM_StringTables`) to the tables of the same name:
-    /// every value it has replaces the stored one, entries the table lacks are appended, and
+    /// every item replaces the stored value (clearing it to `None` when `item.data` is absent so
+    /// removed entries never leave stale data behind), entries the table lacks are appended, and
     /// tables it names that do not exist are skipped. Staged before committing: on error, all
     /// tables and byte accounting remain unchanged. On success, `on_entry` is called for every
     /// entry of every table it covered, in table and index order.
@@ -685,8 +686,12 @@ impl StringTables {
         snapshot: &StringTablesSnapshot<'_>,
         mut on_entry: impl FnMut(&Table, usize),
     ) -> Result<(), StringTableError> {
+        struct StagedValue {
+            data: Option<Box<[u8]>>,
+            revision: u64,
+        }
         struct StagedMerge {
-            replacements: HashMap<usize, (Box<[u8]>, u64)>,
+            replacements: HashMap<usize, StagedValue>,
             appends: Vec<Stored>,
         }
 
@@ -732,24 +737,50 @@ impl StringTables {
                             kept: String::from_utf8_lossy(kept).into_owned(),
                         }));
                     }
-                    if let Some(data) = item.data {
-                        let prev_len = entry_stage
-                            .replacements
-                            .get(&seen)
-                            .map(|(bytes, _)| bytes.len())
-                            .unwrap_or_else(|| {
-                                base_entries[seen].value.as_ref().map_or(0, |v| v.len())
-                            });
-                        next_stored_bytes = (next_stored_bytes - prev_len)
-                            .checked_add(data.len())
-                            .filter(|&total| total <= total_limit)
-                            .ok_or_else(|| {
-                                fail(limit_err("bytes in all string tables", total_limit))
-                            })?;
-                        next_revision = next_revision.wrapping_add(1);
-                        entry_stage
-                            .replacements
-                            .insert(seen, (data.into(), next_revision));
+                    match item.data {
+                        Some(data) => {
+                            let prev_len = entry_stage
+                                .replacements
+                                .get(&seen)
+                                .map(|staged| staged.data.as_ref().map_or(0, |b| b.len()))
+                                .unwrap_or_else(|| {
+                                    base_entries[seen].value.as_ref().map_or(0, |v| v.len())
+                                });
+                            next_stored_bytes = (next_stored_bytes - prev_len)
+                                .checked_add(data.len())
+                                .filter(|&total| total <= total_limit)
+                                .ok_or_else(|| {
+                                    fail(limit_err("bytes in all string tables", total_limit))
+                                })?;
+                            next_revision = next_revision.wrapping_add(1);
+                            entry_stage.replacements.insert(
+                                seen,
+                                StagedValue {
+                                    data: Some(data.into()),
+                                    revision: next_revision,
+                                },
+                            );
+                        }
+                        None => {
+                            let prev_len = match entry_stage.replacements.get(&seen) {
+                                Some(StagedValue {
+                                    data: Some(bytes), ..
+                                }) => Some(bytes.len()),
+                                Some(StagedValue { data: None, .. }) => None,
+                                None => base_entries[seen].value.as_ref().map(|v| v.len()),
+                            };
+                            if let Some(prev_len) = prev_len {
+                                next_stored_bytes -= prev_len;
+                                next_revision = next_revision.wrapping_add(1);
+                                entry_stage.replacements.insert(
+                                    seen,
+                                    StagedValue {
+                                        data: None,
+                                        revision: next_revision,
+                                    },
+                                );
+                            }
+                        }
                     }
                 } else if seen < existing {
                     let slot = &mut entry_stage.appends[seen - base_len];
@@ -760,17 +791,26 @@ impl StringTables {
                             kept: String::from_utf8_lossy(&slot.key).into_owned(),
                         }));
                     }
-                    if let Some(data) = item.data {
-                        let prev_len = slot.value.as_ref().map_or(0, |v| v.len());
-                        next_stored_bytes = (next_stored_bytes - prev_len)
-                            .checked_add(data.len())
-                            .filter(|&total| total <= total_limit)
-                            .ok_or_else(|| {
-                                fail(limit_err("bytes in all string tables", total_limit))
-                            })?;
-                        next_revision = next_revision.wrapping_add(1);
-                        slot.value = Some(data.into());
-                        slot.revision = next_revision;
+                    match item.data {
+                        Some(data) => {
+                            let prev_len = slot.value.as_ref().map_or(0, |v| v.len());
+                            next_stored_bytes = (next_stored_bytes - prev_len)
+                                .checked_add(data.len())
+                                .filter(|&total| total <= total_limit)
+                                .ok_or_else(|| {
+                                    fail(limit_err("bytes in all string tables", total_limit))
+                                })?;
+                            next_revision = next_revision.wrapping_add(1);
+                            slot.value = Some(data.into());
+                            slot.revision = next_revision;
+                        }
+                        None => {
+                            if let Some(prev) = slot.value.take() {
+                                next_stored_bytes -= prev.len();
+                                next_revision = next_revision.wrapping_add(1);
+                                slot.revision = next_revision;
+                            }
+                        }
                     }
                 } else {
                     if seen >= entry_limit {
@@ -810,9 +850,9 @@ impl StringTables {
                 continue;
             };
             let table = &mut self.tables[id];
-            for (index, (data, revision)) in stage.replacements {
+            for (index, StagedValue { data, revision }) in stage.replacements {
                 let entry = &mut table.entries[index];
-                entry.value = Some(data);
+                entry.value = data;
                 entry.revision = revision;
             }
             for stored in stage.appends {

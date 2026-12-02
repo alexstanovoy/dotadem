@@ -91,8 +91,7 @@ fn replay_test(path_variable: &str, expected: Census) {
     };
     let frames = DemoReader::with_limits(stream, limits).unwrap();
     let mut tables = StringTables::new(limits);
-    let mut slots = [None; 4096];
-    let mut modifiers = ActiveModifiersTable::new(&mut slots);
+    let mut modifiers = ActiveModifiersTable::with_limits(limits);
     let mut census = Census::default();
     for frame in frames {
         let frame = frame.unwrap();

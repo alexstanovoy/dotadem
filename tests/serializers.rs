@@ -416,6 +416,7 @@ fn path_and_name_resolution_errors_report_exact_messages() {
 fn empty_versions_unused_fields_and_malformed_serializers() {
     let empty = Serializers::from_bytes(&[]).unwrap();
     assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
     assert_eq!(empty.find("CFoo", 0), None);
 
     let mut m = Builder::default();
@@ -431,6 +432,9 @@ fn empty_versions_unused_fields_and_malformed_serializers() {
         ),
         (Some(0), Some(1), None)
     );
+    assert_eq!(s.len(), 2);
+    assert!(!s.is_empty());
+    assert!(!s.serializer(id(&s, "CFoo")).is_empty());
     let versions: Vec<_> = s.iter().map(|(_, ser)| ser.version()).collect();
     assert_eq!(versions, [0, 3]);
     assert!(s.iter().nth(1).unwrap().1.is_empty());
@@ -654,6 +658,8 @@ fn classes_map_ids_bits_and_report_errors() {
     assert_eq!(classes.get(2).unwrap().name(), "CFoo");
     assert!(classes.get(3).is_none() && classes.get(8).is_none());
     assert_eq!(classes.len(), 2);
+    assert!(!classes.is_empty());
+    assert!(try_classes_for(&s, &[], 8).unwrap().is_empty());
     assert_eq!(classes.iter().map(|c| c.id()).collect::<Vec<_>>(), [2, 7]);
 
     assert_eq!(
@@ -757,4 +763,118 @@ fn r2_p2_8_ability_draft_heroes_named_length_resolves_to_12() {
     let id = serializers.find("CDOTAGameRules", 0).unwrap();
     let field = serializers.field(id, 0).unwrap();
     assert!(matches!(field.kind(), FieldKind::Array { length: 12, .. }));
+}
+
+#[test]
+fn class_id_storage_accepts_exact_maximum_slot_under_custom_limit() {
+    use dotadem::message::demo::ClassInfo;
+    let serializers = two_serializers();
+    let limits = Limits {
+        max_classes: 3,
+        ..Limits::DEFAULT
+    };
+    let bytes = field_bytes(1, &message(&[field_i32(1, 2), text(2, "CFoo")]));
+    let info = ClassInfo::decode(&bytes).unwrap();
+    let classes = dotadem::Classes::with_limits(&serializers, &info, 3, &limits).unwrap();
+    assert_eq!(classes.get(2).unwrap().name(), "CFoo");
+    assert_eq!(classes.get(0), None);
+    assert_eq!(classes.len(), 1);
+
+    let bytes = field_bytes(1, &message(&[field_i32(1, 3), text(2, "CFoo")]));
+    let info = ClassInfo::decode(&bytes).unwrap();
+    assert!(matches!(
+        dotadem::Classes::with_limits(&serializers, &info, 3, &limits),
+        Err(SerializerError::ClassId {
+            id: 3,
+            limit: 2,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn symbol_limits_count_the_first_symbol_and_allow_exact_byte_length() {
+    let raw = text(2, "alpha");
+    let message = FlattenedSerializer::decode(&raw).unwrap();
+    assert_eq!(
+        Serializers::with_limits(
+            &message,
+            &Limits {
+                max_symbols: 0,
+                ..Limits::DEFAULT
+            }
+        )
+        .unwrap_err(),
+        SerializerError::Limit {
+            what: "symbols",
+            count: 1,
+            limit: 0
+        }
+    );
+    let layout = Serializers::with_limits(
+        &message,
+        &Limits {
+            max_symbols: 1,
+            max_symbol_bytes: 5,
+            ..Limits::DEFAULT
+        },
+    )
+    .unwrap();
+    assert!(layout.is_empty());
+}
+
+#[test]
+fn rune_time_sentinel_quirk_requires_both_extreme_bounds_and_exact_field_name() {
+    let mut builder = Builder::default();
+    builder.serializer(
+        "CRunes",
+        vec![
+            value("float32", "m_flRuneTime")
+                .bits(8)
+                .range(-f32::MAX, f32::MAX),
+            value("float32", "m_flRuneTime")
+                .bits(8)
+                .range(-f32::MAX, 1.0),
+            value("float32", "m_flRuneTime")
+                .bits(8)
+                .range(0.0, f32::MAX),
+        ],
+    );
+    let layout = builder.build();
+    for (index, expected) in [
+        (0, (0.0f32, 1.0f32)),
+        (1, (-f32::MAX, 1.0)),
+        (2, (0.0, f32::MAX)),
+    ] {
+        let decoder = field(&layout, "CRunes", index).decoder();
+        let range = unwrap_pat!(decoder, Some(Decoder::Float(FloatDecoder::Quantized(q))) => q);
+        assert_eq!((range.min(), range.max()), expected);
+    }
+
+    let mut unrelated = Builder::default();
+    unrelated.serializer(
+        "CRunes",
+        vec![
+            value("float32", "m_flAnotherTime")
+                .bits(8)
+                .range(-f32::MAX, f32::MAX),
+        ],
+    );
+    assert!(matches!(unrelated.error(), SerializerError::Decoder { .. }));
+}
+
+#[test]
+fn field_listing_equal_to_field_count_reports_the_listing_error() {
+    let mut builder = Builder::default();
+    builder.field(value("int32", "m_first"));
+    builder.listing("CFoo", 7, &[0, 1]);
+    assert_eq!(
+        builder.error(),
+        SerializerError::FieldIndex {
+            serializer: "CFoo/7".into(),
+            position: 1,
+            index: 1,
+            fields: 1
+        }
+    );
 }

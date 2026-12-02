@@ -80,11 +80,15 @@ fn with_entries() -> StringTables {
 fn apply_snap(tables: &mut StringTables, bytes: &[u8]) -> Result<Vec<(String, usize)>, String> {
     let mut seen = Vec::new();
     let snapshot = StringTablesSnapshot::decode(bytes).unwrap();
-    tables
-        .apply_snapshot(&snapshot, |table, index| {
-            seen.push((table.name().to_owned(), index));
-        })
+    let handled = tables
+        .apply_frame(
+            &dotadem::DemoMessage::StringTables(snapshot),
+            |table, index| {
+                seen.push((table.name().to_owned(), index));
+            },
+        )
         .map_err(|e| e.to_string())?;
+    assert!(handled);
     Ok(seen)
 }
 
@@ -106,6 +110,17 @@ fn tables_create_update_lookup_baseline_and_clear() {
     create_def(&mut tables, "first", &[entry("a", b"xy")]).unwrap();
     create_def(&mut tables, "second", &[entry("k", b""), entry("l", b"z")]).unwrap();
     assert_eq!(tables.len(), 2);
+    assert!(!tables.is_empty());
+    assert!(StringTables::default().is_empty());
+    assert!(!tables.get(0).unwrap().is_empty());
+    let mut empty_table = StringTables::default();
+    create_def(&mut empty_table, "t", &[]).unwrap();
+    assert!(empty_table.get(0).unwrap().is_empty());
+    assert_eq!(tables.get(0).unwrap().len(), 1);
+    assert_eq!(
+        tables.iter().map(Table::name).collect::<Vec<_>>(),
+        ["first", "second"]
+    );
     assert_eq!(tables.get(1).unwrap().name(), "second");
     assert_eq!(keys(tables.by_name("second").unwrap()), ["k", "l"]);
     assert_eq!(values(tables.get(0).unwrap()), [Some(b"xy".to_vec())]);
@@ -249,6 +264,22 @@ fn key_history_reuses_prefixes_wraps_at_32_and_rejects_bad_references() {
         ("key001", "key009")
     );
 
+    let unique: Vec<_> = (0..33).map(|index| format!("{index:02}-old")).collect();
+    let mut entries: Vec<_> = unique.iter().map(|key| entry(key, b"")).collect();
+    entries.push(Entry {
+        key: Key::Reuse {
+            offset: 0,
+            len: 2,
+            suffix: "-reused",
+        },
+        ..entry("", b"")
+    });
+    create_def(&mut wrapped, "distinct", &entries).unwrap();
+    assert_eq!(
+        wrapped.by_name("distinct").unwrap().key_str(33),
+        Some("01-reused")
+    );
+
     // Unfilled slot & prefix longer than historic key are errors.
     let mut bad_slot = StringTables::default();
     let unfilled = Entry {
@@ -308,6 +339,7 @@ fn fixed_size_variable_size_and_compressed_values_decode_and_reject_corrupt_snap
         (1, 2)
     );
     assert_eq!(values(table), [Some(vec![3]), Some(vec![1])]);
+    assert_eq!(table.flags(), 0);
 
     // Fixed-size multi-byte values read unaligned
     let whole_bytes = Packing {
@@ -367,6 +399,8 @@ fn fixed_size_variable_size_and_compressed_values_decode_and_reject_corrupt_snap
         [Some(b"plain".to_vec()), Some(b"packed bytes".to_vec())]
     );
     assert_eq!(comp.get(0).unwrap().flags(), 1);
+    assert!(!comp.get(0).unwrap().user_data_fixed_size());
+    assert_eq!(aligned.get(0).unwrap().user_data_size(), 2);
 
     let bad = Entry {
         compressed: true,
@@ -500,7 +534,7 @@ fn malformed_entries_truncation_key_limits_and_negative_counts_report_exact_erro
         index: Index::Skip(9),
         ..entry("x", b"")
     };
-    assert!(update_def(&mut tables, 0, &[good, bad]).is_err());
+    assert!(update_def(&mut tables, 0, &[good.clone(), bad]).is_err());
     assert_eq!(values(tables.get(0).unwrap())[1], Some(b"B".to_vec()));
 
     // Unterminated key & history-prefixed key exceeding MAX_KEY_BYTES (512)
@@ -811,8 +845,10 @@ fn active_modifiers_apply_in_wire_order_resolve_names_and_enforce_errors() {
         }
     );
     assert_eq!(instance.name(&tables), None);
+    assert_eq!(instance.name_str(&tables), None);
     create_def(&mut tables, "ModifierNames", &[entry("modifier_name", b"")]).unwrap();
     assert_eq!(instance.name(&tables), Some(b"modifier_name".as_slice()));
+    assert_eq!(instance.name_str(&tables), Some("modifier_name"));
 
     let steps = [
         (active(7), removed(9), [Some(7), None]),
@@ -1074,7 +1110,7 @@ fn p3_string_table_create_and_apply_snapshot_are_atomic_on_error() {
         index: Index::Skip(5),
         ..entry("bad", b"2")
     };
-    let data = encode(&[good, bad], Packing::default());
+    let data = encode(&[good.clone(), bad], Packing::default());
     let msg_bytes = create_message("t", 2, &data, Packing::default());
     let mut callbacks = 0usize;
     assert!(
@@ -1319,4 +1355,168 @@ fn r2_p2_7_active_modifiers_handles_slot_4215_and_enforces_limit() {
             capacity: 4096
         })
     ));
+}
+
+#[test]
+fn replacement_reclaims_exact_old_cost_and_commits_last_snapshot_for_a_table() {
+    let limits = Limits {
+        max_string_tables_bytes: 73,
+        ..Limits::DEFAULT
+    };
+    let mut tables = StringTables::new(limits);
+    create_def(&mut tables, "t", &[entry("ab", b"123456")]).unwrap();
+
+    let replacement = string_table_snapshot(&[
+        ("t", vec![snapshot_item("a", Some(b"w"))]),
+        ("t", vec![snapshot_item("xyz", Some(b"12345"))]),
+    ]);
+    let mut writes = Vec::new();
+    tables
+        .replace_snapshot(
+            &StringTablesSnapshot::decode(&replacement).unwrap(),
+            |table, index| {
+                writes.push((index, table.key_str(index).unwrap().to_owned()));
+            },
+        )
+        .unwrap();
+    assert_eq!(writes, [(0, "xyz".to_owned())]);
+    assert_eq!(
+        tables.get(0).unwrap().value_of(b"xyz"),
+        Some(b"12345".as_slice())
+    );
+    assert_eq!(tables.get(0).unwrap().index_of(b"ab"), None);
+
+    let over = string_table_snapshot(&[("t", vec![snapshot_item("xyz", Some(b"123456"))])]);
+    let error = tables
+        .replace_snapshot(&StringTablesSnapshot::decode(&over).unwrap(), |_, _| {
+            panic!("failed snapshot must not notify entry listeners");
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "string table \"t\": bytes in all string tables exceed the limit of 73"
+    );
+    assert_eq!(
+        tables.get(0).unwrap().value_of(b"xyz"),
+        Some(b"12345".as_slice())
+    );
+}
+
+#[test]
+fn fixed_zero_bit_values_are_present_and_table_id_at_count_is_rejected() {
+    let packing = Packing {
+        fixed_bits: Some(0),
+        ..Packing::default()
+    };
+    let mut tables = StringTables::default();
+    create(&mut tables, "t", &[entry("a", b"")], packing).unwrap();
+    let table = tables.get(0).unwrap();
+    assert!(table.user_data_fixed_size());
+    assert_eq!(table.user_data_size_bits(), 0);
+    assert_eq!(table.get(0).unwrap().value, Some(b"".as_slice()));
+
+    assert_eq!(
+        update_def(&mut tables, 1, &[]).unwrap_err(),
+        "string table id 1: there is no string table with id 1, only 1 exist"
+    );
+}
+
+#[test]
+fn rejected_create_refunds_bytes_before_retrying_at_the_exact_limit() {
+    let mut tables = StringTables::new(Limits {
+        max_string_tables_bytes: 74,
+        ..Limits::DEFAULT
+    });
+    let good = entry("ab", b"1234567");
+    let bad = Entry {
+        index: Index::Skip(3),
+        ..entry("unused", b"")
+    };
+    assert!(create_def(&mut tables, "t", &[good.clone(), bad]).is_err());
+    assert!(tables.is_empty());
+
+    create_def(&mut tables, "t", &[good]).unwrap();
+    update_def(&mut tables, 0, &[entry("ab", b"abcdefg")]).unwrap();
+    assert_eq!(
+        tables.get(0).unwrap().value_of(b"ab"),
+        Some(b"abcdefg".as_slice())
+    );
+}
+
+#[test]
+fn merged_snapshot_uses_exact_replacement_and_removal_byte_costs() {
+    let mut tables = StringTables::new(Limits {
+        max_string_tables_bytes: 75,
+        ..Limits::DEFAULT
+    });
+    create_def(&mut tables, "t", &[entry("ab", b"12345678")]).unwrap();
+    let replaced = string_table_snapshot(&[("t", vec![snapshot_item("ab", Some(b"abcdefgh"))])]);
+    assert_eq!(
+        apply_snap(&mut tables, &replaced).unwrap(),
+        [("t".to_owned(), 0)]
+    );
+
+    let cleared = string_table_snapshot(&[("t", vec![snapshot_item("ab", None)])]);
+    assert_eq!(
+        apply_snap(&mut tables, &cleared).unwrap(),
+        [("t".to_owned(), 0)]
+    );
+    assert_eq!(tables.get(0).unwrap().get(0).unwrap().value, None);
+    assert_eq!(
+        create_def(&mut tables, "overflow!", &[]).unwrap_err(),
+        "string table \"overflow!\": bytes in all string tables exceed the limit of 75"
+    );
+    create_def(&mut tables, "exactfit", &[]).unwrap();
+}
+
+#[test]
+fn snapshots_and_names_accept_exact_bounds_and_overlong_utf8_has_valid_context() {
+    let mut tables = StringTables::new(Limits {
+        max_string_table_value_bytes: 4,
+        ..Limits::DEFAULT
+    });
+    let name = "n".repeat(dotadem::string_tables::MAX_TABLE_NAME_BYTES);
+    let key = "k".repeat(dotadem::string_tables::MAX_KEY_BYTES);
+    create_def(&mut tables, &name, &[]).unwrap();
+    let snapshot = string_table_snapshot(&[(&name, vec![snapshot_item(&key, Some(b"abcd"))])]);
+    assert_eq!(
+        apply_snap(&mut tables, &snapshot).unwrap(),
+        [(name.clone(), 0)]
+    );
+    assert_eq!(
+        tables.by_name(&name).unwrap().value_of(key.as_bytes()),
+        Some(b"abcd".as_slice())
+    );
+
+    let prefix = "a".repeat(63);
+    let overlong = format!("{prefix}€{}", "b".repeat(200));
+    let error = create_def(&mut tables, &overlong, &[]).unwrap_err();
+    assert!(
+        error.starts_with(&format!("string table \"{prefix}\"...: ")),
+        "{error}"
+    );
+    assert!(
+        error.ends_with("bytes in a table name exceed the limit of 256"),
+        "{error}"
+    );
+}
+
+#[test]
+fn repeated_merge_refunds_payload_of_an_entry_appended_earlier_in_the_snapshot() {
+    let mut tables = StringTables::new(Limits {
+        max_string_tables_bytes: 75,
+        ..Limits::DEFAULT
+    });
+    create_def(&mut tables, "t", &[]).unwrap();
+    let snapshot = string_table_snapshot(&[
+        ("t", vec![snapshot_item("ab", Some(b"12345678"))]),
+        ("t", vec![snapshot_item("ab", Some(b"abcdefgh"))]),
+        ("t", vec![snapshot_item("ab", None)]),
+    ]);
+    assert_eq!(
+        apply_snap(&mut tables, &snapshot).unwrap(),
+        [("t".to_owned(), 0)]
+    );
+    assert_eq!(tables.get(0).unwrap().get(0).unwrap().value, None);
+    create_def(&mut tables, "exactfit", &[]).unwrap();
 }

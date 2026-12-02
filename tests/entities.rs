@@ -1584,6 +1584,47 @@ fn deferred_arrival_retains_events_applied_while_draining_older_ready_delta() {
 }
 
 #[test]
+fn deferred_arrival_clears_stale_events_once_before_accumulating_ready_updates() {
+    let mut w = world();
+    baseline_table(&mut w, &[(THING, vec![0xff, 0xff])]);
+    w.set_tick(10);
+    w.apply_entries(None, &[]).unwrap();
+    let mut waiting = w.delta_packet(12);
+    waiting.server_tick = Some(13);
+    w.apply(&waiting.bytes(&[(3, thing(7, &[]))], &[])).unwrap();
+
+    waiting.server_tick = Some(14);
+    w.apply(&waiting.bytes(&[(3, Entry::update(&[(MANA, Float(2.5))]))], &[]))
+        .unwrap();
+
+    let mut base = w.delta_packet(10);
+    base.server_tick = Some(12);
+    let packet = base.bytes(&[(1, Entry::create(STATS, 2, &[]))], &[]);
+    assert!(w.apply(&packet).unwrap_err().contains("in its baseline"));
+    assert_eq!(
+        w.events(),
+        [(EventKind::Created, 1, 2), (EventKind::Entered, 1, 2)]
+    );
+    assert!(w.entities.get(3).is_none());
+
+    replace_baseline(&mut w, 0, THING, &update_bytes(&[(HEALTH, Signed(8))]));
+    let mut later = w.delta_packet(16);
+    later.server_tick = Some(15);
+    w.apply(&later.bytes(&[], &[])).unwrap();
+    assert_eq!(w.entities.get(3).unwrap().i32(&fp(HEALTH)), Some(8));
+    assert_eq!(w.entities.get(3).unwrap().f32(&fp(MANA)), Some(2.5));
+    assert_eq!(w.entities.server_tick(), 14);
+    assert_eq!(
+        w.events(),
+        [
+            (EventKind::Created, 3, 7),
+            (EventKind::Entered, 3, 7),
+            (EventKind::Updated, 3, 7),
+        ]
+    );
+}
+
+#[test]
 fn baseline_switch_from_set_one_copies_untouched_and_stores_created_and_recreated() {
     let mut w = world();
     let mut initial = w.packet();
@@ -1812,5 +1853,45 @@ fn clearing_entities_refunds_a_committed_sparse_alternate_baseline() {
         )],
     )
     .unwrap();
+    assert_eq!(w.entities.get(2).unwrap().i32(&fp(MANA)), Some(8));
+}
+
+#[test]
+fn rejected_snapshot_preserves_budget_charge_for_a_reused_class_baseline() {
+    let (serializers, classes) = layout();
+    let mut w = World::new(
+        serializers,
+        classes,
+        Limits {
+            max_entity_values: 2,
+            ..Limits::DEFAULT
+        },
+        7,
+    );
+    baseline_table(&mut w, &[(THING, update_bytes(&[(HEALTH, Signed(10))]))]);
+    w.apply_entries(None, &[(0, thing(1, &[]))]).unwrap();
+    w.apply_entries(None, &[(0, Entry::Delete)]).unwrap();
+
+    let bad = w
+        .packet()
+        .bytes(&[(0, thing(1, &[])), (1, Entry::update(&[]))], &[]);
+    let err = w.apply_snapshot(&bad).unwrap_err();
+    assert!(matches!(*err.fault, EntityFault::MissingEntity));
+
+    let values = &[(HEALTH, Signed(4)), (MANA, Signed(8))];
+    let packet = w
+        .packet()
+        .bytes(&[(2, Entry::create(STATS, 1, values))], &[]);
+    let error = w
+        .entities
+        .apply(&PacketEntities::decode(&packet).unwrap(), &w.tables)
+        .unwrap_err();
+    assert!(matches!(
+        *error.fault,
+        EntityFault::TooManyValues { limit: 2 }
+    ));
+
+    w.entities.clear();
+    w.apply(&packet).unwrap();
     assert_eq!(w.entities.get(2).unwrap().i32(&fp(MANA)), Some(8));
 }

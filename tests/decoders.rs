@@ -1097,3 +1097,10 @@ fn quantized_round_up_flag_is_elided_when_top_code_reaches_exactly() {
     assert_eq!((q.min(), q.max(), q.flags()), (2.0, 32.0, 0));
     assert_eq!(quantized_value(q, &[(15, 4)]), 32.0);
 }
+
+#[test]
+fn integer_quantization_clears_round_down_before_computing_power_of_two_span() {
+    let q = quantized(2, 0x09, 0.0, 8.0);
+    assert_eq!((q.bits(), q.min(), q.max(), q.flags()), (4, 0.0, 15.0, 8));
+    assert_eq!(quantized_value(q, &[(8, 4)]), 8.0);
+}

@@ -284,16 +284,18 @@ fn quantized_floats_adjust_ranges_flags_and_integers() {
     let z_min = quantized(8, 4, 0.0, 1.0);
     assert_eq!((z_min.max(), z_min.flags()), (0.99609375, 0));
 
-    // Integers-exactly flag.
+    // Integers-exactly flag (`(int)high - (int)low`, clamped to at least 1).
     let ie = quantized(7, 8, 0.0, 100.0);
     assert_eq!(
         (ie.min(), ie.max(), ie.bits(), ie.flags()),
-        (0.0, 1.984375, 7, 8)
+        (0.0, 127.0, 7, 8)
     );
-    let ie_rev = quantized(3, 8, 100.0, 0.0);
+    let ie_up = quantized(3, 8, 0.0, 100.0);
+    assert_eq!((ie_up.bits(), ie_up.min(), ie_up.max()), (7, 0.0, 127.0));
+    let ie_rev = quantized(7, 8, 100.0, 0.0);
     assert_eq!(
         (ie_rev.bits(), ie_rev.min(), ie_rev.max()),
-        (7, 100.0, 227.0)
+        (7, 100.0, 101.984375)
     );
 }
 
@@ -830,9 +832,9 @@ fn d7_quantized_31_bits_handles_round_down_round_up_and_encode_integers() {
         ru.min()
     );
 
-    // ENCODE_INTEGERS_EXACTLY with span needing 31 bits (e.g. min=2_000_000_000, max=0):
+    // ENCODE_INTEGERS_EXACTLY with span needing 31 bits (e.g. min=0, max=2_000_000_000):
     // must raise bits from 1 to 31 and keep max > min (not negative true_range = i32::MIN).
-    let ie = Quantized::new(1, 8, 2_000_000_000.0, 0.0).unwrap();
+    let ie = Quantized::new(1, 8, 0.0, 2_000_000_000.0).unwrap();
     assert_eq!(ie.bits(), 31);
     assert!(
         ie.max() > ie.min(),
@@ -985,4 +987,42 @@ fn r3_a12_quantized_range_adjustment_uses_effective_encoded_flags() {
     let ie_plain = quantized(7, 0x08, 0.0, 100.0);
     assert_eq!(quantized(7, 0x09, 0.0, 100.0), ie_plain);
     assert_eq!(quantized(7, 0x0A, 0.0, 100.0), ie_plain);
+}
+
+#[test]
+fn r3_encode_integers_exactly_uses_high_minus_low() {
+    // Live Dota 7.42a field m_flPlaybackRate (bits=10, flags=0x8, [0, 5]):
+    // span = (int)5 - (int)0 = 5 -> true_range = 8, step = 8 / 1024 = 1/128,
+    // max = 8 - 1/128 = 7.9921875 (0x40ffc000), so codes 128 * k decode to exact integers k.
+    let rate = quantized(10, 0x08, 0.0, 5.0);
+    assert_eq!(
+        (rate.bits(), rate.flags(), rate.min(), rate.max().to_bits()),
+        (10, 0x08, 0.0, 0x40ff_c000)
+    );
+    assert_eq!(quantized_value(rate, &[(0, 10)]), 0.0);
+    assert_eq!(quantized_value(rate, &[(128, 10)]), 1.0);
+    assert_eq!(quantized_value(rate, &[(256, 10)]), 2.0);
+    assert_eq!(quantized_value(rate, &[(640, 10)]), 5.0);
+    assert_eq!(quantized_value(rate, &[(896, 10)]), 7.0);
+    assert_eq!(quantized_value(rate, &[(1023, 10)]), 7.9921875);
+
+    // Signed integer range [-5, 5]: span = 5 - (-5) = 10 -> true_range = 16 -> ups bits 2 -> 4,
+    // adjusted range [-5.0, 10.0] with exact integer spacing across codes 0..=15.
+    let signed = quantized(2, 0x08, -5.0, 5.0);
+    assert_eq!(
+        (signed.bits(), signed.flags(), signed.min(), signed.max()),
+        (4, 0x08, -5.0, 10.0)
+    );
+    assert_eq!(quantized_value(signed, &[(0, 4)]), -5.0);
+    assert_eq!(quantized_value(signed, &[(5, 4)]), 0.0);
+    assert_eq!(quantized_value(signed, &[(10, 4)]), 5.0);
+    assert_eq!(quantized_value(signed, &[(15, 4)]), 10.0);
+
+    // Unit range [0, 1] (e.g. m_flCycle, m_flWaterLevel): span = 1 -> true_range = 2.
+    let water = quantized(8, 0x08, 0.0, 1.0);
+    assert_eq!(
+        (water.bits(), water.flags(), water.min(), water.max()),
+        (8, 0x08, 0.0, 1.9921875)
+    );
+    assert_eq!(quantized_value(water, &[(128, 8)]), 1.0);
 }

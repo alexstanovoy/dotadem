@@ -113,9 +113,7 @@ impl Quantized {
             min += step(max - min, bits);
         }
         if encoded & ENCODE_INTEGERS_EXACTLY != 0 {
-            // The game computes the span as minimum minus maximum, so the span is 1 unless the range is
-            // reversed, and the integer range two numbers wide.
-            let span = (min as i32).wrapping_sub(max as i32).max(1) as u32;
+            let span = (max as i32).wrapping_sub(min as i32).max(1) as u32;
             let true_range = 1u64 << (u32::BITS - span.leading_zeros());
             let mut needed = bits;
             while (1u64 << needed) < true_range {

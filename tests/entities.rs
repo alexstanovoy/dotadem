@@ -149,7 +149,8 @@ fn creation_uses_class_alternate_updated_and_kept_baselines() {
     upd_bl.apply_entries(None, &[(1, thing(1, &[]))]).unwrap();
     assert_eq!(upd_bl.entities.get(1).unwrap().i32(&fp(HEALTH)), Some(8));
 
-    // Server-kept baseline (update_baseline = true)
+    // Server-kept baseline (update_baseline = true): reused on same-serial recreate, cleared on
+    // direct slot replacement with a new serial.
     let mut kept = world();
     baseline_table(&mut kept, &[(THING, update_bytes(&[(HEALTH, Signed(1))]))]);
     let mut keep = kept.packet();
@@ -159,11 +160,11 @@ fn creation_uses_class_alternate_updated_and_kept_baselines() {
     let mut from_kept = kept.delta_packet(1);
     from_kept.baseline = 1;
     kept.set_tick(2);
-    kept.apply(&from_kept.bytes(&[(0, thing(2, &[]))], &[]))
+    kept.apply(&from_kept.bytes(&[(0, thing(1, &[]))], &[]))
         .unwrap();
     assert_eq!(kept.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(30));
     kept.set_tick(3);
-    kept.apply(&from_kept.bytes(&[(0, thing(3, &[]))], &[]))
+    kept.apply(&from_kept.bytes(&[(0, thing(2, &[]))], &[]))
         .unwrap();
     assert_eq!(kept.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(1));
 }
@@ -1030,7 +1031,8 @@ fn d2_deferred_min_tick_order_drops_stale_prevents_server_tick_rollback_and_omit
 #[test]
 fn d5_entity_unterminated_string_errors_instead_of_desyncing() {
     let mut w = world();
-    // Craft an entity create with an unterminated >512-byte string field followed by another field.
+    // Craft an entity create with a string exceeding Limits::DEFAULT.max_entity_string_bytes.
+    let over = Limits::DEFAULT.max_entity_string_bytes + 8;
     let mut bw = BitWriter::default();
     bw.ubitvar(0)
         .bits(2, 2)
@@ -1038,11 +1040,11 @@ fn d5_entity_unterminated_string_errors_instead_of_desyncing() {
         .bits(1, SERIAL_BITS)
         .varint32(0);
     bw.write_paths(&[NAME]);
-    bw.bytes(&[b'x'; 520]).bits(0, 8);
+    bw.bytes(&vec![b'x'; over]).bits(0, 8);
     let pkt = w.packet().bytes_of(1, bw.finish());
     let err = w.apply(&pkt).unwrap_err();
     assert!(
-        err.contains("not terminated within the 512 byte limit"),
+        err.contains("not terminated within the 4096 byte limit"),
         "expected strict string error, got: {err}"
     );
 }
@@ -1067,4 +1069,247 @@ fn d6_alternate_baseline_announced_before_entity_creation_applies_to_later_creat
     w.set_tick(2);
     w.apply_entries(Some(1), &[(3, thing(1, &[]))]).unwrap();
     assert_eq!(w.entities.get(3).unwrap().i32(&fp(HEALTH)), Some(777));
+}
+
+#[test]
+fn r2_p1_1_trailing_12_bit_entity_deletion_is_not_dropped() {
+    let mut w = world();
+    w.apply_entries(
+        None,
+        &[
+            (0, thing(1, &[(HEALTH, Signed(10))])),
+            (16, thing(2, &[(HEALTH, Signed(20))])),
+        ],
+    )
+    .unwrap();
+    assert!(w.entities.get(0).is_some());
+    assert!(w.entities.get(16).is_some());
+
+    // Craft delta entity_data where updated_entries (1 LEAVE on slot 16) takes exactly 12 bits
+    // (10-bit ubitvar(16) + 2-bit LEAVE), leaving EXACTLY 12 bits for the trailing deletion list
+    // (6-bit ubitvar count=1 + 6-bit ubitvar step=1 => deletes slot 0). Total = 24 bits (3 bytes).
+    let mut bw = BitWriter::default();
+    bw.ubitvar(16).bits(1, 2); // slot 16, LEAVE (12 bits)
+    bw.ubitvar(1).ubitvar(1); // count=1, step=1 => slot 0 (12 bits)
+    let raw = bw.finish();
+    assert_eq!(
+        raw.len(),
+        3,
+        "exact 24-bit payload => 12 bits left for deletions"
+    );
+    let pkt = w.delta_packet(1).bytes_of(1, raw);
+    w.set_tick(2);
+    w.apply(&pkt).unwrap();
+
+    assert!(
+        w.entities.get(0).is_none(),
+        "slot 0 must be deleted by exact 12-bit trailing deletion section"
+    );
+    assert!(
+        w.entities
+            .events()
+            .iter()
+            .any(|e| e.index == 0 && e.kind == EventKind::Deleted),
+        "Deleted event must be emitted for slot 0"
+    );
+
+    // Exact 12 trailing zero padding bits (count = 0) must be a clean no-op.
+    let mut pad = BitWriter::default();
+    pad.ubitvar(16).bits(1, 2); // 12 bits
+    pad.bits(0, 12); // 12 zero padding bits
+    let pad_raw = pad.finish();
+    assert_eq!(pad_raw.len(), 3);
+    let pad_pkt = w.delta_packet(2).bytes_of(1, pad_raw);
+    w.set_tick(3);
+    w.apply(&pad_pkt).unwrap();
+    assert!(w.entities.get(16).is_some());
+}
+
+#[test]
+fn r2_p1_2_same_class_slot_replacement_does_not_inherit_old_entity_baseline() {
+    let mut w = world();
+    baseline_table(&mut w, &[(THING, update_bytes(&[(HEALTH, Signed(1))]))]);
+
+    // Tick 1: create slot 0 (THING, serial=1, HEALTH=30) with update_baseline=true -> baseline slot 1.
+    let mut keep = w.packet();
+    keep.update_baseline = true;
+    w.apply(&keep.bytes(&[(0, thing(1, &[(HEALTH, Signed(30))]))], &[]))
+        .unwrap();
+    assert_eq!(w.entities.get(0).unwrap().i32(&fp(HEALTH)), Some(30));
+
+    // Atomicity check: a failing packet containing a direct slot replacement on slot 0 must NOT
+    // wipe entity_baselines[0], so a subsequent valid same-serial recreate still sees HEALTH=30.
+    let mut failing = w.delta_packet(1);
+    failing.baseline = 1;
+    w.set_tick(2);
+    assert!(
+        w.apply(&failing.bytes(&[(0, thing(2, &[])), (1, Entry::update(&[]))], &[]))
+            .is_err()
+    );
+
+    // Surviving same-serial recreate (e.g. PVS re-enter of serial=1) MUST still use kept baseline (30).
+    let mut reenter = w.delta_packet(1);
+    reenter.baseline = 1;
+    w.set_tick(2);
+    w.apply(&reenter.bytes(&[(0, thing(1, &[]))], &[])).unwrap();
+    assert_eq!(
+        w.entities.get(0).unwrap().i32(&fp(HEALTH)),
+        Some(30),
+        "same-serial recreate should still reuse kept entity baseline"
+    );
+
+    // Direct same-class slot replacement (new serial=2 on occupied slot 0 without prior DELETE)
+    // MUST NOT inherit old entity's entity_baselines (30); it must start from instancebaseline (1).
+    let mut replace = w.delta_packet(2);
+    replace.baseline = 1;
+    w.set_tick(3);
+    w.apply(&replace.bytes(&[(0, thing(2, &[]))], &[])).unwrap();
+    assert_eq!(
+        w.entities.get(0).unwrap().i32(&fp(HEALTH)),
+        Some(1),
+        "direct slot replacement with new serial must not inherit old entity baseline"
+    );
+}
+
+#[test]
+fn r2_p1_5_entity_strict_string_accepts_legitimate_source2_length_and_enforces_limit() {
+    let mut w = world();
+    let long_str = "s".repeat(1024);
+    w.apply_entries(
+        None,
+        &[(
+            0,
+            thing(1, &[(HEALTH, Signed(42)), (NAME, Text(&long_str))]),
+        )],
+    )
+    .unwrap();
+    let ent = w.entities.get(0).unwrap();
+    assert_eq!(ent.i32(&fp(HEALTH)), Some(42));
+    assert_eq!(ent.str(&fp(NAME)), Some(long_str.as_str()));
+
+    // Custom Limits::max_entity_string_bytes is enforced strictly.
+    let (serializers, classes) = layout();
+    let mut tight = World::new(
+        serializers,
+        classes,
+        Limits {
+            max_entity_string_bytes: 64,
+            ..Limits::DEFAULT
+        },
+        7,
+    );
+    tight.set_tick(1);
+    let ok64 = "a".repeat(64);
+    tight
+        .apply_entries(None, &[(0, thing(1, &[(NAME, Text(&ok64))]))])
+        .unwrap();
+    assert_eq!(
+        tight.entities.get(0).unwrap().str(&fp(NAME)),
+        Some(ok64.as_str())
+    );
+    let too_long = "b".repeat(65);
+    let err = tight
+        .apply_entries(None, &[(1, thing(1, &[(NAME, Text(&too_long))]))])
+        .unwrap_err();
+    assert!(
+        err.contains("not terminated within the 64 byte limit"),
+        "expected configured string limit error, got: {err}"
+    );
+}
+
+#[test]
+fn r2_p2_6_handle_is_valid_rejects_u32_max_and_invalid_entity_index() {
+    assert!(!Handle::INVALID.is_valid());
+    assert!(
+        !Handle::from_raw(u32::MAX).is_valid(),
+        "0xFFFF_FFFF (INVALID_EHANDLE_INDEX) must not be valid"
+    );
+    assert!(
+        !Handle::new(0x3FFF, 0).is_valid(),
+        "index 0x3FFF (MAX_ENTITIES - 1 sentinel) must not be valid"
+    );
+    assert!(
+        !Handle::new(0x3FFF, 42).is_valid(),
+        "index 0x3FFF with arbitrary serial must not be valid"
+    );
+    assert!(Handle::new(0, 0).is_valid());
+    assert!(Handle::new(0x3FFE, 1).is_valid());
+}
+
+#[test]
+fn r2_p3_10_entities_events_are_deterministic_across_instances() {
+    let mut w1 = world();
+    let mut w2 = world();
+    let pkt1 = w1.packet().bytes(
+        &[(0, thing(1, &[(HEALTH, Signed(10)), (MANA, Float(2.5))]))],
+        &[],
+    );
+    w1.apply(&pkt1).unwrap();
+    w2.apply(&pkt1).unwrap();
+    assert_eq!(
+        w1.entities.events(),
+        w2.entities.events(),
+        "identical replays parsed by two Entities instances must yield equal Event slices"
+    );
+    assert_eq!(
+        format!("{:?}", w1.entities.events()),
+        format!("{:?}", w2.entities.events()),
+        "Event Debug output must not expose non-deterministic global tracker_id"
+    );
+
+    // Cross-tracker safety guard must STILL reject foreign events in changed_paths().
+    w1.set_tick(2);
+    w2.set_tick(2);
+    let pkt2 = w1
+        .delta_packet(1)
+        .bytes(&[(0, Entry::update(&[(HEALTH, Signed(99))]))], &[]);
+    w1.apply(&pkt2).unwrap();
+    w2.apply(&pkt2).unwrap();
+    assert_eq!(w1.entities.events(), w2.entities.events());
+    assert_eq!(
+        w1.entities.changed_paths(&w1.entities.events()[0]),
+        &[fp(HEALTH)]
+    );
+    assert!(
+        w1.entities
+            .changed_paths(&w2.entities.events()[0])
+            .is_empty(),
+        "cross-tracker changed_paths guard must still return empty slice"
+    );
+}
+
+#[test]
+fn r2_p1_3_entity_ctransform_decodes_and_accounts_for_bytes() {
+    let mut b = SerializerBuilder::default();
+    b.serializer(
+        "CTransformOwner",
+        vec![
+            value("CTransform", "m_xInitialPathWorldToLocal").bits(32),
+            value("int32", "m_iMarker"),
+        ],
+    );
+    let serializers = b.build();
+    let classes = classes_for(&serializers, &[(0, "CTransformOwner")]);
+    let id_bits = classes.id_bits();
+    let mut w = World::new(serializers, classes, Limits::DEFAULT, 0);
+    w.set_tick(1);
+
+    let expected = [10.0f32, -20.5, 30.25, 15.0, 90.0, -45.0];
+    let mut bw = BitWriter::default();
+    bw.ubitvar(0)
+        .bits(2, 2)
+        .bits(0, id_bits)
+        .bits(1, SERIAL_BITS)
+        .varint32(0);
+    bw.write_paths(&[&[0], &[1]]);
+    for v in expected {
+        bw.bits(v.to_bits(), 32);
+    }
+    bw.signed_varint32(999);
+    let pkt = w.packet().bytes_of(1, bw.finish());
+    w.apply(&pkt).unwrap();
+
+    let ent = w.entities.get(0).unwrap();
+    assert_eq!(ent.transform(&fp(&[0])), Some(expected));
+    assert_eq!(ent.i32(&fp(&[1])), Some(999));
 }

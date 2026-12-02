@@ -28,18 +28,21 @@ impl Entities {
     }
 
     /// The values a new entity of class `class_id` in slot `index` starts from, using `alternate`
-    /// (the entry in `instancebaseline`, already generation-checked) when set.
+    /// (the entry in `instancebaseline`, already generation-checked) when set, or the kept
+    /// per-entity baseline when `use_entity_baseline` is true.
     pub(super) fn baseline(
         &mut self,
         class_id: u32,
         index: u32,
         alternate: Option<usize>,
+        use_entity_baseline: bool,
         body: &Body<'_>,
         tables: &StringTables,
     ) -> Result<State, EntityError> {
         let generation = self.invalidate_baselines(tables);
         let over = |over: OverBudget| EntityError::new(over.into());
-        if body.is_delta
+        if use_entity_baseline
+            && body.is_delta
             && alternate.is_none()
             && let Some((kept_class, kept)) = &self.entity_baselines[index as usize][body.baseline]
             && *kept_class == class_id
@@ -84,6 +87,7 @@ impl Entities {
                 &mut BitReader::new(raw),
                 &mut state,
                 &mut self.scratch,
+                self.limits.max_entity_string_bytes,
             )
             .map_err(|fault| {
                 let mut error = EntityError::new(fault);

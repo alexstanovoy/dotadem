@@ -78,6 +78,9 @@ fn same_value(a: &Value, b: &Value) -> bool {
         (Value::Vector2(a), Value::Vector2(b)) => all_bits(a).eq(all_bits(b)),
         (Value::Vector3(a), Value::Vector3(b)) => all_bits(a).eq(all_bits(b)),
         (Value::Vector4(a), Value::Vector4(b)) => all_bits(a).eq(all_bits(b)),
+        (Value::Transform(a), Value::Transform(b)) => {
+            all_bits(a.as_slice()).eq(all_bits(b.as_slice()))
+        }
         _ => a == b,
     }
 }

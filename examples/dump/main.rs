@@ -632,6 +632,7 @@ fn canonical(value: &Value) -> String {
         Value::Vector2(values) => components(values),
         Value::Vector3(values) => components(values),
         Value::Vector4(values) => components(values),
+        Value::Transform(values) => components(values.as_slice()),
         Value::String(_) => "s".to_owned(),
         _ => "-".to_owned(),
     }

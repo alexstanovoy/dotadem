@@ -138,6 +138,13 @@ define_limits! {
     /// Most bytes all entity states store together.
     max_entity_bytes,
 
+    /// Longest string field [`Entities`](crate::Entities) accepts, in bytes (excluding NUL).
+    /// Source 2 strings are usually short, while long descriptions or chat strings can exceed 512
+    /// bytes.
+    MAX_ENTITY_STRING_BYTES: usize = 4096;
+    /// Longest string field an entity stores, in bytes.
+    max_entity_string_bytes,
+
     /// Most packet entities messages held back until the update they are a delta from has been
     /// read.
     MAX_DEFERRED_PACKETS: usize = 20;
@@ -181,6 +188,7 @@ const _: () = assert!(MAX_DECOMPRESSED_BYTES <= MAX_FILE_BYTES);
 const _: () = assert!(MAX_PAYLOAD_BYTES <= u32::MAX as usize);
 const _: () = assert!(MAX_STRING_TABLE_VALUE_BYTES <= MAX_STRING_TABLES_BYTES);
 const _: () = assert!(MAX_DECOMPRESSED_BYTES <= MAX_DEFERRED_BYTES);
+const _: () = assert!(MAX_ENTITY_STRING_BYTES <= MAX_ENTITY_BYTES);
 
 impl Default for Limits {
     fn default() -> Self {

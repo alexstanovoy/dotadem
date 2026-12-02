@@ -153,10 +153,10 @@ fn string_and_blob_decoders_handle_terminators_raw_bytes_and_limits() {
         Ok(V::String([0xFF, 0xFE][..].into()))
     );
     let mut long = BitWriter::default();
-    long.bytes(&vec![b'x'; MAX_STRING_BYTES + 40]);
+    long.bytes(&vec![b'x'; MAX_STRING_BYTES + 40]).bits(0, 8);
     assert_eq!(
         decode_with_rest(D::String, &long),
-        (V::String(vec![b'x'; MAX_STRING_BYTES].into()), 40 * 8)
+        (V::String(vec![b'x'; MAX_STRING_BYTES].into()), 0)
     );
 
     let mut unaligned = BitWriter::default();
@@ -839,5 +839,86 @@ fn d7_quantized_31_bits_handles_round_down_round_up_and_encode_integers() {
         "ENCODE_INTEGERS_EXACTLY at 31 bits must have max > min, got min={} max={}",
         ie.min(),
         ie.max()
+    );
+}
+
+#[test]
+fn r2_p1_3_ctransform_resolves_6_float_decoder_and_keeps_bitstream_aligned() {
+    let coord = Encoding {
+        encoder: Some("coord"),
+        ..Encoding::default()
+    };
+    let bits32 = Encoding {
+        bit_count: Some(32),
+        ..Encoding::default()
+    };
+    assert_eq!(
+        resolve("CTransform", Encoding::default()),
+        Ok(vec_dec(6, F::NoScale))
+    );
+    assert_eq!(resolve("CTransform", coord), Ok(vec_dec(6, F::Coord)));
+    assert_eq!(resolve("CTransform", bits32), Ok(vec_dec(6, F::NoScale)));
+    assert_eq!(resolve("CTransformWS", coord), Ok(vec_dec(6, F::Coord)));
+
+    let dec = resolve("CTransform", bits32).unwrap();
+    let expected = [1.0f32, -2.5, 3.25, 45.0, 90.0, 180.0];
+    let mut w = BitWriter::default();
+    for v in expected {
+        w.bits(v.to_bits(), 32);
+    }
+    w.varint32(0x1234_5678);
+    let raw = w.finish();
+    let mut reader = BitReader::new(&raw);
+    let val = dec.decode(&mut reader).unwrap();
+    assert_eq!(val.as_transform(), Some(expected));
+    assert_eq!(
+        D::VarUnsigned32.decode(&mut reader),
+        Ok(V::U32(0x1234_5678)),
+        "CTransform must consume all 6 floats so subsequent fields stay aligned"
+    );
+
+    // Coord-encoded CTransform (as used by CBaseAnimGraph.m_RelativeTransforms in Dota 7.42a).
+    let coord_dec = resolve("CTransform", coord).unwrap();
+    let one = [(1, 1), (0, 1), (0, 1), (0, 14)]; // coord 1.0
+    let mut cw = BitWriter::default();
+    for _ in 0..6 {
+        for &(val, width) in &one {
+            cw.bits(val, width);
+        }
+    }
+    cw.varint32(77);
+    let craw = cw.finish();
+    let mut creader = BitReader::new(&craw);
+    assert_eq!(
+        coord_dec.decode(&mut creader).unwrap().as_transform(),
+        Some([1.0; 6])
+    );
+    assert_eq!(D::VarUnsigned32.decode(&mut creader), Ok(V::U32(77)));
+}
+
+#[test]
+fn r2_p1_5_nonstrict_long_string_drains_to_nul_and_enforces_dos_cap() {
+    let mut w = BitWriter::default();
+    w.bytes(&vec![b'x'; MAX_STRING_BYTES + 88])
+        .bits(0, 8)
+        .varint32(0x1234_5678);
+    let raw = w.finish();
+    let mut reader = BitReader::new(&raw);
+    assert_eq!(
+        D::String.decode(&mut reader),
+        Ok(V::String(vec![b'x'; MAX_STRING_BYTES].into()))
+    );
+    assert_eq!(
+        D::VarUnsigned32.decode(&mut reader),
+        Ok(V::U32(0x1234_5678)),
+        "non-strict long string must drain through NUL so following fields stay aligned"
+    );
+
+    let huge = vec![b'a'; 70_000];
+    let mut huge_reader = BitReader::new(&huge);
+    let err = D::String.decode(&mut huge_reader).unwrap_err();
+    assert!(
+        matches!(err, dotadem::Fault::StringTooLong { .. }),
+        "unterminated oversized string must hit DoS ceiling, got: {err}"
     );
 }

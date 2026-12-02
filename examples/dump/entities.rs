@@ -79,6 +79,7 @@ fn render_plain(value: &Value) -> String {
         Value::Vector2(values) => components(values),
         Value::Vector3(values) => components(values),
         Value::Vector4(values) => components(values),
+        Value::Transform(values) => components(values.as_slice()),
         Value::String(bytes) => format!("s{}", quote(String::from_utf8_lossy(bytes).as_bytes())),
         Value::Blob(bytes) => format!("x{}:{:016x}", bytes.len(), fnv1a(bytes)),
         Value::Pointer(_) => "p1".to_owned(),
@@ -214,6 +215,7 @@ fn identical(a: &Value, b: &Value) -> bool {
         (Value::Vector2(a), Value::Vector2(b)) => same(a, b),
         (Value::Vector3(a), Value::Vector3(b)) => same(a, b),
         (Value::Vector4(a), Value::Vector4(b)) => same(a, b),
+        (Value::Transform(a), Value::Transform(b)) => same(a.as_slice(), b.as_slice()),
         _ => a == b,
     }
 }

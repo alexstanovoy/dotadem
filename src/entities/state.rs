@@ -94,11 +94,12 @@ fn child_key(key: u64, depth: usize, index: u32) -> Option<u64> {
 pub(super) const ENTRY_BASE_BYTES: usize =
     std::mem::size_of::<u64>() + std::mem::size_of::<Value>();
 
-/// Memory cost of one stored `(key, value)` entry, including heap payload bytes of strings and
-/// binary blocks so shared baselines cannot amplify memory beyond the budget.
+/// Memory cost of one stored `(key, value)` entry, including heap payload bytes of strings,
+/// binary blocks, and transforms so shared baselines cannot amplify memory beyond the budget.
 pub(super) fn value_bytes(value: &Value) -> usize {
     let payload = match value {
         Value::String(bytes) | Value::Blob(bytes) => bytes.len(),
+        Value::Transform(_) => std::mem::size_of::<[f32; 6]>(),
         _ => 0,
     };
     ENTRY_BASE_BYTES + payload

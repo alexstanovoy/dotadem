@@ -13,8 +13,12 @@ use crate::bits::BitReader;
 use crate::error::Fault;
 use crate::quantized::{self, FLAGS_MASK, Quantized};
 
-/// Most bytes a string field reads; a longer string is cut there, without its terminator.
+/// Most bytes a string field retains in [`Decoder::decode`] (and accepts in
+/// [`Decoder::decode_strict`]).
 pub const MAX_STRING_BYTES: usize = 512;
+/// Hard wire ceiling (in bytes, excluding NUL) for draining overlong strings in non-strict
+/// [`Decoder::decode`], preventing bitstream desynchronization while bounding DoS work.
+pub const MAX_STRING_WIRE_BYTES: usize = 1 << 16;
 /// Most bytes a binary field holds.
 pub const MAX_BLOB_BYTES: usize = 1 << 20;
 
@@ -130,7 +134,7 @@ pub enum Decoder {
     Float(FloatDecoder),
     /// Three angles.
     QAngle(QAngleDecoder),
-    /// 2 to 4 floats.
+    /// 2 to 4, or 6 (`CTransform` / `CTransformWS`), floats.
     Vector {
         /// How many components.
         dimensions: u8,
@@ -170,6 +174,8 @@ pub enum Value {
     Vector3([f32; 3]),
     /// Four floats.
     Vector4([f32; 4]),
+    /// Six floats: a Source 2 `CTransform` / `CTransformWS` (`position + QAngle`).
+    Transform(Arc<[f32; 6]>),
     /// A string's bytes, not necessarily UTF-8.
     String(Arc<[u8]>),
     /// A binary block.
@@ -207,6 +213,16 @@ impl Value {
         as_vector4 -> Vector4([f32; 4]);
         /// The selected alternative of a polymorphic pointer, if the value is one.
         as_pointer -> Pointer(Option<u32>);
+    }
+
+    /// The six components of a `CTransform` / `CTransformWS` (`position + QAngle`), if the
+    /// value is one.
+    #[must_use]
+    pub fn as_transform(&self) -> Option<[f32; 6]> {
+        match self {
+            Self::Transform(values) => Some(**values),
+            _ => None,
+        }
     }
 
     /// The value as an `i32`, if it is an integer that fits.
@@ -478,6 +494,7 @@ impl Decoder {
             "Vector" | "VectorWS" if encoding.encoder == Some("normal") => Ok(Self::VectorNormal),
             "Vector" | "VectorWS" => vector(3),
             "Vector4D" | "Quaternion" => vector(4),
+            "CTransform" | "CTransformWS" => vector(6),
             "bool" => Ok(Self::Bool),
             "int8" | "int16" | "int32" | "HeroID_t" => Ok(Self::VarSigned32),
             "int64" => Ok(Self::VarSigned64),
@@ -493,31 +510,34 @@ impl Decoder {
         }
     }
 
-    /// Reads one value using Source 2 wire compatibility: a string reaching [`MAX_STRING_BYTES`]
-    /// without a zero byte stops there and returns the prefix. Use [`Decoder::decode_strict`] to
-    /// fail on unterminated strings at the limit.
+    /// Reads one value using Source 2 wire compatibility: a string longer than [`MAX_STRING_BYTES`]
+    /// retains its first [`MAX_STRING_BYTES`] bytes and drains the remainder through its NUL
+    /// terminator (up to [`MAX_STRING_WIRE_BYTES`]) so the bit stream stays aligned. Use
+    /// [`Decoder::decode_strict`] to fail immediately if a string exceeds [`MAX_STRING_BYTES`].
     ///
     /// # Errors
     ///
-    /// When the stream ends inside it, or it is malformed: a binary block above [`MAX_BLOB_BYTES`],
-    /// or a polymorphic pointer selecting a type it does not have.
+    /// When the stream ends inside it, or it is malformed: a string exceeding
+    /// [`MAX_STRING_WIRE_BYTES`], a binary block above [`MAX_BLOB_BYTES`], or a polymorphic
+    /// pointer selecting a type it does not have.
     pub fn decode(&self, reader: &mut BitReader<'_>) -> Result<Value, Fault> {
-        self.decode_with_limits(reader, MAX_BLOB_BYTES, false)
+        self.decode_with_limits(reader, MAX_STRING_BYTES, MAX_BLOB_BYTES, false)
     }
 
     /// As [`Decoder::decode`], but returns [`Fault::StringTooLong`] if a string reaches
-    /// [`MAX_STRING_BYTES`] without a zero terminator instead of returning a prefix.
+    /// [`MAX_STRING_BYTES`] without a zero terminator instead of retaining a prefix.
     ///
     /// # Errors
     ///
     /// As [`Decoder::decode`], plus [`Fault::StringTooLong`].
     pub fn decode_strict(&self, reader: &mut BitReader<'_>) -> Result<Value, Fault> {
-        self.decode_with_limits(reader, MAX_BLOB_BYTES, true)
+        self.decode_with_limits(reader, MAX_STRING_BYTES, MAX_BLOB_BYTES, true)
     }
 
     pub(crate) fn decode_with_limits(
         &self,
         reader: &mut BitReader<'_>,
+        max_string_bytes: usize,
         max_blob_bytes: usize,
         strict_string: bool,
     ) -> Result<Value, Fault> {
@@ -545,7 +565,7 @@ impl Decoder {
                 let low = u64::from(reader.read_bits(32)?);
                 Value::U64(low | u64::from(reader.read_bits(32)?) << 32)
             }
-            Self::String => decode_string(reader, strict_string)?,
+            Self::String => decode_string(reader, max_string_bytes, strict_string)?,
             Self::Blob => decode_blob(reader, max_blob_bytes)?,
             Self::Float(float) => Value::F32(float.read(reader)?),
             Self::QAngle(angle) => Value::Vector3(angle.read(reader)?),
@@ -559,13 +579,27 @@ impl Decoder {
     }
 }
 
-fn decode_string(reader: &mut BitReader<'_>, strict: bool) -> Result<Value, Fault> {
+const _: () = assert!(std::mem::size_of::<Value>() <= 24);
+
+fn decode_string(
+    reader: &mut BitReader<'_>,
+    max_bytes: usize,
+    strict: bool,
+) -> Result<Value, Fault> {
     let mut bytes = Vec::new();
-    let terminated = reader.read_terminated(&mut bytes, MAX_STRING_BYTES)?;
-    if strict && !terminated {
-        return Err(Fault::StringTooLong {
-            limit: MAX_STRING_BYTES as u64,
-        });
+    let terminated = reader.read_terminated(&mut bytes, max_bytes)?;
+    if !terminated {
+        if strict {
+            return Err(Fault::StringTooLong {
+                limit: max_bytes as u64,
+            });
+        }
+        let drain_limit = MAX_STRING_WIRE_BYTES.saturating_sub(max_bytes);
+        if !reader.skip_until_zero(drain_limit)? {
+            return Err(Fault::StringTooLong {
+                limit: MAX_STRING_WIRE_BYTES as u64,
+            });
+        }
     }
     Ok(Value::String(bytes.into()))
 }
@@ -598,6 +632,14 @@ fn decode_vector(
             element.read(reader)?,
             element.read(reader)?,
         ]),
+        6 => Value::Transform(Arc::new([
+            element.read(reader)?,
+            element.read(reader)?,
+            element.read(reader)?,
+            element.read(reader)?,
+            element.read(reader)?,
+            element.read(reader)?,
+        ])),
         _ => Value::Vector4([
             element.read(reader)?,
             element.read(reader)?,

@@ -60,6 +60,7 @@ pub(super) fn stage_update(
     reader: &mut BitReader<'_>,
     state: &State,
     scratch: &mut Scratch,
+    max_string_bytes: usize,
 ) -> Result<PreparedEdits, EntityFault> {
     scratch.paths.clear();
     scratch.alternatives.clear();
@@ -74,6 +75,7 @@ pub(super) fn stage_update(
         scratch,
         &mut edits,
         &mut staged,
+        max_string_bytes,
     ) {
         scratch.trim();
         return Err(error);
@@ -83,6 +85,7 @@ pub(super) fn stage_update(
     prepared
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_items(
     serializers: &Serializers,
     root: SerializerId,
@@ -91,6 +94,7 @@ fn decode_items(
     scratch: &mut Scratch,
     edits: &mut Edits,
     staged: &mut StagingReservation,
+    max_string_bytes: usize,
 ) -> Result<(), EntityFault> {
     let Scratch {
         paths,
@@ -126,7 +130,8 @@ fn decode_items(
                 path: *path,
             });
         };
-        let value = decode_bounded_value(&decoder, reader, number, *path, staged)?;
+        let value =
+            decode_bounded_value(&decoder, reader, number, *path, staged, max_string_bytes)?;
         let write = classify_write(field.kind(), value, number, path, key, alternatives)?;
         let item = Item {
             key,
@@ -154,15 +159,20 @@ fn decode_bounded_value(
     number: usize,
     path: FieldPath,
     staged: &StagingReservation,
+    max_string_bytes: usize,
 ) -> Result<Value, EntityFault> {
-    let blob_cap = staged
-        .remaining_bytes()
-        .saturating_sub(ENTRY_BASE_BYTES)
-        .min(MAX_BLOB_BYTES);
+    let remaining = staged.remaining_bytes().saturating_sub(ENTRY_BASE_BYTES);
+    let string_cap = remaining.min(max_string_bytes);
+    let blob_cap = remaining.min(MAX_BLOB_BYTES);
     decoder
-        .decode_with_limits(reader, blob_cap, true)
+        .decode_with_limits(reader, string_cap, blob_cap, true)
         .map_err(|fault| match fault {
             Fault::BlobTooLarge { limit, .. } if limit < MAX_BLOB_BYTES as u64 => {
+                EntityFault::TooManyBytes {
+                    limit: staged.limit_bytes(),
+                }
+            }
+            Fault::StringTooLong { limit } if limit < max_string_bytes as u64 => {
                 EntityFault::TooManyBytes {
                     limit: staged.limit_bytes(),
                 }
@@ -226,8 +236,9 @@ pub(super) fn read_update(
     reader: &mut BitReader<'_>,
     state: &mut State,
     scratch: &mut Scratch,
+    max_string_bytes: usize,
 ) -> Result<(), EntityFault> {
-    let edits = stage_update(serializers, root, reader, state, scratch)?;
+    let edits = stage_update(serializers, root, reader, state, scratch, max_string_bytes)?;
     scratch.recycle(edits.commit(state));
     Ok(())
 }

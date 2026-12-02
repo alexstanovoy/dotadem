@@ -259,6 +259,27 @@ impl<'a> BitReader<'a> {
         Ok(false)
     }
 
+    /// Skips up to `limit` non-zero payload bytes until a terminating zero byte is consumed.
+    /// Returns whether the zero byte was found within `limit` payload bytes.
+    ///
+    /// # Errors
+    ///
+    /// When the stream ends before the zero byte or before checking the byte following the
+    /// `limit`th payload byte.
+    pub fn skip_until_zero(&mut self, limit: usize) -> Result<bool, Fault> {
+        for _ in 0..limit {
+            if self.read_bits(8)? == 0 {
+                return Ok(true);
+            }
+        }
+        self.check("bits", 8)?;
+        if self.peek_bits(8) == 0 {
+            let _ = self.read_bits(8)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Appends `count` bits to `out` as bytes, lowest bit first; a last partial byte has its
     /// unused high bits zero.
     ///

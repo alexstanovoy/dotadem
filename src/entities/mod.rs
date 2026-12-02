@@ -135,10 +135,14 @@ impl Handle {
         self.0 >> INDEX_BITS
     }
 
-    /// Whether it refers to an entity (it is not [`Handle::INVALID`]).
+    /// Invalid entity index sentinel (`MAX_ENTITIES - 1`, i.e. `0x3FFF`).
+    const INVALID_INDEX: u32 = MAX_ENTITIES as u32 - 1;
+
+    /// Whether this handle refers to a valid entity slot (neither [`Handle::INVALID`],
+    /// `0xFFFF_FFFF`, nor any handle carrying the invalid entity index `0x3FFF`).
     #[must_use]
     pub fn is_valid(self) -> bool {
-        self != Self::INVALID
+        self.index() != Self::INVALID_INDEX
     }
 }
 
@@ -232,6 +236,10 @@ impl Entity {
         /// The boolean at `path`.
         bool -> as_bool(bool);
         /// The integer at `path`, if it is one and fits.
+        ///
+        /// Note: signed boxed aliases kept on unsigned varint decoding for wire compatibility
+        /// (`PlayerID_t`, `AbilityID_t`, `CEntityIndex`, `CPlayerSlot`, `GameTick_t`) are stored
+        /// as zigzag-encoded [`Value::U32`]; use [`Self::zigzag_i32`] for those fields.
         i32 -> as_i32(i32);
         /// The integer at `path`, if it is one and fits.
         u32 -> as_u32(u32);
@@ -251,6 +259,8 @@ impl Entity {
         vector3 -> as_vector3([f32; 3]);
         /// The four-dimensional vector or quaternion at `path`.
         vector4 -> as_vector4([f32; 4]);
+        /// The six-component `CTransform` / `CTransformWS` (`position + QAngle`) at `path`.
+        transform -> as_transform([f32; 6]);
         /// The text at `path`, if it is a string of valid UTF-8.
         str -> as_str(&str);
         /// The bytes of the string or binary block at `path`.
@@ -286,7 +296,11 @@ pub enum EventKind {
 }
 
 /// An effect of a packet entities message on an entity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Equality and [`Debug`] compare and display only deterministic observable fields; the internal
+/// tracker guard used by [`Entities::changed_paths`] is intentionally excluded so two
+/// [`Entities`] instances processing identical packets produce identical [`Event`] values.
+#[derive(Clone, Copy)]
 pub struct Event {
     /// What happened.
     pub kind: EventKind,
@@ -299,6 +313,33 @@ pub struct Event {
     changed: (u32, u32),
     tracker_id: u64,
     generation: u64,
+}
+
+impl PartialEq for Event {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.index == other.index
+            && self.serial == other.serial
+            && self.class_id == other.class_id
+            && self.changed == other.changed
+            && self.generation == other.generation
+    }
+}
+
+impl Eq for Event {}
+
+impl std::fmt::Debug for Event {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Event")
+            .field("kind", &self.kind)
+            .field("index", &self.index)
+            .field("serial", &self.serial)
+            .field("class_id", &self.class_id)
+            .field("changed", &self.changed)
+            .field("generation", &self.generation)
+            .finish()
+    }
 }
 
 /// Why a packet entities message could not be applied: which entity and bit of its data, and what
@@ -963,7 +1004,7 @@ impl Entities {
                     self.queue_delete(slot_idx as u32);
                 }
             }
-        } else if ctx.body.is_delta && reader.bits_left() > DELETIONS_MIN_BITS {
+        } else if ctx.body.is_delta && reader.bits_left() >= DELETIONS_MIN_BITS {
             self.read_deletions(&mut reader)?;
         }
         Ok(())
@@ -1079,18 +1120,26 @@ impl Entities {
             self.ops.push(Op::Delete(old));
         }
         // An empty slot or surviving sequential Recreate inherits a previously announced alternate
-        // baseline within the same StringTables generation; slot replacement clears the old
-        // entity's alternate baseline and a full snapshot replacement starts fresh.
+        // or per-entity baseline within the same StringTables generation; direct slot replacement
+        // (new serial/class on an occupied slot without prior DELETE) and full snapshot replacement
+        // must not inherit the replaced entity's baselines.
+        let keep_slot_baselines = !ctx.replace && (existing.is_none() || same);
         let alternate_entry = match ctx.body.alternate_baseline_for(index) {
             Some(entry) => entry,
-            None if !ctx.replace && (existing.is_none() || same) => self.alternate_baselines
-                [index as usize]
+            None if keep_slot_baselines => self.alternate_baselines[index as usize]
                 .filter(|&(gen_id, _)| gen_id == ctx.generation)
                 .map(|(_, entry)| entry),
             None => None,
         };
         let mut state = self
-            .baseline(class_id, index, alternate_entry, ctx.body, ctx.tables)
+            .baseline(
+                class_id,
+                index,
+                alternate_entry,
+                keep_slot_baselines,
+                ctx.body,
+                ctx.tables,
+            )
             .map_err(|error| named(&self.classes, class_id, error))?;
         read_update(
             &self.serializers,
@@ -1098,6 +1147,7 @@ impl Entities {
             reader,
             &mut state,
             &mut self.scratch,
+            self.limits.max_entity_string_bytes,
         )
         .map_err(|fault| named(&self.classes, class_id, EntityError::new(fault)))?;
         let baseline_copy =
@@ -1173,6 +1223,7 @@ impl Entities {
                 reader,
                 &entity.state,
                 &mut self.scratch,
+                self.limits.max_entity_string_bytes,
             )
             .map_err(|fault| named(&self.classes, class_id, EntityError::new(fault)))?;
             let changed =

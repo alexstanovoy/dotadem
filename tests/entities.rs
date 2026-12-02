@@ -1895,3 +1895,35 @@ fn rejected_snapshot_preserves_budget_charge_for_a_reused_class_baseline() {
     w.apply(&packet).unwrap();
     assert_eq!(w.entities.get(2).unwrap().i32(&fp(MANA)), Some(8));
 }
+
+#[test]
+fn deferred_queue_applies_older_ready_packet_before_newer_ready_packet() {
+    let mut w = world();
+    w.set_tick(10);
+    w.apply_entries(None, &[(3, thing(7, &[]))]).unwrap();
+
+    let mut pending = w.delta_packet(12);
+    pending.server_tick = Some(14);
+    w.apply(&pending.bytes(&[(3, Entry::update(&[(MANA, Float(8.0))]))], &[]))
+        .unwrap();
+    pending.server_tick = Some(13);
+    w.apply(&pending.bytes(&[(3, Entry::update(&[(HEALTH, Signed(11))]))], &[]))
+        .unwrap();
+
+    let mut base = w.delta_packet(10);
+    base.server_tick = Some(12);
+    w.apply(&base.bytes(&[(3, Entry::update(&[(NAME, Text("base"))]))], &[]))
+        .unwrap();
+    let entity = w.entities.get(3).unwrap();
+    assert_eq!(
+        (entity.i32(&fp(HEALTH)), entity.f32(&fp(MANA))),
+        (Some(11), Some(8.0))
+    );
+    let paths: Vec<_> = w
+        .entities
+        .events()
+        .iter()
+        .map(|event| w.entities.changed_paths(event).to_vec())
+        .collect();
+    assert_eq!(paths, [vec![fp(NAME)], vec![fp(HEALTH)], vec![fp(MANA)]]);
+}

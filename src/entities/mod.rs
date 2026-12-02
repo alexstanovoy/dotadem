@@ -56,7 +56,7 @@ mod fields;
 mod scheduler;
 mod state;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -624,6 +624,8 @@ pub struct Entities {
     alternate_baselines: Vec<Option<(u64, usize)>>,
     /// The parsed baselines of the classes by entry of the baseline table.
     class_baselines: Vec<Option<ClassBaseline>>,
+    /// Class baseline changes staged while reading a packet.
+    staged_class_baselines: HashMap<usize, ClassBaseline>,
     /// The `StringTables` generation `class_baselines` was populated from.
     baseline_generation: u64,
     server_tick: u32,
@@ -660,6 +662,7 @@ impl Entities {
                 .collect(),
             alternate_baselines: vec![None; MAX_ENTITIES],
             class_baselines: Vec::new(),
+            staged_class_baselines: HashMap::new(),
             baseline_generation: 0,
             server_tick: 0,
             entities_tick: None,
@@ -951,10 +954,12 @@ impl Entities {
         if let Err(error) = self.read_message(&ctx, &mut staged_changed) {
             // Dropping `self.ops` releases every staged budget reservation automatically.
             self.ops.clear();
+            self.staged_class_baselines.clear();
             staged_changed.clear();
             self.staged_changed = staged_changed;
             return Err(error);
         }
+        self.commit_class_baselines();
         if clear_events {
             self.events.clear();
             self.event_generation = self.event_generation.wrapping_add(1);

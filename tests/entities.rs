@@ -1313,3 +1313,77 @@ fn r2_p1_3_entity_ctransform_decodes_and_accounts_for_bytes() {
     assert_eq!(ent.transform(&fp(&[0])), Some(expected));
     assert_eq!(ent.i32(&fp(&[1])), Some(999));
 }
+
+#[test]
+fn failed_snapshot_does_not_consume_class_baseline_budget() {
+    let (serializers, classes) = layout();
+    let mut w = World::new(
+        serializers,
+        classes,
+        Limits {
+            max_entity_values: 2,
+            ..Limits::DEFAULT
+        },
+        7,
+    );
+    baseline_table(&mut w, &[(THING, update_bytes(&[(HEALTH, Signed(10))]))]);
+    let bad = w
+        .packet()
+        .bytes(&[(0, thing(1, &[])), (1, Entry::update(&[]))], &[]);
+    let err = w.apply_snapshot(&bad).unwrap_err();
+    assert!(matches!(*err.fault, EntityFault::MissingEntity));
+    assert_eq!(err.index, Some(1));
+    assert!(w.entities.events().is_empty());
+
+    let values = &[(HEALTH, Signed(4)), (MANA, Signed(8))];
+    w.apply_entries(None, &[(2, Entry::create(STATS, 1, values))])
+        .unwrap();
+    let stats = w.entities.get(2).unwrap();
+    assert_eq!(
+        (stats.i32(&fp(HEALTH)), stats.i32(&fp(MANA))),
+        (Some(4), Some(8))
+    );
+}
+
+#[test]
+fn updating_baseline_revision_releases_the_old_cache_before_decoding() {
+    let (serializers, classes) = layout();
+    let mut w = World::new(
+        serializers,
+        classes,
+        Limits {
+            max_entity_values: 2,
+            ..Limits::DEFAULT
+        },
+        7,
+    );
+    baseline_table(&mut w, &[(THING, update_bytes(&[(HEALTH, Signed(10))]))]);
+    w.apply_entries(None, &[(0, thing(1, &[]))]).unwrap();
+    w.apply_entries(None, &[(0, Entry::Delete)]).unwrap();
+    replace_baseline(&mut w, 0, THING, &update_bytes(&[(HEALTH, Signed(30))]));
+    w.apply_entries(None, &[(1, thing(1, &[]))]).unwrap();
+    assert_eq!(w.entities.get(1).unwrap().i32(&fp(HEALTH)), Some(30));
+}
+
+#[test]
+fn reinterpreting_shared_baseline_releases_previous_layout_at_value_limit() {
+    let (serializers, classes) = layout();
+    let mut w = World::new(
+        serializers,
+        classes,
+        Limits {
+            max_entity_values: 2,
+            ..Limits::DEFAULT
+        },
+        7,
+    );
+    baseline_table(&mut w, &[(THING, update_bytes(&[(HEALTH, Signed(10))]))]);
+    w.apply_entries(None, &[(0, thing(1, &[]))]).unwrap();
+    w.apply_entries(None, &[(0, Entry::Delete)]).unwrap();
+
+    let mut alternate = w.packet();
+    alternate.alternate_baselines = vec![(1, 0)];
+    w.apply(&alternate.bytes(&[(1, Entry::create(STATS, 1, &[]))], &[]))
+        .unwrap();
+    assert_eq!(w.entities.get(1).unwrap().i32(&fp(HEALTH)), Some(10));
+}

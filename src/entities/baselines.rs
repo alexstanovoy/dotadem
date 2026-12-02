@@ -27,6 +27,16 @@ impl Entities {
         generation
     }
 
+    /// Publishes the class baselines read by a packet that staged successfully.
+    pub(super) fn commit_class_baselines(&mut self) {
+        for (entry, baseline) in self.staged_class_baselines.drain() {
+            if self.class_baselines.len() <= entry {
+                self.class_baselines.resize_with(entry + 1, || None);
+            }
+            self.class_baselines[entry] = Some(baseline);
+        }
+    }
+
     /// The values a new entity of class `class_id` in slot `index` starts from, using `alternate`
     /// (the entry in `instancebaseline`, already generation-checked) when set, or the kept
     /// per-entity baseline when `use_entity_baseline` is true.
@@ -66,45 +76,52 @@ impl Entities {
             }
             return Ok(State::new(&self.budget));
         };
-        if self.class_baselines.len() <= entry {
-            self.class_baselines.resize_with(entry + 1, || None);
+        let cached = self
+            .staged_class_baselines
+            .get(&entry)
+            .or_else(|| self.class_baselines.get(entry).and_then(Option::as_ref));
+        if let Some(cached) = cached
+            && cached.generation == generation
+            && cached.revision == revision
+            && cached.class_id == class_id
+        {
+            return cached.state.try_clone().map_err(over);
         }
-        let cached = &self.class_baselines[entry];
-        if !cached.as_ref().is_some_and(|cached| {
-            cached.generation == generation
-                && cached.revision == revision
-                && cached.class_id == class_id
-        }) {
-            self.class_baselines[entry] = None;
-            let class = self
-                .classes
-                .get(class_id)
-                .expect("the class was looked up by the caller");
-            let mut state = State::new(&self.budget);
-            read_update(
-                &self.serializers,
-                class.serializer(),
-                &mut BitReader::new(raw),
-                &mut state,
-                &mut self.scratch,
-                self.limits.max_entity_string_bytes,
-            )
-            .map_err(|fault| {
-                let mut error = EntityError::new(fault);
-                error.in_baseline = true;
-                error
-            })?;
-            self.class_baselines[entry] = Some(ClassBaseline {
+        // Evict the obsolete interpretation before reserving budget for its replacement.
+        // Only a successfully staged packet may publish the replacement.
+        self.staged_class_baselines.remove(&entry);
+        if let Some(slot) = self.class_baselines.get_mut(entry) {
+            *slot = None;
+        }
+        let class = self
+            .classes
+            .get(class_id)
+            .expect("the class was looked up by the caller");
+        let mut state = State::new(&self.budget);
+        read_update(
+            &self.serializers,
+            class.serializer(),
+            &mut BitReader::new(raw),
+            &mut state,
+            &mut self.scratch,
+            self.limits.max_entity_string_bytes,
+        )
+        .map_err(|fault| {
+            let mut error = EntityError::new(fault);
+            error.in_baseline = true;
+            error
+        })?;
+        let result = state.try_clone().map_err(over)?;
+        self.staged_class_baselines.insert(
+            entry,
+            ClassBaseline {
                 generation,
                 revision,
                 class_id,
                 state,
-            });
-        }
-        let cached = self.class_baselines[entry]
-            .as_ref()
-            .expect("the baseline was parsed above");
-        cached.state.try_clone().map_err(over)
+            },
+        );
+        Ok(result)
     }
 }
 

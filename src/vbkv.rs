@@ -16,8 +16,12 @@ const TYPE_STRING: u8 = 0x01;
 const TYPE_I32: u8 = 0x02;
 const TYPE_F32: u8 = 0x03;
 const TYPE_PTR: u8 = 0x04;
+const TYPE_WSTRING: u8 = 0x05;
 const TYPE_COLOR: u8 = 0x06;
 const TYPE_U64: u8 = 0x07;
+const TYPE_COMPILED_INT_BYTE: u8 = 0x08;
+const TYPE_COMPILED_INT_0: u8 = 0x09;
+const TYPE_COMPILED_INT_1: u8 = 0x0a;
 const TYPE_END: u8 = 0x0b;
 
 /// Why a `VBKV` payload could not be read.
@@ -70,6 +74,14 @@ pub enum VbkvError {
         /// Number of trailing bytes.
         remaining: usize,
     },
+    /// A wide string (`TYPE_WSTRING`) declared a negative character count.
+    #[error("VBKV negative wstring length {length} at byte {offset}")]
+    InvalidLength {
+        /// The signed 16-bit character count read from the stream.
+        length: i16,
+        /// Byte offset of the length field.
+        offset: usize,
+    },
     /// Payload ended while one or more sections were still open.
     #[error("VBKV payload ended with {open_sections} unclosed sections")]
     UnclosedSections {
@@ -116,6 +128,13 @@ pub enum KeyValueEvent<'a> {
         name: &'a str,
         /// The raw value.
         value: u32,
+    },
+    /// A UTF-16LE wide string entry (`TYPE_WSTRING`), stored as raw little-endian code-unit bytes.
+    WString {
+        /// The entry key.
+        name: &'a str,
+        /// The UTF-16LE code-unit bytes (always an even byte length).
+        value: &'a [u8],
     },
     /// A 4-byte RGBA color entry.
     Color {
@@ -266,6 +285,26 @@ impl<'a> VbkvReader<'a> {
                 name,
                 value: u32::from_le_bytes(self.read_bytes("ptr value")?),
             },
+            TYPE_WSTRING => {
+                let len_offset = self.pos;
+                let char_count = i16::from_le_bytes(self.read_bytes("wstring length")?);
+                let Ok(chars) = usize::try_from(char_count) else {
+                    return Err(VbkvError::InvalidLength {
+                        length: char_count,
+                        offset: len_offset,
+                    });
+                };
+                let byte_len = chars * 2;
+                let start = self.pos;
+                let Some(slice) = self.data.get(start..start + byte_len) else {
+                    return Err(VbkvError::Truncated {
+                        what: "wstring value",
+                        offset: start,
+                    });
+                };
+                self.pos = start + byte_len;
+                KeyValueEvent::WString { name, value: slice }
+            }
             TYPE_COLOR => KeyValueEvent::Color {
                 name,
                 value: self.read_bytes("color value")?,
@@ -274,6 +313,12 @@ impl<'a> VbkvReader<'a> {
                 name,
                 value: u64::from_le_bytes(self.read_bytes("uint64 value")?),
             },
+            TYPE_COMPILED_INT_BYTE => KeyValueEvent::I32 {
+                name,
+                value: i32::from(i8::from_le_bytes(self.read_bytes("compiled int8 value")?)),
+            },
+            TYPE_COMPILED_INT_0 => KeyValueEvent::I32 { name, value: 0 },
+            TYPE_COMPILED_INT_1 => KeyValueEvent::I32 { name, value: 1 },
             _ => {
                 return Err(VbkvError::UnknownType {
                     tag,

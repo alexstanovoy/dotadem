@@ -1186,3 +1186,409 @@ fn d4_repeated_numeric_fields_accept_packed_and_mixed_encoding() {
         vec![13, 14]
     );
 }
+
+#[test]
+fn r2_p2_9_monster_hunter_material_quantity_declares_and_decodes_material_counts() {
+    use dotadem::message::dota::MonsterHunterMaterialQuantity;
+    assert!(
+        MonsterHunterMaterialQuantity::DEFINITION
+            .fields
+            .iter()
+            .any(|f| f.name == "material_counts" && f.number == 1),
+        "CMsgMonsterHunterMaterialQuantity must declare and decode material_counts (field 1)"
+    );
+
+    let entry1 = message(&[field_varint(1, 101), field_i32(2, 5)]);
+    let entry2 = message(&[field_varint(1, 202), field_i32(2, -3)]);
+    let entry_defaults = message(&[field_varint(1, 303)]);
+    let raw = message(&[
+        field_bytes(1, &entry1),
+        field_bytes(1, &entry2),
+        field_bytes(1, &entry_defaults),
+    ]);
+    let qty = MonsterHunterMaterialQuantity::decode(&raw).unwrap();
+    let decoded: Vec<(u32, i32)> = qty
+        .material_counts()
+        .map(|res| res.map(|e| (e.key, e.value)))
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(decoded, vec![(101, 5), (202, -3), (303, 0)]);
+
+    // Wire-type error inside map entry propagates cleanly.
+    let bad = field_bytes(1, &field_fixed32(1, 9));
+    let qty_bad = MonsterHunterMaterialQuantity::decode(&bad).unwrap();
+    assert!(qty_bad.material_counts().next().unwrap().is_err());
+}
+
+#[test]
+fn r2_p2_11_vbkv_decodes_wstring_and_compiled_int_tags() {
+    let mut vbkv = Vec::new();
+    vbkv.extend_from_slice(b"VBKV");
+    vbkv.extend_from_slice(&0u32.to_le_bytes());
+    // 0x05 TYPE_WSTRING: i16 char count = 2, UTF-16LE "Hi"
+    vbkv.push(0x05);
+    vbkv.extend_from_slice(b"wide\0");
+    vbkv.extend_from_slice(&2i16.to_le_bytes());
+    let hi_utf16 = [b'H', 0, b'i', 0];
+    vbkv.extend_from_slice(&hi_utf16);
+    // 0x08 TYPE_COMPILED_INT_BYTE: signed i8 = -5
+    vbkv.push(0x08);
+    vbkv.extend_from_slice(b"neg\0");
+    vbkv.push((-5i8) as u8);
+    // 0x09 TYPE_COMPILED_INT_0: implicit 0
+    vbkv.push(0x09);
+    vbkv.extend_from_slice(b"zero\0");
+    // 0x0a TYPE_COMPILED_INT_1: implicit 1
+    vbkv.push(0x0a);
+    vbkv.extend_from_slice(b"one\0");
+    // 0x0b TYPE_NUMTYPES (end)
+    vbkv.push(0x0b);
+
+    let events = VbkvReader::new(&vbkv)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![
+            KeyValueEvent::WString {
+                name: "wide",
+                value: &hi_utf16,
+            },
+            KeyValueEvent::I32 {
+                name: "neg",
+                value: -5,
+            },
+            KeyValueEvent::I32 {
+                name: "zero",
+                value: 0,
+            },
+            KeyValueEvent::I32 {
+                name: "one",
+                value: 1,
+            },
+        ]
+    );
+
+    // Negative WString length returns InvalidLength.
+    let mut neg_len = Vec::new();
+    neg_len.extend_from_slice(b"VBKV\0\0\0\0");
+    neg_len.push(0x05);
+    neg_len.extend_from_slice(b"bad\0");
+    neg_len.extend_from_slice(&(-1i16).to_le_bytes());
+    let err = VbkvReader::new(&neg_len)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, VbkvError::InvalidLength { length: -1, .. }));
+
+    // Truncated WString returns Truncated.
+    let mut trunc = Vec::new();
+    trunc.extend_from_slice(b"VBKV\0\0\0\0");
+    trunc.push(0x05);
+    trunc.extend_from_slice(b"short\0");
+    trunc.extend_from_slice(&4i16.to_le_bytes());
+    trunc.extend_from_slice(&[b'A', 0]);
+    let err = VbkvReader::new(&trunc)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        VbkvError::Truncated {
+            what: "wstring value",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn r2_p2_11_repeated_singular_submessages_merge_fields() {
+    use dotadem::ModifierEntry;
+    use dotadem::message::particles::ParticleManager;
+
+    // 1. Eager `msg` singular submessage split across two wire occurrences (ModifierEntry.v_start = 16).
+    let raw_mod = message(&[
+        field_bytes(16, &message(&[field_f32(1, 1.0), field_f32(2, 2.0)])),
+        field_bytes(16, &message(&[field_f32(2, 20.0), field_f32(3, 3.0)])),
+    ]);
+    let entry = ModifierEntry::decode(&raw_mod).unwrap();
+    let v = entry.v_start().unwrap().unwrap();
+    assert_eq!(
+        (v.x, v.y, v.z),
+        (Some(1.0), Some(20.0), Some(3.0)),
+        "repeated singular msg submessage must merge fields instead of discarding earlier occurrence"
+    );
+
+    // 2. Lazy `lazy` singular submessage split across two wire occurrences (ParticleManager.create_particle = 4).
+    let raw_pm = message(&[
+        field_bytes(4, &message(&[field_varint(2, 7), field_varint(3, 100)])),
+        field_bytes(4, &message(&[field_varint(3, 200), field_varint(5, 1)])),
+    ]);
+    let pm = ParticleManager::decode(&raw_pm).unwrap();
+    let cp = pm.create_particle().unwrap().unwrap();
+    assert_eq!(
+        (cp.attach_type, cp.entity_handle, cp.apply_voice_ban_rules),
+        (Some(7), Some(200), Some(true)),
+        "repeated singular lazy submessage must merge fields instead of discarding earlier occurrence"
+    );
+}
+
+#[test]
+fn r2_audit_merged_singular_submessages_preserve_repeated_and_nested_submessages() {
+    use dotadem::message::dota::{
+        MonsterHunterInvestigation, MonsterHunterInvestigationGameStateData, SendStatPopup,
+    };
+    use dotadem::message::match_data::EconItem;
+    use dotadem::message::particles::ParticleManager;
+    use dotadem::message::te::EffectDispatch;
+
+    // 1. Merged singular `msg` whose inner message has `msgs` (MonsterHunterInvestigation.match_rewards):
+    //    both occurrences' map entries must be yielded in wire order, including when occurrence 1 is empty.
+    let e1 = message(&[field_varint(1, 101), field_i32(2, 5)]);
+    let e2 = message(&[field_varint(1, 202), field_i32(2, -3)]);
+    let raw_inv = message(&[
+        field_bytes(3, &[]),
+        field_bytes(3, &field_bytes(1, &e1)),
+        field_bytes(3, &field_bytes(1, &e2)),
+    ]);
+    let inv = MonsterHunterInvestigation::decode(&raw_inv).unwrap();
+    let mr = inv.match_rewards().unwrap().unwrap();
+    assert_eq!(mr.material_counts().checked_len(), Ok(2));
+    let counts: Vec<(u32, i32)> = mr
+        .material_counts()
+        .map(|res| res.map(|e| (e.key, e.value)))
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(counts, vec![(101, 5), (202, -3)]);
+
+    // 2. Merged singular `msg` whose inner message has `rep` (both unpacked strings and packed ints):
+    let raw_popup = message(&[
+        field_bytes(
+            2,
+            &message(&[
+                field_bytes(2, b"first"),
+                field_bytes(3, &[1, 2]),
+                field_f32(5, 1.5),
+            ]),
+        ),
+        field_bytes(
+            2,
+            &message(&[
+                field_bytes(2, b"second"),
+                field_varint(3, 3),
+                field_f32(5, 4.0),
+            ]),
+        ),
+    ]);
+    let popup = SendStatPopup::decode(&raw_popup).unwrap();
+    let data = popup.statpopup().unwrap().unwrap();
+    assert_eq!(data.duration, Some(4.0));
+    assert_eq!(
+        data.stat_strings().collect::<Result<Vec<_>, _>>().unwrap(),
+        vec!["first", "second"]
+    );
+    assert_eq!(
+        data.stat_images().collect::<Result<Vec<_>, _>>().unwrap(),
+        vec![1, 2, 3]
+    );
+
+    // 3. Nested singular `msg` inside a merged singular `msg` (EffectDispatch.effectdata.origin):
+    let raw_eff = message(&[
+        field_bytes(
+            1,
+            &field_bytes(1, &message(&[field_f32(1, 10.0), field_f32(2, 20.0)])),
+        ),
+        field_bytes(
+            1,
+            &field_bytes(1, &message(&[field_f32(2, 25.0), field_f32(3, 30.0)])),
+        ),
+    ]);
+    let eff = EffectDispatch::decode(&raw_eff).unwrap();
+    let ed = eff.effectdata().unwrap().unwrap();
+    let origin = ed.origin().unwrap().unwrap();
+    assert_eq!(
+        (origin.x, origin.y, origin.z),
+        (Some(10.0), Some(25.0), Some(30.0))
+    );
+
+    // 4. Nested singular `msg` inside a merged `lazy` submessage (ParticleManager.update_particle.position):
+    let raw_pm = message(&[
+        field_bytes(
+            7,
+            &message(&[field_varint(1, 2), field_bytes(2, &field_f32(1, 7.0))]),
+        ),
+        field_bytes(7, &field_bytes(2, &field_f32(3, 9.0))),
+    ]);
+    let pm = ParticleManager::decode(&raw_pm).unwrap();
+    let up = pm.update_particle().unwrap().unwrap();
+    assert_eq!(up.control_point, Some(2));
+    let pos = up.position().unwrap().unwrap();
+    assert_eq!((pos.x, pos.y, pos.z), (Some(7.0), None, Some(9.0)));
+
+    // 5. Multi-level split: GameStateData -> selected_investigation (split) -> match_rewards (split) -> material_counts:
+    let raw_gs = message(&[
+        field_bytes(
+            1,
+            &message(&[field_varint(1, 14), field_bytes(3, &field_bytes(1, &e1))]),
+        ),
+        field_bytes(
+            1,
+            &message(&[field_varint(2, 99), field_bytes(3, &field_bytes(1, &e2))]),
+        ),
+    ]);
+    let gs = MonsterHunterInvestigationGameStateData::decode(&raw_gs).unwrap();
+    let sel = gs.selected_investigation().unwrap().unwrap();
+    assert_eq!((sel.hero_id, sel.persona_id), (Some(14), Some(99)));
+    let rewards = sel.match_rewards().unwrap().unwrap();
+    let nested_counts: Vec<(u32, i32)> = rewards
+        .material_counts()
+        .map(|res| res.map(|e| (e.key, e.value)))
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(nested_counts, vec![(101, 5), (202, -3)]);
+
+    // 6. Asymmetric split cases for nested `msg`:
+    //    (a) occ1 has two `origin`s, occ2 has none;
+    //    (b) occ1 has none, occ2 has two `origin`s;
+    //    (c) occ1 has none, occ2 has one `origin`;
+    //    (d) wire-type error in occurrence 2 propagates cleanly.
+    let raw_eff_a = message(&[
+        field_bytes(
+            1,
+            &message(&[
+                field_bytes(1, &field_f32(1, 1.0)),
+                field_bytes(1, &field_f32(2, 2.0)),
+            ]),
+        ),
+        field_bytes(1, &field_f32(9, 7.0)),
+    ]);
+    let ed_a = EffectDispatch::decode(&raw_eff_a)
+        .unwrap()
+        .effectdata()
+        .unwrap()
+        .unwrap();
+    assert_eq!(ed_a.radius, Some(7.0));
+    let orig_a = ed_a.origin().unwrap().unwrap();
+    assert_eq!((orig_a.x, orig_a.y, orig_a.z), (Some(1.0), Some(2.0), None));
+
+    let raw_eff_b = message(&[
+        field_bytes(1, &field_f32(9, 7.0)),
+        field_bytes(
+            1,
+            &message(&[
+                field_bytes(1, &field_f32(1, 3.0)),
+                field_bytes(1, &field_f32(3, 4.0)),
+            ]),
+        ),
+    ]);
+    let ed_b = EffectDispatch::decode(&raw_eff_b)
+        .unwrap()
+        .effectdata()
+        .unwrap()
+        .unwrap();
+    let orig_b = ed_b.origin().unwrap().unwrap();
+    assert_eq!((orig_b.x, orig_b.y, orig_b.z), (Some(3.0), None, Some(4.0)));
+
+    let raw_eff_c = message(&[
+        field_bytes(1, &[]),
+        field_bytes(1, &field_bytes(1, &field_f32(2, 8.0))),
+    ]);
+    let ed_c = EffectDispatch::decode(&raw_eff_c)
+        .unwrap()
+        .effectdata()
+        .unwrap()
+        .unwrap();
+    let orig_c = ed_c.origin().unwrap().unwrap();
+    assert_eq!((orig_c.x, orig_c.y, orig_c.z), (None, Some(8.0), None));
+
+    let raw_eff_bad = message(&[
+        field_bytes(1, &field_f32(9, 7.0)),
+        field_bytes(1, &field_varint(9, 7)),
+    ]);
+    let err_bad = EffectDispatch::decode(&raw_eff_bad)
+        .unwrap()
+        .effectdata()
+        .unwrap_err();
+    assert!(matches!(
+        err_bad.fault,
+        dotadem::Fault::ProtobufUnexpectedWireType {
+            field: 9,
+            found: 0,
+            expected: 5,
+        }
+    ));
+
+    // 7. Split FullPacket.string_table merges tables across occurrences, and split FullPacket.packet
+    //    preserves propagated Limits.
+    let tbl1 = field_bytes(1, b"first_tbl");
+    let tbl2 = field_bytes(1, b"second_tbl");
+    let raw_fp = message(&[
+        field_bytes(1, &field_bytes(1, &tbl1)),
+        field_bytes(1, &field_bytes(1, &tbl2)),
+        field_bytes(2, &field_bytes(3, b"pkt")),
+        field_bytes(2, &[]),
+    ]);
+    let custom_limits = dotadem::Limits {
+        max_net_messages: 77,
+        ..dotadem::Limits::DEFAULT
+    };
+    let dotadem::DemoMessage::FullPacket(fp) = dotadem::DemoMessage::decode_with_limits(
+        dotadem::FrameKind::FullPacket,
+        &raw_fp,
+        custom_limits,
+    )
+    .unwrap() else {
+        panic!("expected FullPacket");
+    };
+    let table_names: Vec<&str> = fp
+        .string_table()
+        .unwrap()
+        .unwrap()
+        .tables()
+        .map(|t| t.unwrap().table_name.unwrap())
+        .collect();
+    assert_eq!(table_names, vec!["first_tbl", "second_tbl"]);
+    let pkt = fp.packet().unwrap().unwrap();
+    assert_eq!(pkt.data, Some(&b"pkt"[..]));
+    assert_eq!(pkt.limits().max_net_messages, 77);
+
+    // 8. Unsplit deep EconItem (10 levels, single occurrence each) does NOT hit merge depth limit.
+    let mut unsplit = field_varint(1, 99);
+    for _ in 0..10 {
+        unsplit = field_bytes(13, &unsplit);
+    }
+    let mut cur = EconItem::decode(&unsplit).unwrap();
+    for _ in 0..10 {
+        cur = cur.interior_item().unwrap().unwrap();
+    }
+    assert_eq!(cur.id, Some(99));
+
+    // 9. Adversarial deeply-nested split self-recursive EconItem hits depth limit cleanly without stack blowup.
+    let mut nested = field_varint(1, 42);
+    for _ in 0..10 {
+        nested = message(&[field_bytes(13, &nested), field_bytes(13, &[])]);
+    }
+    let mut item = EconItem::decode(&nested).unwrap();
+    let mut hit_err = false;
+    for _ in 0..10 {
+        match item.interior_item() {
+            Ok(Some(next)) => item = next,
+            Ok(None) => break,
+            Err(err) => {
+                assert!(
+                    matches!(err.fault, dotadem::Fault::ProtobufMergeDepth { limit: 5 }),
+                    "expected ProtobufMergeDepth, got: {err}"
+                );
+                hit_err = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        hit_err,
+        "10 consecutive split EconItem levels must hit merge depth limit"
+    );
+}

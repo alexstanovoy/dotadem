@@ -10,7 +10,9 @@ pub use crate::kinds::{
 };
 
 use super::net::{Vector, Vector2D};
+use super::{Decode, FieldValue, MessageError};
 use crate::kinds::unit_orders::UnitOrder;
+use crate::protobuf::Fields;
 
 messages! { DOTA_COMMON_EXTRA in "dota_commonmessages.proto";
     WorldLineData<'a> = "CDOTAMsg_WorldLine" {
@@ -63,8 +65,43 @@ messages! { DOTA_COMMON_EXTRA in "dota_commonmessages.proto";
     VersusScenePlaybackRate<'a> = "VersusScene_PlaybackRate" { rate: f32 = 1 }
 }
 
+/// One entry of `CMsgMonsterHunterMaterialQuantity.material_counts` (`map<uint32, int32>`).
+///
+/// Protobuf map fields are wire-encoded as repeated submessages with field `1 = key` (`uint32`,
+/// default `0`) and field `2 = value` (`int32`, default `0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MonsterHunterMaterialCount<'a> {
+    /// Material identifier (`key = 1`).
+    pub key: u32,
+    /// Quantity delta or count (`value = 2`).
+    pub value: i32,
+    _borrow: std::marker::PhantomData<&'a [u8]>,
+}
+
+impl<'a> Decode<'a> for MonsterHunterMaterialCount<'a> {
+    const NAME: &'static str = "map<uint32, int32>";
+
+    fn decode(message: &'a [u8]) -> Result<Self, MessageError> {
+        let mut entry = Self::default();
+        let mut fields = Fields::new(message);
+        while let Some(next) = fields.next_with_offset() {
+            let (offset, field) =
+                next.map_err(|(offset, fault)| MessageError::new(Self::NAME, offset, fault))?;
+            let read = |fault| MessageError::new(Self::NAME, offset, fault);
+            match field.number {
+                1 => entry.key = u32::from_value(field.number, field.value).map_err(read)?,
+                2 => entry.value = i32::from_value(field.number, field.value).map_err(read)?,
+                _ => {}
+            }
+        }
+        Ok(entry)
+    }
+}
+
 messages! { DOTA_SHARED_EXTRA in "dota_shared_enums.proto";
-    MonsterHunterMaterialQuantity<'a> = "CMsgMonsterHunterMaterialQuantity" {}
+    MonsterHunterMaterialQuantity<'a> = "CMsgMonsterHunterMaterialQuantity" {
+        msgs material_counts: MonsterHunterMaterialCount = 1,
+    }
 
     MonsterHunterInvestigation<'a> = "CMsgMonsterHunterInvestigation" {
         hero_id: i32 = 1,

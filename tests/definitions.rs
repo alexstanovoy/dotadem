@@ -122,6 +122,29 @@ fn parse(text: &str) -> Proto {
                     .unwrap()
                     .push(((*name).to_owned(), value));
             }
+            _ if scope == Scope::Message && line.starts_with("map<") => {
+                // Parse `map<K, V> name = number;` as a repeated field with type `map<K, V>`.
+                if let Some((type_part, rest)) = line.split_once('>') {
+                    let rest_words: Vec<&str> = rest.split_whitespace().collect();
+                    if let [name, "=", number, ..] = rest_words.as_slice() {
+                        let inner = type_part.trim_start_matches("map<");
+                        let (k, v) = inner.split_once(',').expect("map<K, V> comma");
+                        let proto_type = format!("map<{}, {}>", k.trim(), v.trim());
+                        let number = number.trim_end_matches(';').parse().expect("field number");
+                        let field = ProtoField {
+                            number,
+                            proto_type,
+                            repeated: true,
+                        };
+                        let previous = proto
+                            .messages
+                            .get_mut(&path)
+                            .unwrap()
+                            .insert((*name).to_owned(), field);
+                        assert!(previous.is_none(), "{path}.{name} is declared twice");
+                    }
+                }
+            }
             _ => {}
         }
     }

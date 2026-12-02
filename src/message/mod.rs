@@ -49,6 +49,198 @@ impl MessageError {
     }
 }
 
+/// Deepest chain of consecutively split singular submessages supported without heap allocation.
+pub(crate) const MAX_MERGE_DEPTH: usize = 5;
+
+/// Zero-allocation wire backing for a decoded message: either a single contiguous slice
+/// (`depth == 0`) or the ordered leaf slices reached by descending `path[..depth]` inside `root`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WireSource<'a> {
+    root: &'a [u8],
+    path: [u16; MAX_MERGE_DEPTH],
+    depth: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<WireSource<'_>>() <= 32);
+
+impl<'a> WireSource<'a> {
+    #[inline]
+    pub(crate) const fn slice(raw: &'a [u8]) -> Self {
+        Self {
+            root: raw,
+            path: [0; MAX_MERGE_DEPTH],
+            depth: 0,
+        }
+    }
+
+    pub(crate) fn push(self, field: u32) -> Option<Self> {
+        let depth = usize::from(self.depth);
+        if depth >= MAX_MERGE_DEPTH {
+            return None;
+        }
+        let field = u16::try_from(field).ok()?;
+        let mut path = self.path;
+        path[depth] = field;
+        Some(Self {
+            root: self.root,
+            path,
+            depth: self.depth + 1,
+        })
+    }
+
+    pub(crate) fn chunks(self) -> WireChunks<'a> {
+        if self.depth == 0 {
+            return WireChunks::Single(Some(self.root));
+        }
+        let mut frames = [&[][..]; MAX_MERGE_DEPTH];
+        frames[0] = self.root;
+        WireChunks::Nested {
+            path: self.path,
+            depth: self.depth,
+            level: 0,
+            done: false,
+            frames,
+        }
+    }
+}
+
+/// Walks the leaf byte slices of a [`WireSource`] in exact wire order without allocating.
+#[derive(Clone, Debug)]
+pub(crate) enum WireChunks<'a> {
+    Single(Option<&'a [u8]>),
+    Nested {
+        path: [u16; MAX_MERGE_DEPTH],
+        depth: u8,
+        level: u8,
+        done: bool,
+        frames: [&'a [u8]; MAX_MERGE_DEPTH],
+    },
+}
+
+impl<'a> WireChunks<'a> {
+    fn finish(&mut self) {
+        match self {
+            Self::Single(slice) => *slice = None,
+            Self::Nested { done, .. } => *done = true,
+        }
+    }
+
+    pub(crate) fn next_chunk(
+        &mut self,
+        message: &'static str,
+    ) -> Option<Result<(usize, &'a [u8]), MessageError>> {
+        match self {
+            Self::Single(slice) => slice.take().map(|bytes| Ok((0, bytes))),
+            Self::Nested {
+                path,
+                depth,
+                level,
+                done,
+                frames,
+            } => {
+                if *done {
+                    return None;
+                }
+                loop {
+                    let idx = usize::from(*level);
+                    let mut fields = Fields::new(frames[idx]);
+                    let target = u32::from(path[idx]);
+                    match fields.next_with_offset() {
+                        Some(Err((offset, fault))) => {
+                            *done = true;
+                            return Some(Err(MessageError::new(message, offset, fault)));
+                        }
+                        Some(Ok((offset, field))) => {
+                            frames[idx] = &frames[idx][fields.offset()..];
+                            if field.number != target {
+                                continue;
+                            }
+                            let bytes = match <&[u8] as FieldValue>::from_value(
+                                field.number,
+                                field.value,
+                            ) {
+                                Ok(bytes) => bytes,
+                                Err(fault) => {
+                                    *done = true;
+                                    return Some(Err(MessageError::new(message, offset, fault)));
+                                }
+                            };
+                            if *level + 1 == *depth {
+                                return Some(Ok((offset, bytes)));
+                            }
+                            *level += 1;
+                            frames[usize::from(*level)] = bytes;
+                        }
+                        None => {
+                            frames[idx] = &[];
+                            if *level == 0 {
+                                *done = true;
+                                return None;
+                            }
+                            *level -= 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Decodes and merges every occurrence of singular submessage `field_number` across `raw`.
+pub(crate) fn merge_field<'a, T>(
+    proto: &'static str,
+    raw: WireSource<'a>,
+    field_number: u32,
+    mut decode_first: impl FnMut(&'a [u8]) -> Result<T, MessageError>,
+    mut set_raw: impl FnMut(&mut T, WireSource<'a>),
+    mut merge_next: impl FnMut(&mut T, &'a [u8]) -> Result<(), MessageError>,
+) -> Result<Option<T>, MessageError> {
+    let mut merged: Option<T> = None;
+    let mut promoted = false;
+    let mut chunks = raw.chunks();
+    while let Some(chunk) = chunks.next_chunk(proto) {
+        let (_, chunk) = chunk?;
+        let mut fields = Fields::new(chunk);
+        while let Some(next) = fields.next_with_offset() {
+            let (offset, field) =
+                next.map_err(|(offset, fault)| MessageError::new(proto, offset, fault))?;
+            if field.number != field_number {
+                continue;
+            }
+            let bytes = <&[u8] as FieldValue>::from_value(field.number, field.value)
+                .map_err(|fault| MessageError::new(proto, offset, fault))?;
+            match &mut merged {
+                None => merged = Some(decode_first(bytes)?),
+                Some(acc) => {
+                    if !promoted {
+                        let merged_raw = raw.push(field_number).ok_or_else(|| {
+                            MessageError::new(
+                                proto,
+                                offset,
+                                Fault::ProtobufMergeDepth {
+                                    limit: MAX_MERGE_DEPTH,
+                                },
+                            )
+                        })?;
+                        set_raw(acc, merged_raw);
+                        promoted = true;
+                    }
+                    merge_next(acc, bytes)?;
+                }
+            }
+        }
+    }
+    Ok(merged)
+}
+
+/// Raw-slice state for an eager singular submessage field inside a `messages!` struct.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Submsg<'a> {
+    Absent,
+    Single(&'a [u8]),
+    Merged,
+}
+
 /// A message decoder.
 pub trait Decode<'a>: Sized {
     /// The protobuf name of the message.
@@ -172,15 +364,22 @@ wire_wrapper! {
 #[derive(Clone, Debug)]
 struct Occurrences<'a> {
     message: &'static str,
+    chunks: WireChunks<'a>,
     fields: Fields<'a>,
     number: u32,
 }
 
 impl<'a> Occurrences<'a> {
-    fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
+    fn new(message: &'static str, raw: WireSource<'a>, number: u32) -> Self {
+        let (fields, chunks) = if raw.depth == 0 {
+            (Fields::new(raw.root), WireChunks::Single(None))
+        } else {
+            (Fields::new(&[]), raw.chunks())
+        };
         Self {
             message,
-            fields: Fields::new(raw),
+            chunks,
+            fields,
             number,
         }
     }
@@ -188,14 +387,20 @@ impl<'a> Occurrences<'a> {
     /// The next value of the field and the offset it starts at.
     fn next(&mut self) -> Option<Result<(usize, Value<'a>), MessageError>> {
         loop {
-            match self.fields.next_with_offset()? {
-                Err((offset, fault)) => {
+            match self.fields.next_with_offset() {
+                Some(Err((offset, fault))) => {
+                    self.chunks.finish();
                     return Some(Err(MessageError::new(self.message, offset, fault)));
                 }
-                Ok((offset, field)) if field.number == self.number => {
+                Some(Ok((offset, field))) if field.number == self.number => {
                     return Some(Ok((offset, field.value)));
                 }
-                Ok(_) => {}
+                Some(Ok(_)) => continue,
+                None => {}
+            }
+            match self.chunks.next_chunk(self.message)? {
+                Ok((_, chunk)) => self.fields = Fields::new(chunk),
+                Err(error) => return Some(Err(error)),
             }
         }
     }
@@ -236,7 +441,7 @@ struct PackedStream<'a> {
 }
 
 impl<'a> PackedStream<'a> {
-    fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
+    fn new(message: &'static str, raw: WireSource<'a>, number: u32) -> Self {
         Self {
             occurrences: Occurrences::new(message, raw, number),
             packed: Cursor::new(&[]),
@@ -286,7 +491,7 @@ pub struct Repeated<'a, T> {
 }
 
 impl<'a, T> Repeated<'a, T> {
-    pub(crate) fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
+    pub(crate) fn new(message: &'static str, raw: WireSource<'a>, number: u32) -> Self {
         Self {
             occurrences: Occurrences::new(message, raw, number),
             failed: false,
@@ -326,7 +531,7 @@ pub struct PackedVarints<'a, T> {
 }
 
 impl<'a, T> PackedVarints<'a, T> {
-    pub(crate) fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
+    pub(crate) fn new(message: &'static str, raw: WireSource<'a>, number: u32) -> Self {
         Self {
             stream: PackedStream::new(message, raw, number),
             marker: PhantomData,
@@ -353,7 +558,7 @@ pub struct PackedSint32<'a> {
 }
 
 impl<'a> PackedSint32<'a> {
-    pub(crate) fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
+    pub(crate) fn new(message: &'static str, raw: WireSource<'a>, number: u32) -> Self {
         Self {
             inner: PackedVarints::new(message, raw, number),
         }
@@ -378,7 +583,7 @@ pub struct PackedFloats<'a> {
 }
 
 impl<'a> PackedFloats<'a> {
-    pub(crate) fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
+    pub(crate) fn new(message: &'static str, raw: WireSource<'a>, number: u32) -> Self {
         Self {
             stream: PackedStream::new(message, raw, number),
         }
@@ -409,7 +614,7 @@ pub struct Submessages<'a, T> {
 }
 
 impl<'a, T> Submessages<'a, T> {
-    pub(crate) fn new(message: &'static str, raw: &'a [u8], number: u32) -> Self {
+    pub(crate) fn new(message: &'static str, raw: WireSource<'a>, number: u32) -> Self {
         Self {
             occurrences: Occurrences::new(message, raw, number),
             failed: false,

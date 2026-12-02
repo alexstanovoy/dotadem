@@ -310,6 +310,12 @@ pub enum Fault {
         /// The limit.
         limit: usize,
     },
+    /// Repeated singular submessages requiring wire-level merging nest deeper than the limit.
+    #[error("merged protobuf submessages are nested deeper than {limit}")]
+    ProtobufMergeDepth {
+        /// The limit.
+        limit: usize,
+    },
     /// A group ends without starting, or with another field's number.
     #[error("protobuf group end of field {field} does not match an open group")]
     ProtobufGroupMismatch {

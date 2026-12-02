@@ -254,13 +254,13 @@ macro_rules! messages {
         $(#[$meta])+
         #[derive(Clone, Copy, PartialEq)]
         pub struct $name$(<$lifetime>)? {
-            $(raw: &$lifetime [u8],)?
+            $(raw: $crate::message::WireSource<$lifetime>,)?
             $($limits_field: $crate::Limits,)?
             $(
                 #[doc = concat!("`", proto_field_name!($field $(, $fname)?), "`.")]
                 pub $field: scalar_type!($ty $(, $default)?),
             )*
-            $($mfield: Option<&'a [u8]>,)*
+            $($mfield: $crate::message::Submsg<'a>,)*
         }
 
         impl$(<$lifetime>)? $name$(<$lifetime>)? {
@@ -314,8 +314,9 @@ macro_rules! messages {
                 };
 
             /// Reads the message from its bytes: the scalar fields at once, the nested and
-            /// repeated ones when asked. A field that appears more than once keeps its last
-            /// value; unknown fields are skipped.
+            /// repeated ones when asked. A scalar field that appears more than once keeps its last
+            /// value; repeated singular submessage fields merge across occurrences; unknown fields
+            /// are skipped.
             ///
             /// # Errors
             ///
@@ -324,11 +325,35 @@ macro_rules! messages {
             pub fn decode(message: & $($lifetime)? [u8]) -> Result<Self, $crate::message::MessageError> {
                 #[allow(unused_mut)]
                 let mut decoded = Self {
-                    $(raw: { let message: &$lifetime [u8] = message; message },)?
+                    $(raw: { let message: &$lifetime [u8] = message; $crate::message::WireSource::slice(message) },)?
                     $($limits_field: $crate::Limits::DEFAULT,)?
                     $($field: scalar_value!(missing $(, $default)?),)*
-                    $($mfield: None,)*
+                    $($mfield: $crate::message::Submsg::Absent,)*
                 };
+                decoded.parse_fields(message)?;
+                Ok(decoded)
+            }
+
+            $(
+                #[allow(dead_code)]
+                pub(crate) fn set_merged_raw(&mut self, raw: $crate::message::WireSource<$lifetime>) {
+                    self.raw = raw;
+                }
+            )?
+
+            #[allow(dead_code)]
+            pub(crate) fn merge_from(
+                &mut self,
+                message: & $($lifetime)? [u8],
+            ) -> Result<(), $crate::message::MessageError> {
+                self.parse_fields(message)
+            }
+
+            #[allow(unused_variables)]
+            fn parse_fields(
+                &mut self,
+                message: & $($lifetime)? [u8],
+            ) -> Result<(), $crate::message::MessageError> {
                 let mut fields = $crate::protobuf::Fields::new(message);
                 while let Some(next) = fields.next_with_offset() {
                     let (offset, field) = next.map_err(|(offset, fault)| {
@@ -344,24 +369,28 @@ macro_rules! messages {
                                     field.value,
                                 ).map_err(read)?;
                                 $(let value: $ty = <$ty as From<$wire>>::from(value);)?
-                                decoded.$field = scalar_value!(value $(, $default)?);
+                                self.$field = scalar_value!(value $(, $default)?);
                             }
                         )*
                         $(
                             $mnumber => {
-                                decoded.$mfield = Some(
-                                    <&[u8] as $crate::message::FieldValue>::from_value(
-                                        field.number,
-                                        field.value,
-                                    )
-                                    .map_err(read)?,
-                                );
+                                let bytes = <&[u8] as $crate::message::FieldValue>::from_value(
+                                    field.number,
+                                    field.value,
+                                )
+                                .map_err(read)?;
+                                self.$mfield = match self.$mfield {
+                                    $crate::message::Submsg::Absent => {
+                                        $crate::message::Submsg::Single(bytes)
+                                    }
+                                    _ => $crate::message::Submsg::Merged,
+                                };
                             }
                         )*
                         _ => {}
                     }
                 }
-                Ok(decoded)
+                Ok(())
             }
 
             $(
@@ -385,9 +414,21 @@ macro_rules! messages {
                 ///
                 /// When the nested message is malformed.
                 pub fn $mfield(&self) -> Result<Option<$mty<'a>>, $crate::message::MessageError> {
-                    self.$mfield
-                        .map(|bytes| message_decode_nested!(self, bytes, $mty $(, $propagate)?))
-                        .transpose()
+                    const { assert!($mnumber <= u16::MAX as u32) };
+                    match self.$mfield {
+                        $crate::message::Submsg::Absent => Ok(None),
+                        $crate::message::Submsg::Single(bytes) => {
+                            message_decode_nested!(self, bytes, $mty $(, $propagate)?).map(Some)
+                        }
+                        $crate::message::Submsg::Merged => $crate::message::merge_field(
+                            $proto,
+                            self.raw,
+                            $mnumber,
+                            |bytes| message_decode_nested!(self, bytes, $mty $(, $propagate)?),
+                            $mty::set_merged_raw,
+                            $mty::merge_from,
+                        ),
+                    }
                 }
             )*
             $(
@@ -397,9 +438,15 @@ macro_rules! messages {
                 ///
                 /// When the field has the wrong wire type or the nested message is malformed.
                 pub fn $lfield(&self) -> Result<Option<$lty<'a>>, $crate::message::MessageError> {
-                    let bytes = $crate::protobuf::bytes_field(self.raw, $lnumber)
-                        .map_err(|(offset, fault)| $crate::message::MessageError::new($proto, offset, fault))?;
-                    bytes.map($lty::decode).transpose()
+                    const { assert!($lnumber <= u16::MAX as u32) };
+                    $crate::message::merge_field(
+                        $proto,
+                        self.raw,
+                        $lnumber,
+                        $lty::decode,
+                        $lty::set_merged_raw,
+                        $lty::merge_from,
+                    )
                 }
             )*
             $(

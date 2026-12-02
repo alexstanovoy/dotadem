@@ -1520,3 +1520,29 @@ fn repeated_merge_refunds_payload_of_an_entry_appended_earlier_in_the_snapshot()
     assert_eq!(tables.get(0).unwrap().get(0).unwrap().value, None);
     create_def(&mut tables, "exactfit", &[]).unwrap();
 }
+
+#[test]
+fn replacement_budget_includes_other_tables_and_the_replaced_table_name() {
+    let mut tables = StringTables::new(Limits {
+        max_string_tables_bytes: 80,
+        ..Limits::DEFAULT
+    });
+    create_def(&mut tables, "source", &[entry("ab", b"123456")]).unwrap();
+    create_def(&mut tables, "xx", &[]).unwrap();
+
+    let over = string_table_snapshot(&[("source", vec![snapshot_item("xyz", Some(b"123456"))])]);
+    let error = tables
+        .replace_snapshot(&StringTablesSnapshot::decode(&over).unwrap(), |_, _| {
+            panic!("failed replacement must not notify observers");
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "string table \"source\": bytes in all string tables exceed the limit of 80"
+    );
+    assert_eq!(
+        tables.get(0).unwrap().value_of(b"ab"),
+        Some(b"123456".as_slice())
+    );
+    assert_eq!(tables.get(1).unwrap().name(), "xx");
+}

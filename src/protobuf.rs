@@ -210,3 +210,30 @@ pub fn bytes_field(message: &[u8], number: u32) -> Result<Option<&[u8]>, (usize,
     }
     Ok(found)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_offset_advances_after_success_and_truncated_value() {
+        let mut fields = Fields::new(&[0x08, 0x96, 0x01, 0x12, 0x02, b'x']);
+        assert_eq!(fields.offset(), 0);
+        assert_eq!(
+            fields.next(),
+            Some(Ok(Field {
+                number: 1,
+                value: Value::Varint(150)
+            }))
+        );
+        assert_eq!(fields.offset(), 3);
+        let error = Fault::Truncated {
+            what: "length-delimited field",
+            needed: 2,
+            available: 1,
+        };
+        assert_eq!(fields.next(), Some(Err(error)));
+        assert_eq!(fields.offset(), 5);
+        assert_eq!(fields.next(), None);
+    }
+}

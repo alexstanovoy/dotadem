@@ -1026,3 +1026,74 @@ fn r3_encode_integers_exactly_uses_high_minus_low() {
     );
     assert_eq!(quantized_value(water, &[(128, 8)]), 1.0);
 }
+
+#[test]
+fn quantized_tiny_range_keeps_explicit_round_up_and_reads_following_bits() {
+    let high = 1.0 / 1024.0;
+    let q = quantized(8, 2, 0.0, high);
+    assert_eq!(q.min(), 1.0 / 262_144.0);
+    assert_eq!(q.max(), high);
+    assert_eq!(q.flags(), 2);
+
+    let mut reader = BitReader::new(&[0b1010_1011]);
+    assert_eq!(q.read(&mut reader), Ok(high));
+    assert_eq!(reader.position(), 1);
+    assert_eq!(reader.read_bits(7), Ok(0b101_0101));
+    assert_eq!(quantized_value(q, &[(0, 1), (0, 8)]), 1.0 / 262_144.0);
+}
+
+#[test]
+fn reversed_quantized_range_retains_lower_flag_and_consumes_only_one_bit() {
+    let q = quantized(2, 1, 8.0, 0.0);
+    assert_eq!((q.min(), q.max(), q.flags()), (8.0, 2.0, 1));
+    let mut reader = BitReader::new(&[0x55]);
+    assert_eq!(q.read(&mut reader), Ok(8.0));
+    assert_eq!(reader.position(), 1);
+    assert_eq!(reader.read_bits(7), Ok(0x2a));
+    assert_eq!(quantized_value(q, &[(0, 1), (3, 2)]), 2.0);
+}
+
+#[test]
+fn quantized_rejects_both_infinite_bounds_and_finite_bounds_with_infinite_span() {
+    for (min, max) in [
+        (f32::NEG_INFINITY, 1.0),
+        (0.0, f32::INFINITY),
+        (-f32::MAX, f32::MAX),
+    ] {
+        assert_eq!(
+            Quantized::new(5, 0, min, max),
+            Err(dotadem::decoder::DecoderError::QuantizedRange { bits: 5, min, max })
+        );
+    }
+}
+
+#[test]
+fn exact_zero_coexists_with_rounding_for_ranges_that_cross_zero() {
+    for flags in [0x05, 0x06] {
+        let q = quantized(8, flags, -1.0, 2.0);
+        assert_eq!(q.flags() & 0x04, 0x04, "flags {flags:#x}");
+    }
+
+    // The upper and lower endpoints compare equal but carry different zero signs.
+    // Explicit ROUND_UP takes precedence over the redundant exact-zero flag.
+    let q = quantized(8, 0x06, -0.0, 0.0);
+    assert_eq!(q.min().to_bits(), 0.0f32.to_bits());
+    assert_eq!(q.flags(), 0);
+}
+
+#[test]
+fn quantized_zero_endpoint_without_flags_and_combined_integer_flags_have_no_prefix() {
+    let plain = quantized(8, 0, -1.0, 0.0);
+    assert_eq!((plain.min(), plain.max(), plain.flags()), (-1.0, 0.0, 0));
+
+    let integers = quantized(8, 0x08, -1.0, 2.0);
+    assert_eq!(quantized(8, 0x0e, -1.0, 2.0), integers);
+    assert_eq!(quantized_value(integers, &[(64, 8)]), 0.0);
+}
+
+#[test]
+fn quantized_round_up_flag_is_elided_when_top_code_reaches_exactly() {
+    let q = quantized(4, 2, 0.0, 32.0);
+    assert_eq!((q.min(), q.max(), q.flags()), (2.0, 32.0, 0));
+    assert_eq!(quantized_value(q, &[(15, 4)]), 32.0);
+}

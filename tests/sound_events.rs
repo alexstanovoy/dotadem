@@ -137,3 +137,19 @@ fn packed_sound_params_decode_position_volume_and_reject_truncation() {
     assert!(iter.next().is_none());
     assert!(iter.next().is_none());
 }
+
+#[test]
+fn resource_hash_handles_partial_words_and_complete_pairs() {
+    for (path, expected) in [
+        ("", 0xe6ef_48f9_d052_b463),
+        ("a", 0xce7a_8b50_ce07_7ce0),
+        ("able", 0x43e8_55a1_b8df_2648),
+        ("A.vpcf", 0x3753_8078_aa69_169e),
+        ("a/b.vpcf", 0x8cc9_bf85_c6a0_1c60),
+        ("a/bc.vpcf", 0xbf8c_4445_b941_b0ac),
+        ("a/bcd.vpcf", 0x85c4_550d_ee14_58db),
+        ("a/bcde.vpcf", 0x262f_5374_2726_48e5),
+    ] {
+        assert_eq!(resource_id(path), expected, "{path:?}");
+    }
+}

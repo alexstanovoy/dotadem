@@ -94,3 +94,25 @@ pub(crate) fn varint(
     }
     Ok(value | (last << shift))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_reads_each_byte_once_and_reports_end_position() {
+        let mut cursor = Cursor::new(&[0x12, 0x34]);
+        assert_eq!(cursor.u8("byte"), Ok(0x12));
+        assert_eq!((cursor.pos(), cursor.remaining()), (1, 1));
+        assert_eq!(cursor.u8("byte"), Ok(0x34));
+        assert_eq!(
+            cursor.u8("byte"),
+            Err(Fault::Truncated {
+                what: "byte",
+                needed: 1,
+                available: 0
+            })
+        );
+        assert_eq!((cursor.pos(), cursor.remaining()), (2, 0));
+    }
+}

@@ -127,3 +127,46 @@ fn forward_jump_above_limit_errors_without_fabricating_synthetic_ticks() {
     );
     assert_eq!(bounded.frame(FrameKind::Packet, Some(20)).unwrap().tick, 20);
 }
+
+#[test]
+fn default_clock_and_empty_end_ranges_follow_header_and_sync_boundaries() {
+    let mut clock = TickClock::default();
+    let header = clock.frame(FrameKind::FileHeader, Some(900)).unwrap();
+    assert_eq!(header.tick, -1);
+    assert!(header.ended.is_empty());
+
+    let presync = clock.frame(FrameKind::Packet, Some(800)).unwrap();
+    assert_eq!(presync.tick, 0);
+    assert!(presync.ended.is_empty());
+    assert_eq!(
+        clock.finish(),
+        Some(TickEnd {
+            tick: 0,
+            synthetic: false
+        })
+    );
+
+    let sync = clock.frame(FrameKind::SyncTick, Some(700)).unwrap();
+    assert_eq!(sync.tick, 0);
+    assert!(sync.ended.is_empty());
+    let mut after = clock.frame(FrameKind::Packet, Some(2)).unwrap().ended;
+    assert!(!after.is_empty());
+    assert_eq!(
+        after.next(),
+        Some(TickEnd {
+            tick: 0,
+            synthetic: false
+        })
+    );
+    assert_eq!(after.range(), 1..2);
+    assert_eq!(
+        after.next(),
+        Some(TickEnd {
+            tick: 1,
+            synthetic: true
+        })
+    );
+    assert!(after.is_empty());
+    let repeated = clock.frame(FrameKind::Packet, Some(2)).unwrap();
+    assert_eq!(repeated.ended.range(), 0..0);
+}

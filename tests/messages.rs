@@ -1614,3 +1614,170 @@ fn r2_audit_merged_singular_submessages_preserve_repeated_and_nested_submessages
         "10 consecutive split EconItem levels must hit merge depth limit"
     );
 }
+
+#[test]
+fn vbkv_depth_counts_nested_sections_and_fuses_at_the_root() {
+    let mut payload = b"VBKV\x78\x56\x34\x12".to_vec();
+    let max_depth = dotadem::vbkv::MAX_DEPTH;
+    for _ in 0..max_depth {
+        payload.extend_from_slice(b"\0section\0");
+    }
+    let deepest = payload.len();
+    payload.extend(std::iter::repeat_n(0x0b, max_depth + 1));
+
+    let mut reader = VbkvReader::new(&payload).unwrap();
+    assert_eq!(reader.depth(), 0);
+    for depth in 1..=max_depth {
+        assert_eq!(
+            reader.next(),
+            Some(Ok(KeyValueEvent::BeginSection { name: "section" }))
+        );
+        assert_eq!(reader.depth(), depth);
+    }
+    for depth in (0..max_depth).rev() {
+        assert_eq!(reader.next(), Some(Ok(KeyValueEvent::EndSection)));
+        assert_eq!(reader.depth(), depth);
+    }
+    assert_eq!(reader.next(), None);
+    assert_eq!(reader.next(), None);
+
+    let mut too_deep = payload[..deepest].to_vec();
+    too_deep.extend_from_slice(b"\0extra\0");
+    let mut reader = VbkvReader::new(&too_deep).unwrap();
+    assert_eq!(
+        reader.nth(max_depth),
+        Some(Err(VbkvError::DepthExceeded {
+            limit: max_depth,
+            offset: deepest,
+        }))
+    );
+    assert_eq!(reader.next(), None);
+
+    let mut unclosed = VbkvReader::new(&payload[..deepest]).unwrap();
+    assert_eq!(
+        unclosed.nth(max_depth),
+        Some(Err(VbkvError::UnclosedSections {
+            open_sections: max_depth,
+        }))
+    );
+    assert_eq!(unclosed.next(), None);
+}
+
+#[test]
+fn vbkv_scalars_keep_wire_byte_order_and_report_precise_truncation() {
+    let bytes =
+        b"VBKV\0\0\0\0\x03f\0\x00\x00\x20\xc0\x04p\0\x78\x56\x34\x12\x06c\0\xf0\xc0\x10\x80\x0b";
+    assert_eq!(
+        VbkvReader::new(bytes)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        [
+            KeyValueEvent::F32 {
+                name: "f",
+                value: -2.5
+            },
+            KeyValueEvent::Ptr {
+                name: "p",
+                value: 0x1234_5678
+            },
+            KeyValueEvent::Color {
+                name: "c",
+                value: [0xf0, 0xc0, 0x10, 0x80]
+            },
+        ]
+    );
+
+    assert_eq!(
+        VbkvReader::new(b"VBKV\x00\x00\x00").unwrap_err(),
+        VbkvError::Truncated {
+            what: "header",
+            offset: 0
+        }
+    );
+    for (body, error) in [
+        (
+            b"\x03key\0\x00\x00\x20".as_slice(),
+            VbkvError::Truncated {
+                what: "float value",
+                offset: 13,
+            },
+        ),
+        (
+            b"\x05w\0\xff\xff\x0b".as_slice(),
+            VbkvError::InvalidLength {
+                length: -1,
+                offset: 11,
+            },
+        ),
+        (
+            b"\x05w\0\x02\x00H\0i".as_slice(),
+            VbkvError::Truncated {
+                what: "wstring value",
+                offset: 13,
+            },
+        ),
+        (
+            b"\x01\xff\0valid\0".as_slice(),
+            VbkvError::InvalidUtf8 {
+                what: "key",
+                offset: 9,
+            },
+        ),
+        (
+            b"\x01key\0\xff\0".as_slice(),
+            VbkvError::InvalidUtf8 {
+                what: "string value",
+                offset: 13,
+            },
+        ),
+        (
+            b"\x01key".as_slice(),
+            VbkvError::Truncated {
+                what: "key",
+                offset: 9,
+            },
+        ),
+        (
+            b"\x0ckey\0".as_slice(),
+            VbkvError::UnknownType {
+                tag: 0x0c,
+                offset: 8,
+            },
+        ),
+        (
+            b"\x0b\x01key\0value\0".as_slice(),
+            VbkvError::TrailingBytes {
+                offset: 9,
+                remaining: 11,
+            },
+        ),
+    ] {
+        let data = [b"VBKV\0\0\0\0".as_slice(), body].concat();
+        let mut reader = VbkvReader::new(&data).unwrap();
+        assert_eq!(reader.next(), Some(Err(error)));
+        assert_eq!(reader.next(), None);
+    }
+}
+
+#[test]
+fn vbkv_accepts_top_level_eof_and_reads_single_utf16_code_unit() {
+    let payload = b"VBKV\0\0\0\0\x05text\0\x01\0Z\0\x09done\0";
+    let mut reader = VbkvReader::new(payload).unwrap();
+    assert_eq!(
+        reader.next(),
+        Some(Ok(KeyValueEvent::WString {
+            name: "text",
+            value: b"Z\0"
+        }))
+    );
+    assert_eq!(
+        reader.next(),
+        Some(Ok(KeyValueEvent::I32 {
+            name: "done",
+            value: 0
+        }))
+    );
+    assert_eq!(reader.next(), None);
+    assert_eq!(reader.next(), None);
+}

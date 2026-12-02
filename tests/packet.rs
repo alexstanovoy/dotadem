@@ -624,3 +624,127 @@ fn d5_read_terminated_accepts_exact_limit_with_nul_and_zero_limit_with_nul() {
     assert!(zout.is_empty());
     assert_eq!(zreader.read_bits(8), Ok(0x3C));
 }
+
+#[test]
+#[should_panic(expected = "peek_bits reads at most 32 bits, asked for 33")]
+fn peeking_more_than_thirty_two_bits_is_a_caller_mistake() {
+    let _ = BitReader::new(&[0; 8]).peek_bits(33);
+}
+
+#[test]
+fn zero_terminator_at_exact_payload_limit_is_consumed() {
+    for (data, limit, consumed, terminated) in [
+        (b"a\0z".as_slice(), 1, 16, true),
+        (b"az\0".as_slice(), 1, 8, false),
+        (b"\0z".as_slice(), 0, 8, true),
+        (b"z\0".as_slice(), 0, 0, false),
+        (b"a\0z".as_slice(), 3, 16, true),
+    ] {
+        let mut reader = BitReader::new(data);
+        let mut out = vec![b'!'];
+        assert_eq!(reader.read_terminated(&mut out, limit), Ok(terminated));
+        assert_eq!(reader.position(), consumed);
+        assert_eq!(out, if limit == 0 { &b"!"[..] } else { &b"!a"[..] });
+
+        let mut reader = BitReader::new(data);
+        assert_eq!(reader.skip_until_zero(limit), Ok(terminated));
+        assert_eq!(reader.position(), consumed);
+        assert_eq!(reader.read_bits(8), Ok(u32::from(b'z')));
+    }
+}
+
+#[test]
+fn truncation_reports_bit_and_byte_bounds_without_advancing() {
+    let mut reader = BitReader::new(&[0x80]);
+    reader.skip_bits("padding", 7).unwrap();
+    assert_eq!(reader.read_bit(), Ok(true));
+    assert_eq!(
+        reader.read_bit(),
+        Err(dotadem::Fault::TruncatedBits {
+            what: "bits",
+            needed: 1,
+            available: 0,
+        })
+    );
+    let fault = dotadem::Fault::TruncatedBits {
+        what: "bits",
+        needed: 8,
+        available: 0,
+    };
+    assert_eq!(reader.skip_until_zero(0), Err(fault.clone()));
+    assert_eq!(reader.read_terminated(&mut Vec::new(), 0), Err(fault));
+    assert_eq!(reader.position(), 8);
+
+    if usize::BITS == 64 {
+        assert_eq!(
+            reader.read_bytes(usize::MAX),
+            Err(dotadem::Fault::TruncatedBits {
+                what: "bytes",
+                needed: u64::MAX,
+                available: 0,
+            })
+        );
+    }
+}
+
+#[test]
+fn strict_64_bit_varints_preserve_high_bits_and_reject_invalid_tenth_byte() {
+    let mut writer = BitWriter::default();
+    writer.bits(0b101, 3).bytes(&[0xff; 9]).bytes(&[1, 0x5a]);
+    let bytes = writer.finish();
+    let mut reader = BitReader::new(&bytes);
+    reader.skip_bits("prefix", 3).unwrap();
+    assert_eq!(reader.read_varint64(), Ok(u64::MAX));
+    assert_eq!(reader.position(), 83);
+    assert_eq!(reader.read_bits(8), Ok(0x5a));
+
+    for final_byte in [2, 0x80] {
+        let mut bytes = [0xff; 11];
+        bytes[9] = final_byte;
+        bytes[10] = 0x5a;
+        let mut reader = BitReader::new(&bytes);
+        assert_eq!(
+            reader.read_varint64(),
+            Err(dotadem::Fault::VarintOverflow {
+                what: "varint",
+                bits: 64,
+            })
+        );
+        assert_eq!(reader.read_bits(8), Ok(0x5a));
+    }
+}
+
+#[test]
+fn packet_and_net_payload_exact_byte_limits_accept_the_message() {
+    let mut writer = BitWriter::default();
+    writer.message(5, b"abc");
+    let wire = writer.finish();
+    let limits = Limits {
+        max_decompressed_bytes: wire.len(),
+        max_payload_bytes: 3,
+        max_net_messages: 1,
+        ..Limits::DEFAULT
+    };
+    let mut messages = PacketMessages::of_bit_stream(&wire, limits);
+    let first = messages.next().unwrap().unwrap();
+    assert_eq!((first.kind, first.payload.as_ref()), (5, b"abc".as_slice()));
+    assert_eq!(messages.next(), None);
+}
+
+#[test]
+fn eight_trailing_bits_are_read_as_truncated_message_and_then_fused() {
+    let mut messages = PacketMessages::of_bit_stream(&[5], Limits::DEFAULT);
+    assert_eq!(
+        messages.next(),
+        Some(Err(Error::NetMessage {
+            index: 0,
+            bit: 0,
+            fault: dotadem::Fault::TruncatedBits {
+                what: "bits",
+                needed: 8,
+                available: 2
+            },
+        }))
+    );
+    assert_eq!(messages.next(), None);
+}

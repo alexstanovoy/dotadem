@@ -49,7 +49,9 @@ fn copies_handle_one_two_four_byte_offsets_and_overlaps() {
     );
 
     // 1-byte copy with 3 high offset bits.
-    let data: Vec<u8> = (0..=255).cycle().take(1500).collect();
+    let data: Vec<u8> = (0..1500u16)
+        .map(|index| ((index / 256) as u8).wrapping_mul(37) ^ index as u8)
+        .collect();
     let block = Snappy::declaring(1504)
         .literal(&data)
         .copy1(4, 1300)
@@ -195,4 +197,24 @@ fn malformed_blocks_report_exact_errors() {
     for (block, expected) in cases {
         assert_eq!(error(block), *expected);
     }
+}
+
+#[test]
+fn impossible_length_screen_accepts_the_exact_bound_for_further_validation() {
+    // After the preamble, two input bytes have a conservative 44-byte bound.
+    let at_bound = [44, 0, b'a'];
+    assert_eq!(
+        decompress(&at_bound, LIMIT),
+        Err(dotadem::Fault::SnappyShort {
+            produced: 1,
+            declared: 44
+        })
+    );
+    assert_eq!(
+        decompress(&[45, 0, b'a'], LIMIT),
+        Err(dotadem::Fault::SnappyImpossibleLength {
+            declared: 45,
+            input: 2
+        })
+    );
 }

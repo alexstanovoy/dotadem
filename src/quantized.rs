@@ -100,20 +100,19 @@ impl Quantized {
         if !(1..=MAX_BITS).contains(&bits) {
             return Err(DecoderError::QuantizedBits { bits: bits.into() });
         }
-        if !min.is_finite() || !max.is_finite() {
+        if !min.is_finite() || !max.is_finite() || !(max - min).is_finite() {
             return Err(DecoderError::QuantizedRange { bits, min, max });
         }
-        let declared = flags & FLAGS_MASK;
-        let mut encoded = effective_flags(declared, min, max);
+        let mut encoded = effective_flags(flags & FLAGS_MASK, min, max);
         let (mut bits, mut min, mut max) = (bits, min, max);
         let step = |range: f32, bits: u32| range / (1u64 << bits) as f32;
 
-        if declared & ROUND_DOWN != 0 {
+        if encoded & ROUND_DOWN != 0 {
             max -= step(max - min, bits);
-        } else if declared & ROUND_UP != 0 {
+        } else if encoded & ROUND_UP != 0 {
             min += step(max - min, bits);
         }
-        if declared & ENCODE_INTEGERS_EXACTLY != 0 {
+        if encoded & ENCODE_INTEGERS_EXACTLY != 0 {
             // The game computes the span as minimum minus maximum, so the span is 1 unless the range is
             // reversed, and the integer range two numbers wide.
             let span = (min as i32).wrapping_sub(max as i32).max(1) as u32;

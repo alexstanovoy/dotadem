@@ -282,7 +282,7 @@ fn quantized_floats_adjust_ranges_flags_and_integers() {
     let z_out = quantized(8, 4, 1.0, 2.0);
     assert_eq!((z_out.flags(), quantized_value(z_out, &[(0, 8)])), (0, 1.0));
     let z_min = quantized(8, 4, 0.0, 1.0);
-    assert_eq!((z_min.max(), z_min.flags()), (1.0, 0));
+    assert_eq!((z_min.max(), z_min.flags()), (0.99609375, 0));
 
     // Integers-exactly flag.
     let ie = quantized(7, 8, 0.0, 100.0);
@@ -921,4 +921,68 @@ fn r2_p1_5_nonstrict_long_string_drains_to_nul_and_enforces_dos_cap() {
         matches!(err, dotadem::Fault::StringTooLong { .. }),
         "unterminated oversized string must hit DoS ceiling, got: {err}"
     );
+}
+
+#[test]
+fn r3_a12_quantized_range_adjustment_uses_effective_encoded_flags() {
+    // Low-bit ENCODE_ZERO_EXACTLY with min == 0.0 promotes to ROUND_DOWN and must shrink max by one
+    // step: for 4 bits over [0.0, 16.0], step = 1.0 so adjusted range is [0.0, 15.0] (exact 1.0
+    // spacing across codes 0..=15) rather than unadjusted [0.0, 16.0].
+    let z_min_low = quantized(4, 4, 0.0, 16.0);
+    let rd_low = quantized(4, 1, 0.0, 16.0);
+    assert_eq!(z_min_low, rd_low);
+    assert_eq!(
+        (z_min_low.min(), z_min_low.max(), z_min_low.flags()),
+        (0.0, 15.0, 0)
+    );
+    assert_eq!(quantized_value(z_min_low, &[(0, 4)]), 0.0);
+    assert_eq!(quantized_value(z_min_low, &[(8, 4)]), 8.0);
+    assert_eq!(quantized_value(z_min_low, &[(15, 4)]), 15.0);
+
+    // Low-bit ENCODE_ZERO_EXACTLY with max == 0.0 promotes to ROUND_UP and must raise min by one
+    // step: for 4 bits over [-16.0, 0.0], step = 1.0 so adjusted range is [-15.0, 0.0].
+    let z_max_low = quantized(4, 4, -16.0, 0.0);
+    let ru_low = quantized(4, 2, -16.0, 0.0);
+    assert_eq!(z_max_low, ru_low);
+    assert_eq!(
+        (z_max_low.min(), z_max_low.max(), z_max_low.flags()),
+        (-15.0, 0.0, 0)
+    );
+    assert_eq!(quantized_value(z_max_low, &[(0, 4)]), -15.0);
+    assert_eq!(quantized_value(z_max_low, &[(15, 4)]), 0.0);
+
+    // ENCODE_ZERO_EXACTLY with max == 0.0 when promoted ROUND_UP flag is retained on the wire.
+    let z_max_retained = quantized(8, 4, -60.0, 0.0);
+    let ru_retained = quantized(8, 2, -60.0, 0.0);
+    assert_eq!(z_max_retained, ru_retained);
+    assert_eq!(
+        (
+            z_max_retained.min(),
+            z_max_retained.max(),
+            z_max_retained.flags()
+        ),
+        (-59.765625, 0.0, 2)
+    );
+    assert_eq!(quantized_value(z_max_retained, &[(1, 1)]), 0.0);
+    assert_eq!(
+        quantized_value(z_max_retained, &[(0, 1), (0, 8)]),
+        -59.765625
+    );
+
+    // Live Dota 7.42a field CBasePlayerPawn/CDOTAPlayerPawn::m_vecZ (bits=20, flags=0x4, [0, 128]):
+    // promoted ROUND_DOWN shrinks max to 128 - 128/2^20 = 127.9998779296875 (0x42fffff0) so every
+    // step is an exact 1/8192 and code 0x80000 decodes to exact 64.0.
+    let vec_z = quantized(20, 4, 0.0, 128.0);
+    let vec_z_rd = quantized(20, 1, 0.0, 128.0);
+    assert_eq!(vec_z, vec_z_rd);
+    assert_eq!(vec_z.max(), 128.0 - 128.0 / (1u32 << 20) as f32);
+    assert_eq!(vec_z.max().to_bits(), 0x42ff_fff0);
+    assert_eq!(vec_z.flags(), 0);
+    assert_eq!(quantized_value(vec_z, &[(1 << 19, 20)]), 64.0);
+
+    // ENCODE_INTEGERS_EXACTLY clears ROUND_DOWN and ROUND_UP in effective_flags before range
+    // adjustment, so combining it with ROUND_DOWN (0x09) or ROUND_UP (0x0A) must match 0x08.
+    let ie_plain = quantized(7, 0x08, 0.0, 100.0);
+    assert_eq!(quantized(7, 0x09, 0.0, 100.0), ie_plain);
+    assert_eq!(quantized(7, 0x0A, 0.0, 100.0), ie_plain);
 }

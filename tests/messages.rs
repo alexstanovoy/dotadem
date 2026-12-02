@@ -1231,10 +1231,20 @@ fn r2_p2_11_vbkv_decodes_wstring_and_compiled_int_tags() {
     vbkv.extend_from_slice(&2i16.to_le_bytes());
     let hi_utf16 = [b'H', 0, b'i', 0];
     vbkv.extend_from_slice(&hi_utf16);
-    // 0x08 TYPE_COMPILED_INT_BYTE: signed i8 = -5
+    // 0x08 TYPE_COMPILED_INT_BYTE: Valve KeyValues::ReadAsBinaryPooledFormat reads signed char
+    // (`buffer.GetChar()`), so bytes 0x80..=0xFF decode as -128..=-1 and 0x7F as 127.
     vbkv.push(0x08);
     vbkv.extend_from_slice(b"neg\0");
     vbkv.push((-5i8) as u8);
+    vbkv.push(0x08);
+    vbkv.extend_from_slice(b"min_i8\0");
+    vbkv.push(0x80);
+    vbkv.push(0x08);
+    vbkv.extend_from_slice(b"neg_one\0");
+    vbkv.push(0xFF);
+    vbkv.push(0x08);
+    vbkv.extend_from_slice(b"max_i8\0");
+    vbkv.push(0x7F);
     // 0x09 TYPE_COMPILED_INT_0: implicit 0
     vbkv.push(0x09);
     vbkv.extend_from_slice(b"zero\0");
@@ -1258,6 +1268,18 @@ fn r2_p2_11_vbkv_decodes_wstring_and_compiled_int_tags() {
             KeyValueEvent::I32 {
                 name: "neg",
                 value: -5,
+            },
+            KeyValueEvent::I32 {
+                name: "min_i8",
+                value: -128,
+            },
+            KeyValueEvent::I32 {
+                name: "neg_one",
+                value: -1,
+            },
+            KeyValueEvent::I32 {
+                name: "max_i8",
+                value: 127,
             },
             KeyValueEvent::I32 {
                 name: "zero",
